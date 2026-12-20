@@ -4,6 +4,7 @@
 // 各通道进程只跑自己前缀的任务（靠 target 前缀分流，避免两进程重复触发）。
 
 /// 取本地时间 (minute, hour, dom, month(1-12), dow(0=Sun))
+#[cfg(unix)]
 pub fn local_now() -> (i32, i32, u32, u32, u32) {
     unsafe {
         let mut t: libc::time_t = 0;
@@ -12,6 +13,20 @@ pub fn local_now() -> (i32, i32, u32, u32, u32) {
         libc::localtime_r(&t, &mut tm);
         (tm.tm_min, tm.tm_hour, tm.tm_mday as u32, (tm.tm_mon + 1) as u32, tm.tm_wday as u32)
     }
+}
+
+/// Windows：本地时间（用 chrono Local，见 Cargo.toml 的 cfg(windows) 依赖）
+#[cfg(windows)]
+pub fn local_now() -> (i32, i32, u32, u32, u32) {
+    use chrono::{Datelike, Local, Timelike};
+    let n = Local::now();
+    (
+        n.minute() as i32,
+        n.hour() as i32,
+        n.day(),
+        n.month(),
+        n.weekday().num_days_from_sunday(),
+    )
 }
 
 /// 当前分钟编号（unix 秒 / 60），用于 last_run 去重

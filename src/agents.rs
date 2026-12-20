@@ -2314,16 +2314,33 @@ pub fn bg_manage_op(store: &crate::store::Store, session: &str, arguments: &str)
                         );
                     }
                     // background 用 setsid：pid 即进程组号 → 杀整个进程组
-                    let rc1 = unsafe { libc::kill(-(r.pid as i32), libc::SIGTERM) };
-                    if rc1 != 0 {
-                        let rc2 = unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
-                        if rc2 != 0 {
-                            let _ = store.bg_remove(id);
-                            return format!(
-                                "任务 [{id}]（pid {}）进程已不存在，已清理记录",
-                                r.pid
-                            );
+                    #[cfg(unix)]
+                    let rc2 = {
+                        let rc1 = unsafe { libc::kill(-(r.pid as i32), libc::SIGTERM) };
+                        if rc1 != 0 {
+                            unsafe { libc::kill(r.pid as i32, libc::SIGTERM) }
+                        } else {
+                            0
                         }
+                    };
+                    #[cfg(windows)]
+                    let rc2: i32 = {
+                        // Windows 无进程组信号：taskkill /T 连同子进程树一起结束
+                        let pid_s = r.pid.to_string();
+                        match std::process::Command::new("taskkill")
+                            .args(["/PID", pid_s.as_str(), "/T", "/F"])
+                            .output()
+                        {
+                            Ok(o) if o.status.success() => 0,
+                            _ => 1,
+                        }
+                    };
+                    if rc2 != 0 {
+                        let _ = store.bg_remove(id);
+                        return format!(
+                            "任务 [{id}]（pid {}）进程已不存在，已清理记录",
+                            r.pid
+                        );
                     }
                     let _ = store.bg_remove(id);
                     tracing::info!("bg_manage 终止后台任务 [{id}] pid {} cmd {}", r.pid, r.cmd);

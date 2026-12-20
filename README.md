@@ -1,6 +1,7 @@
 # lyzbot
 
 低资源占用、高性能的 Rust agent harness —— 11MB 单二进制、空闲 ≈15MB；QQ + 企业微信 + 个人微信（ClawBot 官方通道）三通道，工具走子进程 JSONL 协议。
+安装：Linux 见 [INSTALL.md](INSTALL.md)，Windows 原生见 [INSTALL-windows.md](INSTALL-windows.md)。
 
 ## 特性（当前）
 
