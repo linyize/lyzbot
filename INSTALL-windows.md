@@ -250,13 +250,68 @@ WinSW（把 exe 包成服务，`<onfailure action="restart" delay="5 sec"/>`）�
 
 ## 7. 升级与备份
 
+> 升级 = 换掉 `lyzbot.exe` + 重启通道进程；`%USERPROFILE%\.lyzbot\` 里的配置/数据库/工具不用动（新版本若改了库结构会自动迁移，仍建议先备份）。
+
+### 7.1 一句话流程（脚本，推荐）
+
+仓库自带 `scripts\upgrade-windows.ps1`：**备份数据 → 停服务/杀进程 → git pull → cargo build --release → 覆盖 exe → 重启服务** 一键完成：
+
 ```powershell
-Stop-Process -Name lyzbot -Force            # 或停服务；exe 被占用时覆盖会失败
+# 有 WinSW 服务时（服务名按你注册的来，可多个）：
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 -Services lyzbot-qq,lyzbot-wecom,lyzbot-weixin
+
+# 没有服务（vbs 启动文件夹 / 任务计划 / 手动跑）时：只装不启，装完自己启动
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1
+```
+
+- 维护者直接发你编译好的 `lyzbot.exe`/zip（没装 Rust 环境时）：停进程 → 覆盖 `%USERPROFILE%\.local\bin\lyzbot.exe` → 启动即可，跳过脚本里的 git/cargo 步骤（或 `-NoBuild` 复用已有 `target\release\lyzbot.exe`）。
+- 产物的备份目录是 `%USERPROFILE%\.lyzbot.backup-<时间戳>`，确认新版本正常后可删。
+
+### 7.2 手工步骤（逐步）
+
+```powershell
+# 1) 备份数据目录（含 config.toml 密钥，放本机，别外传）
+Copy-Item "$env:USERPROFILE\.lyzbot" "$env:USERPROFILE\.lyzbot.backup-$(Get-Date -Format yyyyMMdd-HHmmss)" -Recurse
+
+# 2) 停所有 lyzbot 进程（通道进程会锁住 exe，不先停 copy 会报“文件被占用”）
+#    有 WinSW 服务：先停服务
+#    .\lyzbot-qq.exe stop ; .\lyzbot-wecom.exe stop ; .\lyzbot-weixin.exe stop
+#    再确认没有残留：
+Get-Process lyzbot -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
+Get-Process lyzbot -ErrorAction SilentlyContinue      # 应该没有任何输出
+#    （任务计划注册的：schtasks /end /tn lyzbot-qq 也可以）
+
+# 3) 拉新代码并构建
 cd $env:USERPROFILE\lyzbot
-git pull
+git pull --ff-only            # 报错说明本地有改动：git stash 或 git checkout . 后重试
 cargo build --release
-copy /Y target\release\lyzbot.exe $env:USERPROFILE\.local\bin\lyzbot.exe
-# 重新启动（vbs / 服务）
+
+# 4) 覆盖可执行文件
+copy /Y target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
+
+# 5) 验证版本再启动
+lyzbot --version             # 显示新版本号
+# 按你的常驻方式启动：WinSW → .\lyzbot-qq.exe start；任务计划 → schtasks /run /tn lyzbot-qq；
+# vbs → 双击 %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup 下的 vbs（或重登录）
+```
+
+### 7.3 升级后验证
+
+1. `lyzbot --version` 是预期版本
+2. `lyzbot tools` 仍能列出工具（tools JSON 没动过应该还在）
+3. 通道日志有「收到[微信]/QQ 网关就绪/企微订阅成功」之类启动行，手机发一条消息能正常回复
+4. `Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'"` 每个通道**各 1 条**（没有多余实例）
+5. 会话历史还在（`%USERPROFILE%\.lyzbot\lyzbot.db` 未被动过）
+
+### 7.4 回滚
+
+```powershell
+Get-Process lyzbot -ErrorAction SilentlyContinue | Stop-Process -Force   # 或停服务
+Copy-Item "$env:USERPROFILE\.lyzbot.backup-<时间戳>" "$env:USERPROFILE\.lyzbot" -Recurse -Force   # 数据回退
+# 源码回退到旧提交再构建（有 git 的情况）：
+cd $env:USERPROFILE\lyzbot ; git log --oneline -5 ; git checkout <旧commit> ; cargo build --release
+copy /Y target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
+# 或直接把手头旧的 lyzbot.exe 拷回去
 ```
 
 - **备份**：整个 `%USERPROFILE%\.lyzbot\`（`lyzbot.db` 存会话/记忆/cron；`config.toml` 含密钥，别进 git / 别传公共网盘）。
