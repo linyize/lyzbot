@@ -265,7 +265,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1
 ```
 
 - 维护者直接发你编译好的 `lyzbot.exe`/zip（没装 Rust 环境时）：停进程 → 覆盖 `%USERPROFILE%\.local\bin\lyzbot.exe` → 启动即可，跳过脚本里的 git/cargo 步骤（或 `-NoBuild` 复用已有 `target\release\lyzbot.exe`）。
-- 产物的备份目录是 `%USERPROFILE%\.lyzbot.backup-<时间戳>`，确认新版本正常后可删。
+- 产物的备份目录是 `%USERPROFILE%\.lyzbot.backup-<时间戳>`，旧 exe 备份在 `%USERPROFILE%\.local\bin\lyzbot.exe.bak-<时间戳>`，确认新版本正常后可删。
+- 脚本为 UTF-8 with BOM（PowerShell 5.1 可解析）；若仍报 ParserError 用 PowerShell 7：`pwsh -File scripts\upgrade-windows.ps1 ...`。
+- `-NoBuild` 会校验 `target\release\lyzbot.exe` 不早于最新提交，过期会报错提示重编。
 
 ### 7.2 手工步骤（逐步）
 
@@ -297,8 +299,8 @@ lyzbot --version             # 显示新版本号
 
 ### 7.3 升级后验证
 
-1. `lyzbot --version` 是预期版本
-2. `lyzbot tools` 仍能列出工具（tools JSON 没动过应该还在）
+1. `lyzbot --version` 是预期版本（形如 `lyzbot 0.1.1 (git <短哈希>)`，短哈希可与 `git rev-parse --short HEAD` 对照）
+2. `lyzbot tools` 仍能列出工具（tools JSON 没动过应该还在）；再真调一次：`lyzbot chat "用 terminal 跑 echo hi，把输出告诉我"` 应回 `hi`
 3. 通道日志有「收到[微信]/QQ 网关就绪/企微订阅成功」之类启动行，手机发一条消息能正常回复
 4. `Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'"` 每个通道**各 1 条**（没有多余实例）
 5. 会话历史还在（`%USERPROFILE%\.lyzbot\lyzbot.db` 未被动过）
@@ -307,11 +309,14 @@ lyzbot --version             # 显示新版本号
 
 ```powershell
 Get-Process lyzbot -ErrorAction SilentlyContinue | Stop-Process -Force   # 或停服务
-Copy-Item "$env:USERPROFILE\.lyzbot.backup-<时间戳>" "$env:USERPROFILE\.lyzbot" -Recurse -Force   # 数据回退
-# 源码回退到旧提交再构建（有 git 的情况）：
+# 数据回退：必须先删目标目录，否则 Copy-Item 会把备份嵌套拷进去而不是覆盖
+Remove-Item "$env:USERPROFILE\.lyzbot" -Recurse -Force
+Copy-Item "$env:USERPROFILE\.lyzbot.backup-<时间戳>" "$env:USERPROFILE\.lyzbot" -Recurse -Force
+# exe 回退：用升级脚本留的旧 exe 备份（lyzbot.exe.bak-<时间戳>）
+copy /Y "$env:USERPROFILE\.local\bin\lyzbot.exe.bak-<时间戳>" "$env:USERPROFILE\.local\bin\lyzbot.exe"
+# 或源码回退到旧提交再构建（有 git 的情况）：
 cd $env:USERPROFILE\lyzbot ; git log --oneline -5 ; git checkout <旧commit> ; cargo build --release
 copy /Y target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
-# 或直接把手头旧的 lyzbot.exe 拷回去
 ```
 
 - **备份**：整个 `%USERPROFILE%\.lyzbot\`（`lyzbot.db` 存会话/记忆/cron；`config.toml` 含密钥，别进 git / 别传公共网盘）。

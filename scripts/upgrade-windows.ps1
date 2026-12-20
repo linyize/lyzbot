@@ -1,11 +1,13 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 lyzbot Windows 升级脚本
 用法（在仓库根目录或任意位置）：
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 -Services lyzbot-qq,lyzbot-weixin
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 -NoBuild   # 只用已有产物
-步骤：备份数据目录 → 停服务/杀进程（解锁 exe）→ git pull → cargo build --release → 覆盖 lyzbot.exe → 重启服务。
+说明：本文件保存为 UTF-8 with BOM（Windows PowerShell 5.1 才能正确解析中文，勿改存成无 BOM）。
+步骤：备份数据目录 + 备份旧 exe → 停服务/杀进程（解锁 exe）→ git pull → cargo build --release
+      → 校验产物不旧于最新提交 → 覆盖 lyzbot.exe → 重启服务。
 不指定 -Services 时只装不启，由你按自己的常驻方式手动启动。
 #>
 param(
@@ -21,27 +23,34 @@ $data = "$env:USERPROFILE\.lyzbot"
 if (Test-Path $data) {
     $bk = "$env:USERPROFILE\.lyzbot.backup-$(Get-Date -Format yyyyMMdd-HHmmss)"
     Copy-Item $data $bk -Recurse
-    Write-Host "[1/4] 已备份数据目录 → $bk"
+    Write-Host "[1/5] 已备份数据目录 → $bk"
 } else {
-    Write-Host "[1/4] 未发现 $data（跳过备份）"
+    Write-Host "[1/5] 未发现 $data（跳过数据备份）"
+}
+# 备份当前安装的旧 exe（回滚直接拷回）
+$cur = Join-Path $InstallDir "lyzbot.exe"
+if (Test-Path $cur) {
+    $bakName = "lyzbot.exe.bak-$(Get-Date -Format yyyyMMdd-HHmmss)"
+    Copy-Item $cur (Join-Path $InstallDir $bakName) -Force
+    Write-Host "[1/5] 已备份旧 exe → $(Join-Path $InstallDir $bakName)"
 }
 
 # 1) 停：先停 WinSW/Windows 服务，再杀掉残留 lyzbot.exe（否则覆盖 exe 会报“文件被占用”）
 foreach ($svc in $Services) {
     $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
-    if ($s) { Stop-Service -Name $svc -Force; Write-Host "[2/4] 已停服务 $svc" }
+    if ($s) { Stop-Service -Name $svc -Force; Write-Host "[2/5] 已停服务 $svc" }
     else { Write-Warning "未找到服务 $svc（跳过）" }
 }
 Get-Process lyzbot -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.Id -Force
-    Write-Host "[2/4] 已结束进程 pid=$($_.Id)"
+    Write-Host "[2/5] 已结束进程 pid=$($_.Id)"
 }
 Start-Sleep -Milliseconds 800
 
 # 2) 拉代码 + 构建
 Push-Location $Repo
 try {
-    Write-Host "[3/4] git pull & build ..."
+    Write-Host "[3/5] git pull & build ..."
     git pull --ff-only
     if ($LASTEXITCODE -ne 0) { throw "git pull 失败（本地有未提交改动？先 git stash 或 git checkout . 再试）" }
     if (-not $NoBuild) {
@@ -51,23 +60,31 @@ try {
     $exe = Join-Path $Repo "target\release\lyzbot.exe"
     if (-not (Test-Path $exe)) { throw "找不到构建产物 $exe（可去掉 -NoBuild 重新构建）" }
 
-    # 3) 覆盖
+    # 3) 校验产物不比最新提交旧（-NoBuild 时防装到老产物）
+    $headTs = [int64](git log -1 --format=%ct)
+    $exeUtc = (Get-Item $exe).LastWriteTimeUtc
+    $exeTs = [int64](($exeUtc - [datetime]'1970-01-01T00:00:00Z').TotalSeconds)
+    if ($exeTs -lt $headTs) {
+        throw ("构建产物早于最新提交（产物 {0:yyyy-MM-dd HH:mm:ss} UTC < 提交 {1}）——可能刚 git pull 过，去掉 -NoBuild 重新构建" -f $exeUtc, (git log -1 --format='%h %ci'))
+    }
+
+    # 4) 覆盖并打印版本
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item $exe (Join-Path $InstallDir "lyzbot.exe") -Force
     $v = & (Join-Path $InstallDir "lyzbot.exe") --version
-    Write-Host "[4/4] 已安装：$v"
+    Write-Host "[4/5] 已安装：$v"
 } finally {
     Pop-Location
 }
 
-# 4) 启：重启指定服务；未指定则提示手动启动
+# 5) 启：重启指定服务；未指定则提示手动启动
 if ($Services.Count -gt 0) {
     foreach ($svc in $Services) {
         if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
             Start-Service -Name $svc
-            Write-Host "已启动服务 $svc"
+            Write-Host "[5/5] 已启动服务 $svc"
         }
     }
 } else {
-    Write-Host "未指定 -Services：请按你的常驻方式启动（WinSW 服务 / 任务计划 / 启动文件夹 vbs）。"
+    Write-Host "[5/5] 未指定 -Services：请按你的常驻方式启动（WinSW 服务 / 任务计划 / 启动文件夹 vbs）。"
 }

@@ -28,17 +28,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1
 ```
 
 脚本做的事：
-1. 备份 `%USERPROFILE%\.lyzbot` → `%USERPROFILE%\.lyzbot.backup-<时间戳>`
+1. 备份 `%USERPROFILE%\.lyzbot` → `%USERPROFILE%\.lyzbot.backup-<时间戳>`；**并备份当前安装的旧 exe** → `lyzbot.exe.bak-<时间戳>`（回滚直接拷回，不用重编）
 2. 停止 `-Services` 里列出的服务 + 强制结束所有残留 `lyzbot.exe`
 3. `git pull --ff-only` → `cargo build --release`
-4. 覆盖 `%USERPROFILE%\.local\bin\lyzbot.exe`，打印新版本号
-5. 重新启动 `-Services` 里列出的服务
+4. 校验构建产物不早于最新提交（`-NoBuild` 时防止把上次构建的老产物当新版装上）
+5. 覆盖 `%USERPROFILE%\.local\bin\lyzbot.exe`，打印新版本号（形如 `lyzbot 0.1.1 (git 912e972)`，括号里是源码 git 短哈希，可用于确认装的是哪次提交）
+6. 重新启动 `-Services` 里列出的服务
 
 可选参数：
-- `-NoBuild`：不重新编译，直接用已有的 `target\release\lyzbot.exe`
+- `-NoBuild`：不重新编译，直接用已有的 `target\release\lyzbot.exe`（产物早于最新提交会报错）
 - `-Repo <路径>` / `-InstallDir <路径>`：源码目录 / 安装目录不是默认值时指定
 
-> `git pull` 报错通常是本地有未提交改动：`git stash` 或 `git checkout .` 后重试。
+> `git pull` 报错通常是本地有未提交改动：`git stash` 或 `git checkout .` 后重试。  
+> 脚本文件是 **UTF-8 with BOM**，Windows 自带的 PowerShell 5.1 也能正常解析中文；若你的环境仍报 `ParserError`，改用 PowerShell 7（`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 ...`）。
 
 ## 3. 方式 B：手工升级（逐步，最通用）
 
@@ -80,8 +82,9 @@ lyzbot --version
 
 ## 5. 升级后验证清单
 
-- [ ] `lyzbot --version` 显示新版本号
+- [ ] `lyzbot --version` 显示 `0.1.1 (git <短哈希>)`：版本号随发版递增，括号里是源码提交哈希（可与 `git -C %USERPROFILE%\lyzbot rev-parse --short HEAD` 对照）
 - [ ] `lyzbot tools` 能列出工具（和升级前一样，没变空）
+- [ ] **真调一次工具**：`lyzbot chat "用 terminal 跑 echo hi，把输出告诉我"` 应回 `hi`（只列 JSON 不算，要证明工具跑得起来）
 - [ ] 通道启动日志正常（QQ「QQ 网关就绪」/ 企微「长连接订阅成功 ✅」/ 微信收到消息即正常）
 - [ ] 手机发一条消息，能收到回复
 - [ ] `Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'"` 每个通道**只有 1 条**（没有重复实例，同 bot 多实例会互踢）
@@ -93,17 +96,22 @@ lyzbot --version
 # 1) 停进程/服务（同上）
 Get-Process lyzbot -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
 
-# 2) 数据回退（如果新版本改过数据）
+# 2) 数据回退（如果新版本改过数据）——注意：目标已存在时直接 Copy-Item 目录会“嵌套”进去而不是覆盖！
+Remove-Item "$env:USERPROFILE\.lyzbot" -Recurse -Force
 Copy-Item "$env:USERPROFILE\.lyzbot.backup-<时间戳>" "$env:USERPROFILE\.lyzbot" -Recurse -Force
 
-# 3a) 有源码：回退到旧提交重新构建
+# 3a) 回退 exe（最省事）：用升级脚本留下的旧 exe 备份
+Get-ChildItem "$env:USERPROFILE\.local\bin\lyzbot.exe.bak-*" | Sort-Object LastWriteTime -Descending | Select-Object -First 3
+copy /Y "$env:USERPROFILE\.local\bin\lyzbot.exe.bak-<时间戳>" "$env:USERPROFILE\.local\bin\lyzbot.exe"
+
+# 3b) 或源码回退到旧提交重新构建（没有 exe 备份时）
 cd $env:USERPROFILE\lyzbot
 git log --oneline -5                 # 找到升级前的 commit
 git checkout <旧commit>
 cargo build --release
 copy /Y target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
 
-# 3b) 或直接把手头旧的 lyzbot.exe 拷回安装目录，然后重新启动服务
+# 4) 重新启动服务 / 启动脚本
 ```
 
 ## 7. 常见问题（升级相关）

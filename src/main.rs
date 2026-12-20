@@ -64,7 +64,12 @@ enum CronCmd {
 }
 
 #[derive(Parser)]
-#[command(name = "lyzbot", version, about = "轻量 Rust agent harness（QQ 通道）")]
+#[command(
+    name = "lyzbot",
+    version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("LYZBOT_GIT_SHA"), ")"),
+    about = "轻量 Rust agent harness（QQ 通道）"
+)]
 struct Cli {
     /// profile 名：数据隔离到 ~/.lyzbot/profiles/<name>（不设=default，即 ~/.lyzbot）。也可用环境变量 LYZBOT_PROFILE
     #[arg(long, global = true)]
