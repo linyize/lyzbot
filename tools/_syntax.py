@@ -32,14 +32,17 @@ def check_file_syntax(path):
                 return f"YAML 语法错误: {e}"
         elif ext == ".toml":
             try:
-                import tomllib  # noqa
-            except ImportError:
+                import _toml as tomllib  # noqa
+            except Exception:
                 return None
             try:
                 tomllib.loads(open(path, "r", encoding="utf-8").read())
             except Exception as e:
                 return f"TOML 语法错误: {e}"
         elif ext == ".sh":
+            import shutil
+            if not shutil.which("bash"):
+                return None  # Windows 无 bash：跳过 shell 语法检查
             r = subprocess.run(["bash", "-n", path], capture_output=True, text=True, timeout=10)
             if r.returncode != 0:
                 msg = (r.stderr.strip().splitlines() or ["bash -n 失败"])[-1]

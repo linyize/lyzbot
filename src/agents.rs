@@ -192,7 +192,10 @@ impl<'a> Agent<'a> {
                     let args: serde_json::Value =
                         serde_json::from_str(&tc.arguments).unwrap_or_default();
                     let path = args["path"].as_str().unwrap_or("").trim().to_string();
-                    let out = if path.starts_with('/') && std::path::Path::new(&path).is_file() {
+                    // 跨平台绝对路径（Linux: /…；Windows: C:\… / C:/… / \\server\…）
+                    let out = if std::path::Path::new(&path).is_absolute()
+                        && std::path::Path::new(&path).is_file()
+                    {
                         self.outbox.lock().unwrap().push(path.clone());
                         tracing::info!("send_media 排队: {path}");
                         format!("已加入发送队列: {path}")
@@ -696,7 +699,7 @@ impl<'a> Agent<'a> {
                                             if v["ok"].as_bool().unwrap_or(false) {
                                                 let path =
                                                     v["text"].as_str().unwrap_or("").to_string();
-                                                if path.starts_with('/')
+                                                if std::path::Path::new(&path).is_absolute()
                                                     && std::path::Path::new(&path).is_file()
                                                 {
                                                     attempted_send = true;
@@ -905,6 +908,7 @@ impl<'a> Agent<'a> {
                                 let script_ok = script.is_empty()
                                     || (!script.contains("..")
                                         && !script.starts_with('/')
+                                        && !std::path::Path::new(script).is_absolute()
                                         && crate::config::data_dir().join("scripts").join(script).is_file());
                                 if expr.split_whitespace().count() != 5 {
                                     "ERROR: expr 必须是 5 字段 cron（分 时 日 月 周，本地时间，例 \"30 9 * * *\" 每天 9:30）".to_string()

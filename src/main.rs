@@ -1837,7 +1837,7 @@ async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (Stri
     let mut script_out = String::new();
     if !row.script.trim().is_empty() {
         let name = row.script.trim();
-        if name.contains("..") || name.starts_with('/') {
+        if name.contains("..") || name.starts_with('/') || std::path::Path::new(name).is_absolute() {
             script_out = "（script 名非法，需为 scripts/ 下相对名，已忽略）".to_string();
         } else {
             let path = config::data_dir().join("scripts").join(name);
@@ -2202,7 +2202,8 @@ fn split_media(text: &str) -> (String, Vec<String>) {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("MEDIA:") {
             let p = rest.trim();
-            if p.starts_with('/') {
+            // 平台绝对路径都接受（Linux /…；Windows C:\… / C:/…）
+            if p.starts_with('/') || std::path::Path::new(p).is_absolute() {
                 paths.push(p.to_string());
                 continue;
             }

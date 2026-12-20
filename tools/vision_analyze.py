@@ -7,7 +7,8 @@ import base64
 import json
 import os
 import sys
-import tomllib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _toml as tomllib  # 3.11+ 走标准库，老版本走内置迷你解析器
 import urllib.request
 
 EXT_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",

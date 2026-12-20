@@ -3,7 +3,7 @@
 协议: stdin 一行 JSON {"id":..., "args":{"path":"/abs/path", "content":"..."}}
 允许写入 /tmp 或主目录下，但拒绝敏感目录。
 """
-import sys, os, json
+import sys, os, json, tempfile, re
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _syntax import check_file_syntax  # noqa: E402
@@ -18,11 +18,19 @@ def main():
     content = args.get("content", "")
     if not path or not os.path.isabs(path):
         return {"type": "result", "ok": False, "text": "path 必须是绝对路径"}
-    real = os.path.realpath(os.path.dirname(path) or "/") + "/" + os.path.basename(path)
-    home = os.path.expanduser("~")
-    if not (real.startswith("/tmp/") or real.startswith(home + "/")):
-        return {"type": "result", "ok": False, "text": "只允许写 /tmp 或主目录下"}
-    parts = real.split("/")
+    real = os.path.realpath(path)
+    home = os.path.realpath(os.path.expanduser("~"))
+    tmp = os.path.realpath(tempfile.gettempdir())
+
+    def _under(child, parent):
+        try:
+            return os.path.commonpath([os.path.normcase(child), os.path.normcase(parent)]) == os.path.normcase(parent)
+        except ValueError:  # 不同盘符
+            return False
+
+    if not (_under(real, tmp) or _under(real, home)):
+        return {"type": "result", "ok": False, "text": "只允许写临时目录或主目录下"}
+    parts = re.split(r"[\\/]", real)
     if any(p in SENSITIVE for p in parts):
         return {"type": "result", "ok": False, "text": "该路径属于敏感目录，拒绝写入"}
     os.makedirs(os.path.dirname(real), exist_ok=True)

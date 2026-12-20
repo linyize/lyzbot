@@ -8,7 +8,8 @@ req = json.loads(sys.stdin.readline())
 args = req.get("args", {})
 keyword = (args.get("keyword") or "").lower()
 ext = (args.get("ext") or "").lower().lstrip(".")
-dirs = args.get("dirs") or [os.path.expanduser("~"), "/tmp"]
+import tempfile
+dirs = args.get("dirs") or [os.path.expanduser("~"), tempfile.gettempdir()]
 maxn = int(args.get("max") or 20)
 
 SKIP = {".cache", ".git", ".config", ".local", ".hermes", ".lyzbot", "target",

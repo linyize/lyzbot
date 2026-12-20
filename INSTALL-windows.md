@@ -133,6 +133,8 @@ web_tools = true
 | `send_voice`（TTS） | `edge-tts`、`pilk` + 系统 `ffmpeg` | `py -m pip install edge-tts pilk` |
 | `voice_asr` | 本地 ASR 服务（如 llama-server 跑语音模型） | 很重，按需 |
 
+> Python 版本：建议 3.11+（`tomllib` 是标准库）。3.9/3.10 也能跑——`web_search` / `web_fetch` / `vision_analyze` 现在走工具自带的 `_toml.py` 兼容层（3.11+ 用标准库，老版本用内置迷你解析器），不再因为缺 `tomllib` 读不到 `config.toml` 的 key。
+
 > `send_media` / `send_voice` / `ask_user` / `delegate_task` / `cron_manage` / `skill_view` / `skill_manage` / `tool_search` 等是**内置工具**（编译进 exe），不在 `tools/*.json` 里。
 
 ---
@@ -241,6 +243,9 @@ WinSW（把 exe 包成服务，`<onfailure action="restart" delay="5 sec"/>`）�
 | 同 bot 频繁掉线 | 是不是有第二个 lyzbot 实例 / 另一个工具也用这个 bot |
 | 覆盖 exe 报占用 | 先停进程/服务（通道进程会锁 exe）再 copy |
 | `terminal` 报找不到 bash | 见 3.1 |
+| `web_search` 报 `401 Authentication Fails` | 老版工具在 Python<3.11 下读不到 `config.toml` 的 api_key：升级 `tools/*.py`（新版带 `_toml.py` 兼容层）或装 Python 3.11+ |
+| `browser` 报 `No module named 'fcntl'` | 老版 `browser.py` 只支持 POSIX 文件锁：升级新版（Windows 走 `msvcrt` 锁）且需 `pip install playwright && playwright install chromium` |
+| `send_media` 报「文件不存在或不是绝对路径」 | 老版代码只认 Linux `/` 开头路径：升级新版（`Path::is_absolute()`，`C:\…` 也可） |
 | `/restart` 报重启失败 | Windows 无 systemd-run，正常；用服务/任务重启 |
 | cron 不触发 | cron 只在对应通道进程里 tick：`lyzbot wecom` 只跑 `wecom:` 前缀，`lyzbot qq` 只跑 `qq:` |
 | hooks / cron `--script` 里的 `.sh` 没生效 | Windows 不支持 `.sh`（会打 warn 跳过）：改写为 `.py`（用 `python` 跑，无需 bash） |

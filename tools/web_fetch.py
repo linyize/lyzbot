@@ -20,7 +20,8 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
 def load_cfg():
     p = os.path.expanduser("~/.lyzbot/config.toml")
     try:
-        import tomllib
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import _toml as tomllib  # 3.11+ 走标准库，老版本走内置迷你解析器
         cfg = tomllib.load(open(p, "rb"))
         m = cfg.get("model", {})
         key = m.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")

@@ -26,10 +26,25 @@ args：
 公共可选：headless(default true), proxy("http://127.0.0.1:7890"), timeout_ms(default 30000),
   session("名字", 可选；每个 session 独立 profile 目录+锁，不同 session 可并行；default=原名)
 """
-import sys, os, json, fcntl
+import sys, os, json, tempfile
+
+try:  # POSIX 文件锁
+    import fcntl
+
+    def _lock_ex(f):
+        fcntl.flock(f, fcntl.LOCK_EX)
+except ImportError:  # Windows：msvcrt.locking 阻塞锁
+    import msvcrt
+
+    def _lock_ex(f):
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        except Exception:
+            pass
 
 PROFILE_DIR = os.path.expanduser("~/.lyzbot/browser_profile")
-LOCK_FILE = "/tmp/lyzbot_browser.lock"
+LOCK_FILE = os.path.join(tempfile.gettempdir(), "lyzbot_browser.lock")
 
 
 def session_paths(name):
@@ -42,7 +57,7 @@ def session_paths(name):
         raise ValueError("session 名只能 [A-Za-z0-9_-]，≤32 字符")
     return (
         os.path.expanduser(f"~/.lyzbot/browser_profile_{n}"),
-        f"/tmp/lyzbot_browser_{n}.lock",
+        os.path.join(tempfile.gettempdir(), f"lyzbot_browser_{n}.lock"),
     )
 
 
@@ -150,7 +165,7 @@ def main():
 
     # 同 session 内串行化（不同 session 各自独立 profile/锁，可并发）
     lockf = open(lock_file, "w")
-    fcntl.flock(lockf, fcntl.LOCK_EX)
+    _lock_ex(lockf)
 
     from playwright.sync_api import sync_playwright
 
