@@ -9,6 +9,9 @@ pub struct Config {
     pub qq: Option<QqCfg>,
     #[serde(default)]
     pub wecom: Option<WecomCfg>,
+    /// 个人微信 ClawBot 官方通道（腾讯 iLink Bot API）；登录凭据存 <data_dir>/weixin_session.json
+    #[serde(default)]
+    pub weixin: Option<WeixinCfg>,
     #[serde(default)]
     pub db_path: Option<String>,
     #[serde(default)]
@@ -81,6 +84,17 @@ pub struct QqCfg {
 pub struct WecomCfg {
     pub bot_id: String,
     pub secret: String,
+}
+
+/// 微信 ClawBot 官方通道配置（全部可省；登录凭据由 `lyzbot weixin login` 写入 weixin_session.json）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WeixinCfg {
+    /// iLink API 基地址，默认 https://ilinkai.weixin.qq.com（登录后以服务端返回的 baseurl 为准）
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// CDN 基地址，默认 https://novac2c.cdn.weixin.qq.com/c2c
+    #[serde(default)]
+    pub cdn_base_url: Option<String>,
 }
 
 pub fn home() -> PathBuf {

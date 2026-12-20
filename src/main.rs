@@ -27,6 +27,12 @@ enum QqCmd {
 }
 
 #[derive(Subcommand)]
+enum WeixinCmd {
+    /// 扫码绑定个人微信（微信 ClawBot 官方通道）：打印链接，手机微信打开确认
+    Login,
+}
+
+#[derive(Subcommand)]
 enum ApproveCmd {
     /// 列出「始终允许」白名单工具
     List,
@@ -76,6 +82,11 @@ enum Cmd {
     },
     /// 起企业微信「智能机器人」长连接通道（常驻）
     Wecom,
+    /// 起个人微信 ClawBot 官方通道（常驻）；weixin login = 扫码绑定
+    Weixin {
+        #[command(subcommand)]
+        sub: Option<WeixinCmd>,
+    },
     /// 本地调试：直接对话
     Chat { prompt: String },
     /// 初始化 ~/.lyzbot 目录与示例配置
@@ -356,9 +367,9 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             "cron 表达式要 5 个字段：分 时 日 月 周（例：\"30 9 * * *\" 每天 9:30）"
                         );
                     }
-                    if !(target.starts_with("qq:") || target.starts_with("wecom:") || target == "local") {
+                    if !(target.starts_with("qq:") || target.starts_with("wecom:") || target.starts_with("weixin:") || target == "local") {
                         anyhow::bail!(
-                            "target 要以 qq: 或 wecom: 开头（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid>），或 \"local\"（不推送，结果写 <data_dir>/cron/output/<id>.md）"
+                            "target 要以 qq: / wecom: / weixin: 开头（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid> / weixin:<userid>），或 \"local\"（不推送，结果写 <data_dir>/cron/output/<id>.md）"
                         );
                     }
                     if prompt.trim().is_empty() && script.trim().is_empty() {
@@ -366,7 +377,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                     let id = store.cron_add(&expr, &prompt, &target, &script)?;
                     println!("已添加定时任务 [{id}] {expr} → {target}");
-                    println!("（对应通道进程在跑即生效：QQ=lyzbot.service，企微=lyzbot-wecom）");
+                    println!("（对应通道进程在跑即生效：QQ=lyzbot.service，企微=lyzbot-wecom，微信=lyzbot-weixin）");
                 }
                 CronCmd::Rm { id } => {
                     println!("{}", if store.cron_remove(id)? { "已删除" } else { "未找到该任务" });
@@ -1050,6 +1061,298 @@ client_secret = "你的 QQ 机器人 ClientSecret"
 
             client.run(tx).await?;
         }
+        Cmd::Weixin { sub } => {
+            let cfg = Arc::new(config::Config::load()?);
+            let wcfg = cfg.weixin.clone().unwrap_or_default();
+            let client = Arc::new(channel::weixin::WeixinClient::new(wcfg));
+            if matches!(sub, Some(WeixinCmd::Login)) {
+                client.login().await?;
+                return Ok(());
+            }
+            if !client.has_session() {
+                anyhow::bail!(
+                    "尚未绑定微信：先运行 `lyzbot --profile weixin weixin login`（手机微信打开链接确认）"
+                );
+            }
+            // 上次 /restart 重启回来 → 发确认
+            if let Some(t) = take_restart_notify("weixin:") {
+                if let Some(target) = channel::weixin::Target::parse(&t) {
+                    let c = client.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..30 {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            if c.send_proactive(&target, "✅ lyzbot 已重启，服务恢复正常。").await.is_ok() {
+                                tracing::info!("重启确认已发送(微信) → {t}");
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            respawn_bg_watchers_weixin(&cfg, &client);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::weixin::Inbound>(64);
+
+            let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let exec_rx = exec::SessionExec::new();
+            let cfg2 = cfg.clone();
+            let c2 = client.clone();
+            let pend2 = pending.clone();
+            tokio::spawn(async move {
+                while let Some(mut inb) = rx.recv().await {
+                    let sess0 = inb.target.session_key();
+                    // 主人白名单（config.owners 非空时生效）
+                    if !cfg2.owners.is_empty() && !cfg2.owners.iter().any(|o| o == &inb.sender) {
+                        tracing::warn!(%sess0, "非主人消息已忽略(微信): sender={}", inb.sender);
+                        let _ = c2.respond(&inb.target, &inb.context_token, "⛔ 本机器人仅限主人使用。").await;
+                        continue;
+                    }
+                    // /restart 自重启
+                    if matches!(inb.content.trim(), "/restart" | "/重启") {
+                        tracing::info!(%sess0, "收到 /restart，触发服务重启(微信)");
+                        match trigger_self_restart(&inb.target.session_key()) {
+                            Ok(_) => {
+                                let _ = c2.respond(&inb.target, &inb.context_token, "♻️ 正在重启 lyzbot…（约 2 秒后重启，回来后会再发一条确认）").await;
+                            }
+                            Err(e) => {
+                                let _ = c2.respond(&inb.target, &inb.context_token, &format!("重启失败: {e}")).await;
+                            }
+                        }
+                        continue;
+                    }
+                    // /stop 停止指令：中断本会话在跑的任务
+                    if exec::is_stop_command(&inb.content) {
+                        let n = exec_rx.abort_all(&sess0);
+                        tracing::info!(session = %sess0, "收到中断指令（{}），abort {n} 个任务", inb.content.trim());
+                        let msg = if n > 0 { "⏹ 已中断当前任务。" } else { "当前没有在执行的任务。" };
+                        let _ = c2.respond(&inb.target, &inb.context_token, msg).await;
+                        continue;
+                    }
+                    // 内置会话命令：/new /help /undo /usage /status /skills /tools
+                    if let Ok(st) = store::Store::open(&cfg2.db_path()) {
+                        if let Some(reply) = exec::session_command(&inb.content, &st, &cfg2, &sess0) {
+                            let _ = c2.respond(&inb.target, &inb.context_token, &reply).await;
+                            continue;
+                        }
+                    }
+                    // /model 切换模型
+                    if let Some(reply) = model_command(&inb.content, &cfg2) {
+                        let _ = c2.respond(&inb.target, &inb.context_token, &reply).await;
+                        continue;
+                    }
+                    // /retry：撤掉上一轮并重发上一条用户消息
+                    if inb.content.trim().eq_ignore_ascii_case("/retry") {
+                        match store::Store::open(&cfg2.db_path())
+                            .and_then(|st| st.pop_last_exchange(&sess0))
+                        {
+                            Ok(Some(prev)) => {
+                                tracing::info!(%sess0, "/retry 重发上一条用户消息");
+                                inb.content = prev;
+                            }
+                            Ok(None) => {
+                                let _ = c2.respond(&inb.target, &inb.context_token, "没有可重试的上一条消息").await;
+                                continue;
+                            }
+                            Err(e) => {
+                                let _ = c2.respond(&inb.target, &inb.context_token, &format!("/retry 失败: {e}")).await;
+                                continue;
+                            }
+                        }
+                    }
+                    // /compress：立即压缩历史为摘要
+                    if inb.content.trim().eq_ignore_ascii_case("/compress") {
+                        let reply = compress_command(&cfg2, &sess0).await;
+                        let _ = c2.respond(&inb.target, &inb.context_token, &reply).await;
+                        continue;
+                    }
+                    // /agents：本会话执行中的任务数
+                    if inb.content.trim().eq_ignore_ascii_case("/agents") {
+                        let n = exec_rx.count(&sess0);
+                        let _ = c2.respond(&inb.target, &inb.context_token, &format!("本会话运行/排队中的任务: {n} 个")).await;
+                        continue;
+                    }
+                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
+                        match kind {
+                            approve::PendingKind::Approval => {
+                                if let Some(v) = approve::verdict(&inb.content) {
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "微信审批回答: {v:?}");
+                                        let _ = pend.tx.send(approve::Answer::Decision(v));
+                                        let _ = c2.respond(&inb.target, &inb.context_token, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" }).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Choice { options } => {
+                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
+                                    if idxs.len() == 1 {
+                                        let label = options[idxs[0]].clone();
+                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                            tracing::info!(%sess0, "微信文字选择: {label}");
+                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
+                                            let _ = c2.respond(&inb.target, &inb.context_token, &format!("✅ 已选择：{label}")).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Multi { options } => {
+                                let ans = approve::multi_answer_text(&inb.content, &options);
+                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                    tracing::info!(%sess0, "微信文字作答(多选): {}", inb.content.trim());
+                                    let _ = pend.tx.send(approve::Answer::Text(ans));
+                                    let _ = c2.respond(&inb.target, &inb.context_token, "✅ 已收到你的作答。").await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let cfg3 = cfg2.clone();
+                    let c3 = c2.clone();
+                    let pend3 = pend2.clone();
+                    let exec3 = exec_rx.clone();
+                    let tid = exec3.next_id();
+                    let reg_session = inb.target.session_key();
+                    let jh = tokio::spawn(async move {
+                        let session = inb.target.session_key();
+                        let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
+                        // 同会话串行：拿到会话锁才开跑；上一条未完则排队
+                        let slock = exec3.lock_for(&session);
+                        let _sl = match slock.try_lock() {
+                            Ok(g) => {
+                                let n = steer::clear(&session);
+                                if n > 0 {
+                                    tracing::warn!(%session, "丢弃 {n} 条陈旧中途补充");
+                                }
+                                g
+                            }
+                            Err(_) => {
+                                steer::push(&session, &inb.content);
+                                tracing::info!(%session, "会话忙，已作为中途补充注入[微信]: {}", inb.content);
+                                let _ = c3
+                                    .respond(&inb.target, &inb.context_token, "⏳ 上一条还在执行，已把你的话作为中途补充注入（/stop 可中断）")
+                                    .await;
+                                return;
+                            }
+                        };
+                        tracing::info!(%session, "收到[微信]: {}", &inb.content);
+                        let store = match store::Store::open(&cfg3.db_path()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!("store: {e}");
+                                return;
+                            }
+                        };
+                        let reg = match tools::ToolRegistry::discover(&cfg3.tools_dir()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::error!("tools: {e}");
+                                return;
+                            }
+                        };
+                        let outbox = std::sync::Mutex::new(Vec::new());
+                        let bg_jobs = std::sync::Mutex::new(Vec::new());
+                        // 审批提示发送任务：微信无按钮卡片，发纯文本（回复 允许/拒绝 或数字选择）
+                        let (ntx, mut nrx) = tokio::sync::mpsc::channel::<approve::Prompt>(4);
+                        {
+                            let c4 = c3.clone();
+                            let t4 = inb.target.clone();
+                            let ctx4 = inb.context_token.clone();
+                            tokio::spawn(async move {
+                                while let Some(p) = nrx.recv().await {
+                                    let r = match p {
+                                        approve::Prompt::Approval { text } => {
+                                            let msg = format!("⚠️ 工具执行审批\n{text}\n\n回复「允许」「始终允许」或「拒绝」");
+                                            c4.respond(&t4, &ctx4, &msg).await
+                                        }
+                                        approve::Prompt::Ask { question, options } => {
+                                            let body = approve::multi_prompt_text(&question, &options);
+                                            c4.respond(&t4, &ctx4, &body).await
+                                        }
+                                        approve::Prompt::AskMulti { question, options } => {
+                                            let txt = approve::multi_prompt_text(&question, &options);
+                                            c4.respond(&t4, &ctx4, &txt).await
+                                        }
+                                    };
+                                    if let Err(e) = r {
+                                        tracing::error!("微信审批提示发送失败: {e}");
+                                    }
+                                }
+                            });
+                        }
+                        let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let mut reply = match agent.run(&session, &inb.content).await {
+                            Ok(r) => r,
+                            Err(e) => format!("出错: {e}"),
+                        };
+                        // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
+                        while let Some(extra) = steer::take(&session) {
+                            tracing::info!(%session, "收尾时消费中途补充[微信]: {}", extra.chars().take(60).collect::<String>());
+                            let r2 = match agent.run(&session, &format!("[用户中途补充] {extra}")).await {
+                                Ok(r) => r,
+                                Err(e) => format!("出错: {e}"),
+                            };
+                            if !reply.is_empty() {
+                                reply.push('\n');
+                            }
+                            reply.push_str(&r2);
+                        }
+                        let (text, mut media) = split_media(&reply);
+                        media.extend(outbox.into_inner().unwrap());
+                        if !text.is_empty() {
+                            if let Err(e) = c3.respond(&inb.target, &inb.context_token, &text).await {
+                                tracing::error!("微信回复失败: {e}");
+                            }
+                        }
+                        for p in media {
+                            if let Err(e) = c3.send_media(&inb.target, &inb.context_token, &p).await {
+                                tracing::error!("微信发附件 {p}: {e}");
+                                let _ = c3.respond(&inb.target, &inb.context_token, &format!("[附件发送失败: {p} — {e}]")).await;
+                            }
+                        }
+                        // terminal background 任务完成 → 主动推送到会话
+                        for j in bg_jobs.into_inner().unwrap() {
+                            let c5 = c3.clone();
+                            let t5 = inb.target.clone();
+                            let db5 = cfg3.db_path();
+                            tokio::spawn(async move { watch_bg_job_weixin(&c5, &t5, j, db5).await; });
+                        }
+                        // 后台子代理还没跑完 → 起 watcher，完成后发回会话
+                        if subagents::running(&session) > 0 {
+                            let c6 = c3.clone();
+                            let t6 = inb.target.clone();
+                            let s6 = session.clone();
+                            let cfg6 = cfg3.clone();
+                            let ex6 = exec3.clone();
+                            tokio::spawn(async move {
+                                watch_subagents_weixin(&c6, &t6, &s6, &cfg6, &ex6).await;
+                            });
+                        }
+                    });
+                    exec_rx.register(&reg_session, tid, jh.abort_handle());
+                }
+            });
+
+            // cron tick：本进程只跑 target 以 weixin: 开头的任务
+            {
+                let cfgc = cfg.clone();
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+                    loop {
+                        tick.tick().await;
+                        if let Err(e) = run_cron_weixin(&cfgc, &c).await {
+                            tracing::error!("cron: {e:#}");
+                        }
+                        if let Err(e) = run_cron_local(&cfgc).await {
+                            tracing::error!("cron local: {e:#}");
+                        }
+                    }
+                });
+            }
+
+            client.run(tx).await?;
+        }
     }
     Ok(())
 }
@@ -1429,7 +1732,7 @@ fn trigger_self_restart(target: &str) -> Result<()> {
     let p = dir.join("restart_notify.json");
     std::fs::write(&p, serde_json::json!({"target": target, "ts": ts}).to_string())?;
     let unit = format!("lyzbot-selfrestart-{ts}");
-    let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service";
+    let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service lyzbot-weixin.service";
     let out = std::process::Command::new("systemd-run")
         .args(["--user", "--collect", "--no-block", &format!("--unit={unit}"), "bash", "-c", script])
         .output();
@@ -1702,6 +2005,185 @@ async fn run_cron_wecom(
     Ok(())
 }
 
+/// 同上，微信（iLink）：重启恢复未完成的后台任务 watcher
+fn respawn_bg_watchers_weixin(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::weixin::WeixinClient>,
+) {
+    let Ok(st) = store::Store::open(&cfg.db_path()) else {
+        return;
+    };
+    let Ok(rows) = st.bg_list_prefix("weixin:") else { return };
+    if rows.is_empty() {
+        return;
+    }
+    tracing::info!("重启恢复：{} 个未完成后台任务重新挂 watcher(微信)", rows.len());
+    for r in rows {
+        let Some(target) = channel::weixin::Target::parse(&r.session) else {
+            let _ = st.bg_remove(r.id);
+            continue;
+        };
+        let job = agents::BgJob {
+            id: r.id,
+            pid: r.pid,
+            cmd: r.cmd,
+            log: r.log,
+            rc: r.rc,
+            created_at: r.created_at,
+        };
+        let c = client.clone();
+        let dbp = cfg.db_path();
+        tokio::spawn(async move {
+            watch_bg_job_weixin(&c, &target, job, dbp).await;
+        });
+    }
+}
+
+/// 后台任务 watcher（微信通道，主动消息）
+async fn watch_bg_job_weixin(
+    client: &Arc<channel::weixin::WeixinClient>,
+    target: &channel::weixin::Target,
+    job: agents::BgJob,
+    db_path: std::path::PathBuf,
+) {
+    let store = store::Store::open(&db_path).ok();
+    let deadline = job.created_at + 4 * 3600;
+    let mut i = 0u32;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        i += 1;
+        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+            let msg = format!(
+                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
+                job.cmd,
+                rc.trim(),
+                tail_file(&job.log, 1500)
+            );
+            if let Err(e) = client.send_proactive(target, &msg).await {
+                tracing::error!("微信后台任务通知失败: {e}");
+            }
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now >= deadline {
+            tracing::warn!("后台任务 4h 未完成，停止追踪(微信): {}", job.cmd);
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        if job.id > 0 && i % 5 == 0 {
+            if let Some(st) = &store {
+                if let Ok(None) = st.bg_get(job.id) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 后台子代理 watcher（微信通道，主动消息）
+async fn watch_subagents_weixin(
+    client: &Arc<channel::weixin::WeixinClient>,
+    target: &channel::weixin::Target,
+    session: &str,
+    cfg: &Arc<config::Config>,
+    exec: &exec::SessionExec,
+) {
+    for _ in 0..1800 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Some(reply) = run_subagent_followup(session, cfg, exec).await {
+            if let Err(e) = client.send_proactive(target, &reply).await {
+                tracing::error!("微信子代理结果推送失败: {e}");
+            }
+            if subagents::running(session) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// 微信通道的 cron tick：只处理 target 以 weixin: 开头的任务
+async fn run_cron_weixin(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::weixin::WeixinClient>,
+) -> Result<()> {
+    let store = store::Store::open(&cfg.db_path())?;
+    let mk = cron::minute_key();
+    for row in store.cron_due(mk, "weixin:", cron::is_due_now)? {
+        store.cron_mark_run(row.id, mk)?;
+        let target = match channel::weixin::Target::parse(&row.target) {
+            Some(t) => t,
+            None => {
+                tracing::warn!("cron [{}] target 无法解析: {}", row.id, row.target);
+                continue;
+            }
+        };
+        tracing::info!("cron [{}] 触发 → {}", row.id, row.target);
+        let cfg2 = cfg.clone();
+        let c = client.clone();
+        tokio::spawn(async move {
+            let mut result = exec_cron_job(&cfg2, &row).await;
+            if result.0.starts_with("出错:") {
+                tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                result = exec_cron_job(&cfg2, &row).await;
+            }
+            let (mut text, media) = result;
+            if text.starts_with("出错:") {
+                text = format!("⚠️ 定时任务 [{}] ({}) 执行失败（已自动重试 1 次）\n{}", row.id, row.cron, text);
+            }
+            if !text.is_empty() {
+                let mut ok = false;
+                for attempt in 0..3 {
+                    match c.send_proactive(&target, &text).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("cron 微信推送失败 [{}]（第 {} 次）: {e}", row.id, attempt + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(3 * (attempt + 1) as u64)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    tracing::error!("cron [{}] 微信推送 3 次均失败，结果丢弃", row.id);
+                }
+            }
+            for m in &media {
+                let mut ok = false;
+                for attempt in 0..3 {
+                    match c.send_media(&target, "", m).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("cron 微信附件失败 [{}] {m}（第 {} 次）: {e}", row.id, attempt + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(3 * (attempt + 1) as u64)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    tracing::error!("cron [{}] 微信附件 3 次均失败，丢弃: {m}", row.id);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 /// 从回复文本里拆出 `MEDIA:/abs/path` 行（附件），其余为正文
 fn split_media(text: &str) -> (String, Vec<String>) {
     let mut kept: Vec<&str> = Vec::new();
@@ -1850,6 +2332,7 @@ mod tests {
             },
             qq: None,
             wecom: None,
+            weixin: None,
             db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
             tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
             skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),

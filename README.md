@@ -1,10 +1,12 @@
 # lyzbot
 
-低资源占用、高性能的 Rust agent harness —— 11MB 单二进制、空闲 ≈15MB；QQ + 企业微信双通道，工具走子进程 JSONL 协议。
+低资源占用、高性能的 Rust agent harness —— 11MB 单二进制、空闲 ≈15MB；QQ + 企业微信 + 个人微信（ClawBot 官方通道）三通道，工具走子进程 JSONL 协议。
 
 ## 特性（当前）
 
 - `lyzbot qq`：常驻 QQ 通道（QQ 开放平台 Bot API：WebSocket 事件 + REST 发消息）
+- `lyzbot wecom`：常驻企业微信「智能机器人」长连接通道（WebSocket）
+- `lyzbot weixin`：常驻个人微信 ClawBot 官方通道（腾讯 iLink Bot API：扫码登录 + HTTP 长轮询收发，支持文本/图片/文件/视频与 CDN 媒体加解密）；`lyzbot weixin login` 扫码绑定
 - `lyzbot chat <prompt>`：本地调试对话
 - agent loop：上下文 → 模型（OpenAI 兼容 `/chat/completions`，**SSE 流式** + tool_calls delta 累积）→ 执行 tool_calls → 回灌 → 回答
 - **上下文压缩**：历史超过 `context_budget`（默认 24000 字符≈token）时，把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条，默认 12），后续只发「摘要 + 摘要之后的原话」

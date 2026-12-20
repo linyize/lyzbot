@@ -868,7 +868,8 @@ impl<'a> Agent<'a> {
                             || ((target.starts_with("qq:c2c:") || target.starts_with("qq:group:"))
                                 && cur_target.starts_with("qq:"))
                             || ((target.starts_with("wecom:single:") || target.starts_with("wecom:group:"))
-                                && cur_target.starts_with("wecom:"));
+                                && cur_target.starts_with("wecom:"))
+                            || (target.starts_with("weixin:") && cur_target.starts_with("weixin:"));
                         let out = match op {
                             "list" => match self.store.cron_list() {
                                 Ok(rows) => {
@@ -912,7 +913,7 @@ impl<'a> Agent<'a> {
                                 } else if !script_ok {
                                     format!("ERROR: script 必须是 scripts/ 下已存在的相对文件名（先 write_text_file 写到 {}/scripts/），不能带 / 或 ..", crate::config::data_dir().display())
                                 } else if !target_ok {
-                                    "ERROR: target 非法：留空=当前会话；\"local\"=只写本地文件；或同通道的会话地址（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid>，不能跨通道——QQ 与企微分属不同 profile 数据库）".to_string()
+                                    "ERROR: target 非法：留空=当前会话；\"local\"=只写本地文件；或同通道的会话地址（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid> / weixin:<userid>，不能跨通道——各通道分属不同 profile 数据库）".to_string()
                                 } else {
                                     match self.store.cron_add(expr, prompt, &target, script) {
                                         Ok(id) => {
@@ -1145,7 +1146,7 @@ impl<'a> Agent<'a> {
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
                         // 持久登记（服务重启后可恢复追踪）；仅通道会话
-                        let id = if session.starts_with("qq:") || session.starts_with("wecom:") {
+                        let id = if session.starts_with("qq:") || session.starts_with("wecom:") || session.starts_with("weixin:") {
                             self.store.bg_add(session, &cmd_show, pid, &log, &rc, now).unwrap_or(0)
                         } else {
                             0
@@ -2483,7 +2484,7 @@ pub fn builtin_cron_manage_schema() -> serde_json::Value {
                     "expr": { "type": "string", "description": "add 时必填：5 字段 cron（分 时 日 月 周，本地时间），如 \"30 9 * * *\" 每天 9:30、\"0 8 * * 1\" 每周一 8:00" },
                     "prompt": { "type": "string", "description": "add 时必填（或给 script）：到点时交给 AI 的任务指令（自包含，如「查一下今天宁波天气并发摘要」）" },
                     "script": { "type": "string", "description": "可选（add）：scripts/ 目录下已存在的脚本相对文件名（如 daily.py，先用 write_text_file 写到 <数据目录>/scripts/）；到点先跑脚本，stdout 会拼进 prompt（prompt 可省，此时直接整理脚本输出回复）" },
-                    "target": { "type": "string", "description": "可选（add）：留空=推送回当前会话；\"local\"=不推送，结果追加写到 <数据目录>/cron/output/<id>.md；或同通道的别的会话地址（如 qq:group:<gid> / wecom:group:<chatid>，不能跨通道）" },
+                    "target": { "type": "string", "description": "可选（add）：留空=推送回当前会话；\"local\"=不推送，结果追加写到 <数据目录>/cron/output/<id>.md；或同通道的别的会话地址（如 qq:group:<gid> / wecom:group:<chatid> / weixin:<userid>，不能跨通道）" },
                     "id": { "type": "integer", "description": "rm/enable/disable 时必填：任务 id（先 op=list 查）" }
                 },
                 "required": ["op"]
@@ -2603,6 +2604,7 @@ mod tests {
             },
             qq: None,
             wecom: None,
+            weixin: None,
             db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
             tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
             skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),
