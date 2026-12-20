@@ -25,6 +25,8 @@ args：
   - back / forward / reload {}
 公共可选：headless(default true), proxy("http://127.0.0.1:7890"), timeout_ms(default 30000),
   session("名字", 可选；每个 session 独立 profile 目录+锁，不同 session 可并行；default=原名)
+注意：持久 profile（~/.lyzbot/browser_profile[_<session>]）首次运行约 10MB（Chromium 用户数据，保留登录态），
+  每个 session 各占一份；不用了可整个删掉（下次运行自动重建，只丢浏览器登录态/缓存）。
 """
 import sys, os, json, tempfile
 

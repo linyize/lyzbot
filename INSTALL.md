@@ -215,6 +215,8 @@ QQ 通道起来后应看到日志「QQ 网关就绪」；企微通道看到「�
 
 ## 7. 日常运维
 
+> **磁盘占用 · browser_profile**：`browser` 工具用持久 profile 保留登录态，首次运行约 10 MB（`~/.lyzbot/browser_profile`），每个 `session` 各一份（`browser_profile_<name>`）；长期用可清理 `rm -rf ~/.lyzbot/browser_profile*`（下次运行自动重建，只丢浏览器登录态/缓存）。
+
 ```bash
 # 源码安装时更新：
 cd ~/lyzbot && git pull && cargo build --release && sudo cp target/release/lyzbot /usr/local/bin/

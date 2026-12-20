@@ -137,6 +137,13 @@ web_tools = true
 
 > `send_media` / `send_voice` / `ask_user` / `delegate_task` / `cron_manage` / `skill_view` / `skill_manage` / `tool_search` 等是**内置工具**（编译进 exe），不在 `tools/*.json` 里。
 
+> **磁盘占用 · browser_profile**：`browser` 工具用持久 profile 保留登录态——首次运行会建约 **10 MB** 的 Chromium 用户数据（`%USERPROFILE%\.lyzbot\browser_profile`），每个 `session` 各一份（`browser_profile_<name>`），长期用会累积。确认不再需要浏览器登录态时可直接删（下次运行自动重建，只丢登录态/缓存）：
+> ```powershell
+> Get-ChildItem "$env:USERPROFILE\.lyzbot\browser_profile*" | Measure-Object Length -Sum   # 看占用
+> Remove-Item "$env:USERPROFILE\.lyzbot\browser_profile*" -Recurse -Force                 # 全清
+> Remove-Item "$env:USERPROFILE\.lyzbot\browser_profile_某session" -Recurse -Force          # 只清某个 session
+> ```
+
 ---
 
 ## 4. 通道
