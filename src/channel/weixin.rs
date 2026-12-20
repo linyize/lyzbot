@@ -204,8 +204,19 @@ impl WeixinClient {
         json!({ "channel_version": CHANNEL_VERSION, "bot_agent": BOT_AGENT })
     }
 
+    /// client_id 是微信服务端的去重键：必须跨进程重启也唯一（时间戳+pid+序号），
+    /// 否则重启后序号从头开始、与重启前已发消息撞 id，服务端会 200 但静默丢弃！
     fn next_client_id(&self) -> String {
-        format!("lyzbot-{}", self.seq.fetch_add(1, Ordering::SeqCst))
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!(
+            "lyzbot-{}-{}-{}",
+            ms,
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::SeqCst)
+        )
     }
 
     // ------------------------------------------------------------------
@@ -670,6 +681,7 @@ impl WeixinClient {
             let resp = self
                 .post_api("ilink/bot/sendmessage", &json!({ "msg": msg }), true, API_TIMEOUT)
                 .await?;
+            tracing::info!("sendmessage 应答: {}", resp.to_string().chars().take(300).collect::<String>());
             if let Some(ret) = resp.get("ret").and_then(|v| v.as_i64()) {
                 if ret != 0 {
                     bail!("sendmessage ret={ret} errmsg={}", resp["errmsg"]);
