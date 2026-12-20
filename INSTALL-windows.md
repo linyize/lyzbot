@@ -1,215 +1,317 @@
-# lyzbot Windows 原生安装指南
+# lyzbot Windows 适配指南
 
-> 适用：Windows 10 / 11 (x64)，原生运行 `lyzbot.exe`（非 WSL）。  
-> 核心功能与 Linux 完全一致：agent loop、QQ / 企业微信 / 个人微信（ClawBot 官方通道）、工具 JSONL 协议、SQLite 会话、cron、审批、子代理。  
-> 与 Linux 的差异和限制见文末第 8 节。
+> 适用：Windows 10 / 11 (x64)，原生运行 `lyzbot.exe`（非 WSL）。
+> 目标：让 lyzbot 在一台 Windows 机器上**装得起来、跑得稳、接得上现有工具与通道**。
+> 文中 `<USER>` = 本机 Windows 用户名，`<LYZBOT_HOME>` = `C:\Users\<USER>\.lyzbot`。
 
-## 0. 前置条件
+---
 
-- Windows 10/11 x64
-- **Rust 工具链（MSVC）**：<https://rustup.rs> 下载 `rustup-init.exe` 安装，默认 `stable-x86_64-pc-windows-msvc`
-- **C/C++ 编译工具**：安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 并勾选「使用 C++ 的桌面开发」（rusqlite 自带的 SQLite 是 C 代码，需要用 MSVC 编译）
-- **Python 3**（可选）：<https://python.org> 安装时勾选 *Add python.exe to PATH*。工具层（terminal / read_file 等）是 Python 脚本，需要它
-- 网络：出站 443 即可（QQ 开放平台 / 企业微信 / 微信 iLink / DeepSeek API）
+## 0. 前置
 
-## 1. 获取源码并构建
+| 需要 | 说明 |
+|---|---|
+| Windows 10 / 11 x64 | 原生 exe，不依赖 WSL |
+| Rust（MSVC） | `rustup-init.exe` 装 `stable-x86_64-pc-windows-msvc`（见 1.1） |
+| C/C++ 编译工具 | VS Build Tools 勾「使用 C++ 的桌面开发」（rusqlite 的 bundled SQLite 要 MSVC 编译） |
+| Python 3 | 工具层是 Python 脚本；`python3` 在 Windows 上通常不存在，用 `py` 或 `python` |
+| 网络 | 出站 443：GitHub / crates.io / 模型 API / 各通道网关 |
+
+---
+
+## 1. 安装
+
+### 1.1 Rust 工具链（没装过才要）
 
 ```powershell
-git clone https://github.com/linyize/lyzbot.git
-cd lyzbot
-cargo build --release
+# 下载 https://win.rustup.rs/x86_64 为 rustup-init.exe 后：
+.\rustup-init.exe -y --profile minimal --default-toolchain stable-x86_64-pc-windows-msvc
+# 新开终端
+cargo --version
 ```
 
-产物：`target\release\lyzbot.exe`（约 10 MB 单文件，无运行时依赖）。
+### 1.2 先配 crates 镜像（国内网络必做）
 
-首次编译会下载 crates 并编译 bundled SQLite，需几分钟。  
-建议拷到一个固定位置并加入 PATH：
+直连 crates.io 常卡在 `Updating crates.io index` 很久甚至超时。写 `%USERPROFILE%\.cargo\config.toml`：
+
+```toml
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+```
+
+### 1.3 构建、安装
 
 ```powershell
+git clone --depth 1 https://github.com/linyize/lyzbot.git  $env:USERPROFILE\lyzbot
+cd $env:USERPROFILE\lyzbot
+cargo build --release          # 首次约几分钟（含 bundled SQLite）
 mkdir "$env:USERPROFILE\.local\bin" -Force
 copy target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
-# 把 %USERPROFILE%\.local\bin 加进用户环境变量 PATH（系统属性→环境变量），新开终端后生效
 ```
 
-验证：
+把 `%USERPROFILE%\.local\bin` 加入**用户 PATH**（PowerShell 改注册表，别用 `setx`，有截断/合并风险）：
 
 ```powershell
-lyzbot --help
+$p = [Environment]::GetEnvironmentVariable('Path','User')
+if ($p -notlike '*\.local\bin*') {
+  [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ";$env:USERPROFILE\.local\bin"), 'User')
+}
+# 新开终端后：
 lyzbot --version
 ```
 
-## 2. 初始化与配置
+---
 
-数据目录：`%USERPROFILE%\.lyzbot`（代码取 `HOME`，Windows 上一般未设置，回退到 `USERPROFILE`）。
+## 2. 配置（`<LYZBOT_HOME>\config.toml`）
 
 ```powershell
-lyzbot init
-notepad "$env:USERPROFILE\.lyzbot\config.toml"
+lyzbot init        # 生成 <LYZBOT_HOME> 与示例 config.toml
 ```
 
-最小配置示例（`config.toml`）：
+> **顶层键（`owners` 等）必须写在所有 `[section]` 之前**——写在 `[model]` 之后会被 TOML 归进该 section 而静默失效。
+
+最小可用：
 
 ```toml
-owners = ["<你的QQ openid 或企微 userid>"]   # 主人白名单；空 = 不限制
+owners = ["<你的 QQ openid 或企微 userid>"]   # 主人白名单；空 = 不限制
 
 [model]
 api_base = "https://api.deepseek.com/v1"
 api_key  = "sk-..."
-model    = "deepseek-chat"
+model    = "deepseek-flash"
+reasoning_effort = "low"
+web_tools = true
 ```
 
-> 顶层键（`owners` 等）必须写在所有 `[section]` 之前，这是 TOML 语法要求。
+- `owners` **不要留空**：lyzbot 的 `terminal` 工具会以运行用户权限执行命令，`owners` 为空 = 谁给 bot 发消息谁就能跑命令。第一次不知道自己的 id，可先留空启动，看日志里 `session=…:<你的id>` 再填回去。
+- 模型兜底（主模型失败自动切）：
+  ```toml
+  [[model.fallback]]
+  api_base = "https://api.deepseek.com/v1"
+  api_key  = "<备用 key>"
+  model    = "deepseek-chat"
+  ```
+- 验证：`lyzbot chat "你好"` 能回；`lyzbot balance` 看余额；`lyzbot usage` 看 token。
+- **密钥保护**：
+  ```powershell
+  icacls "$env:USERPROFILE\.lyzbot\config.toml" /inheritance:r /grant:r "$env:USERNAME:(R,W)"
+  ```
 
-先本地自测对话（不需要任何通道凭据之外的东西）：
+---
+
+## 3. 工具层（`<LYZBOT_HOME>\tools\*.json`）
+
+工具 = `tools/<name>.json` 描述的任意可执行程序（stdin/stdout JSONL 协议）。
+
+**Windows 必须改的三处**（相对 Linux 版文档）：
+
+| 项 | Linux 写法 | Windows 写法 |
+|---|---|---|
+| 可执行名 | `"python3"` | `"py"` 或 `"python"` |
+| 路径 | `{{HOME}}/lyzbot/...` | `C:/Users/<USER>/lyzbot/...`（正斜杠最省事） |
+| shell 脚本 | `bash xxx.sh` | 需要 Git Bash 的绝对路径，或改写成 PowerShell/Python |
+
+校验：`lyzbot tools` 应列出全部工具；为空 = JSON 没放对或 `command[0]` 不是有效命令。
+
+### 3.1 `terminal` 工具的 bash 依赖（Windows 最容易踩的坑）
+
+仓库里的 `tools/terminal.py` 是 **`bash -c`** 实现，没有 Windows/PowerShell 分支。它在 Windows 上能不能跑，取决于：
+
+- 运行环境 PATH 里有没有 `bash.exe`（装了 Git for Windows / Git Bash / MSYS2 通常有）；
+- 用 **服务 / SYSTEM 账号** 跑时，PATH 往往很干净 → 找不到 `bash`，`terminal` 直接报错。
+
+三种解法（按推荐序）：
+
+1. **写一个 PowerShell 版 `terminal_ps.py`**（同样的 JSONL 协议，只把 `subprocess.run(["bash","-c",cmd])` 换成 `["powershell","-NoProfile","-Command",cmd]`），配 `terminal_ps.json`。
+2. 在 `terminal.json` 里把 bash 写成**绝对路径**（不依赖 PATH）：
+   ```json
+   "command": ["C:/Program Files/Git/bin/bash.exe", "C:/Users/<USER>/lyzbot/tools/terminal.py"]
+   ```
+3. 给服务/任务的环境里显式加上 git-bash 的 bin 目录。
+
+### 3.2 可选依赖（不装不影响核心对话）
+
+| 工具 | 依赖 | 备注 |
+|---|---|---|
+| `parse_doc` | `pymupdf`、`openpyxl`（PDF/XLSX 需要；txt/md/csv/json/docx/pptx 只需标准库） | `py -m pip install pymupdf openpyxl` |
+| `browser` | `playwright` + Chromium | `py -m pip install playwright && py -m playwright install chromium`；也可用本机 Chrome |
+| `send_voice`（TTS） | `edge-tts`、`pilk` + 系统 `ffmpeg` | `py -m pip install edge-tts pilk` |
+| `voice_asr` | 本地 ASR 服务（如 llama-server 跑语音模型） | 很重，按需 |
+
+> `send_media` / `send_voice` / `ask_user` / `delegate_task` / `cron_manage` / `skill_view` / `skill_manage` / `tool_search` 等是**内置工具**（编译进 exe），不在 `tools/*.json` 里。
+
+---
+
+## 4. 通道
+
+| 通道 | 绑定 | 启动 |
+|---|---|---|
+| QQ | `lyzbot qq bind`（终端打印授权链接 → 手机 QQ 授权） | `lyzbot qq` |
+| 个人微信 | `lyzbot weixin login`（打印登录链接或 `%USERPROFILE%\.lyzbot\weixin_login_url.txt` → 手机微信确认） | `lyzbot weixin` |
+| 企业微信 | 后台建「智能机器人 → API 模式（长连接）」→ 填 `[wecom] bot_id / secret` | `lyzbot wecom` |
+
+- **一个 bot 凭据同一时间只能一处在线**（长连接互踢）：同一台机器不要起两个同通道实例；也别和别的工具（如另一个 agent 网关）共用同一个 bot。
+- **凭据用复制粘贴的纯文本**：截图 OCR 常把 `I`/`l`、`0`/`O` 认错，订阅会报 `errcode 853000 invalid bot_id or secret`；该接口有频率保护，**不要连着反复重试**。
+- 多通道并行：每个通道一个 `--profile`（数据目录 `%USERPROFILE%\.lyzbot\profiles\<name>\`，里面要有自己的 `config.toml`，`tools\`、`skills\` 可复制或设同一目录）。
+- 成功标志：企微日志 `企微长连接订阅成功 ✅`；QQ 看到「QQ 网关就绪」。
+
+---
+
+## 5. 常驻运行与开机自启
+
+| 方式 | 登录后起 | 开机未登录也起 | 崩溃自动重启 | 日志 | 要管理员 |
+|---|---|---|---|---|---|
+| 启动文件夹 vbs | ✅ | ❌ | ❌ | 靠重定向 | 不用 |
+| 任务计划程序 | ✅ | ✅（`/ru SYSTEM` + `/sc onstart`） | 勾「失败时重启」 | 靠重定向 | **要** |
+| WinSW 服务 | ✅ | ✅ | ✅ | 自带滚动 | **要** |
+
+### 5.1 轻量法：启动文件夹 + 单实例守卫（免管理员）
+
+`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\lyzbot-wecom.vbs`：
+
+```vbs
+Set ws = CreateObject("WScript.Shell")
+ws.Run "powershell -NoProfile -ExecutionPolicy Bypass -File ""%USERPROFILE%\.lyzbot\launch-wecom.ps1""", 0, False
+```
+
+`%USERPROFILE%\.lyzbot\launch-wecom.ps1`（先查重、再起、带日志）：
 
 ```powershell
-lyzbot chat "你好，做个自我介绍"
-```
-
-## 3. 工具层（可选但强烈建议）
-
-把工具描述 JSON 放到 `%USERPROFILE%\.lyzbot\tools\`，例如 `terminal.json`：
-
-```json
-{
-  "name": "terminal",
-  "description": "执行 shell 命令（Windows 下是 PowerShell）",
-  "input_schema": {
-    "type": "object",
-    "properties": { "command": { "type": "string" } },
-    "required": ["command"]
-  },
-  "command": ["py", "C:\\Users\\<你>\\.lyzbot\\tools\\terminal.py"]
+$exe = "$env:USERPROFILE\.local\bin\lyzbot.exe"
+$log = "$env:USERPROFILE\.lyzbot\logs\wecom.log"
+$have = Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'" |
+        Where-Object { $_.CommandLine -match 'wecom' }
+if ($have) { exit 0 }                                  # 已有实例，不起第二个
+New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+if ((Test-Path $log) -and ((Get-Item $log).Length -gt 20MB)) {
+    Move-Item $log "$log.1" -Force                     # 20MB 轮转一份
 }
+Start-Process -WindowStyle Hidden -FilePath "cmd.exe" `
+  -ArgumentList "/c `"`"$exe`" wecom >> `"$log`" 2>&1`""
 ```
 
-**Windows 上必须注意**：JSON 的 `command` 里写的可执行名要与 Windows 匹配——
-- Python 脚本：用 `"py"` 或 `"python"`（Linux 文档里的 `python3` 在 Windows 通常不是命令）
-- `.sh` / bash 脚本：需要 Git Bash 或 WSL，并且 JSON 里写 `"bash"` + 脚本绝对路径
-- 路径统一用 `\\` 或正斜杠 `C:/Users/...`
-- 从 Linux 机器拷来的工具 JSON 里若出现 `python3`、`/home/...` 路径，都要改
+> 其它通道把 `wecom` 换成 `qq` / `weixin`，各建一份 vbs + ps1。
+> **只能有一个 lyzbot.exe**（同 bot 多实例互踢）：
+> ```powershell
+> Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'" | Select ProcessId,CreationDate,CommandLine
+> Stop-Process -Id <多余pid> -Force
+> ```
+> 在 Git Bash（MSYS）里 `taskkill //PID`、`schtasks //create` 会被路径转换弄坏 —— 用 PowerShell 调。
 
-`lyzbot tools` 可列出当前被识别到的工具。
-
-## 4. 通道凭据
-
-### 4.1 QQ（扫码绑定）
+### 5.2 正式法：任务计划 / WinSW（管理员）
 
 ```powershell
-lyzbot qq bind
+# 任务计划（开机即起，SYSTEM 身份）
+schtasks /create /tn lyzbot-wecom /tr "\"C:\Users\<USER>\.local\bin\lyzbot.exe\" wecom" `
+  /sc onstart /ru SYSTEM /rl HIGHEST /f
 ```
 
-终端会打印一条 `q.qq.com` 授权链接；用手机 QQ 打开 → 授权/创建机器人，成功后自动把 `[qq] app_id / client_secret / user_openid` 写入 `config.toml`。
-
-### 4.2 个人微信（微信 ClawBot 官方通道 / 腾讯 iLink Bot API）
-
-```powershell
-lyzbot weixin login
-```
-
-终端打印一条微信登录链接（也可在 `%USERPROFILE%\.lyzbot\weixin_login_url.txt` 里找到）。
-**用手机微信打开该链接并确认**即可绑定（iOS 微信需 8.0.70+，安卓逐步灰度中）。
-凭据自动保存为 `weixin_session.json`，之后 `lyzbot weixin` 常驻即可；不需要公网 IP / 端口映射。
-
-如果要用独立 profile（与 QQ 分开的数据目录，推荐）：
-
-```powershell
-lyzbot --profile weixin weixin login
-lyzbot --profile weixin weixin
-```
-
-profile 目录：`%USERPROFILE%\.lyzbot\profiles\weixin\`，里面需要一份自己的 `config.toml`（可复制 default 的），`tools\`、`skills\` 可直接复制过去。
-
-### 4.3 企业微信
-
-企微管理后台建「智能机器人 → API 模式（长连接）」，拿到 `bot_id` + `secret` 写进 `config.toml`：
-
-```toml
-[wecom]
-bot_id = "<bot_id>"
-secret = "<secret>"
-```
-
-然后 `lyzbot wecom`（或 `lyzbot --profile wecom wecom`）。
-
-## 5. 常驻运行（开机自启 / 崩溃重启）
-
-Windows 没有 systemd，推荐用 **WinSW**（把 exe 包装成 Windows 服务，支持自动重启）。
-
-### 5.1 用 WinSW 注册为服务（推荐）
-
-1. 下载 [WinSW v2 发行版](https://github.com/winsw/winsw/releases)（如 `WinSW-x64.exe`），改名为 `lyzbot-qq.exe` 放同一目录
-2. 写 `lyzbot-qq.xml`：
+WinSW（把 exe 包成服务，`<onfailure action="restart" delay="5 sec"/>`）：
 
 ```xml
 <service>
-  <id>lyzbot-qq</id>
-  <name>lyzbot QQ Channel</name>
-  <description>lyzbot QQ agent harness</description>
-  <executable>C:\Users\你\.local\bin\lyzbot.exe</executable>
-  <arguments>qq</arguments>
-  <workingdirectory>C:\Users\你</workingdirectory>
+  <id>lyzbot-wecom</id>
+  <name>lyzbot WeCom</name>
+  <executable>C:\Users\<USER>\.local\bin\lyzbot.exe</executable>
+  <arguments>wecom</arguments>
+  <workingdirectory>C:\Users\<USER></workingdirectory>
   <env name="RUST_LOG" value="lyzbot=info"/>
   <log mode="roll-by-size"/>
   <onfailure action="restart" delay="5 sec"/>
 </service>
 ```
 
-3. 以**管理员** PowerShell 注册并启动：
-
 ```powershell
-.\lyzbot-qq.exe install
-.\lyzbot-qq.exe start
+.\lyzbot-wecom.exe install
+.\lyzbot-wecom.exe start
 ```
 
-同理可以做一个 `lyzbot-weixin`（`<arguments>--profile weixin weixin</arguments>`）和 `lyzbot-wecom`。
+> 用 SYSTEM / 服务身份跑时，注意第 3.1 条的 `bash` 问题（服务环境 PATH 很干净）。
 
-> 备注：`lyzbot --profile weixin weixin` 两个参数之间的空格——WinSW `<arguments>` 里写成
-> `--profile weixin weixin` 即可。
+---
 
-### 5.2 轻量替代：任务计划程序
+## 6. 日志与排障
 
-任务计划程序 → 创建任务 → 触发器「登录时」→ 操作 `lyzbot.exe`，
-参数 `qq`（或 `weixin` / `wecom`），勾选「如果任务失败，按以下频率重启」。
-简单但不如 WinSW 好用（没有日志管理）。
+- lyzbot 用 tracing 写 **stdout**，没有文件模式 → 用启动器的重定向落盘（5.1），或 WinSW 的 `<log>`。
+- 常用命令：`lyzbot --version` / `tools` / `models` / `balance` / `usage` / `sessions` / `cron list`。
+- 常见报错：
 
-## 6. 升级
+| 现象 | 处理 |
+|---|---|
+| `cargo build` 卡在 `Updating crates.io index` | 配 crates 镜像（1.2） |
+| `link.exe not found` / 提示需要 C++ | 装 MSVC Build Tools 的 C++ workload |
+| `lyzbot tools` 为空 | JSON 不在 `%USERPROFILE%\.lyzbot\tools\`，或 `command[0]` 写了 `python3` |
+| `企微订阅失败 853000` | `bot_id`/`secret` 错（常因 OCR 认错字符）→ 重新粘贴纯文本；**稍后再试**，别连刷 |
+| 发消息无反应 | 看日志有无「收到」；`owners` 是否把发信人拦了；模型是否报 401/超时 |
+| 同 bot 频繁掉线 | 是不是有第二个 lyzbot 实例 / 另一个工具也用这个 bot |
+| 覆盖 exe 报占用 | 先停进程/服务（通道进程会锁 exe）再 copy |
+| `terminal` 报找不到 bash | 见 3.1 |
+| `/restart` 报重启失败 | Windows 无 systemd-run，正常；用服务/任务重启 |
+| cron 不触发 | cron 只在对应通道进程里 tick：`lyzbot wecom` 只跑 `wecom:` 前缀，`lyzbot qq` 只跑 `qq:` |
+
+---
+
+## 7. 升级与备份
 
 ```powershell
-cd lyzbot
+Stop-Process -Name lyzbot -Force            # 或停服务；exe 被占用时覆盖会失败
+cd $env:USERPROFILE\lyzbot
 git pull
 cargo build --release
-copy /Y target\release\lyzbot.exe "$env:USERPROFILE\.local\bin\lyzbot.exe"
+copy /Y target\release\lyzbot.exe $env:USERPROFILE\.local\bin\lyzbot.exe
+# 重新启动（vbs / 服务）
 ```
 
-然后重启对应服务：`lyzbot-qq.exe restart`（或在任务计划程序里手动运行）——注意 Windows 上**通道进程在跑时会锁住 exe**，要先停服务再覆盖。
+- **备份**：整个 `%USERPROFILE%\.lyzbot\`（`lyzbot.db` 存会话/记忆/cron；`config.toml` 含密钥，别进 git / 别传公共网盘）。
+- **迁移**：停两边服务 → `scp -r` / 拷目录 → 新机再起。
+- 数据文件：`lyzbot.db`（messages / summaries / memories / cron / bg_jobs / usage）、`tools\`、`skills\`、`media\`、`context\`。
 
-## 7. 验证清单
+---
 
-1. `lyzbot --version` 正常
-2. `lyzbot chat "你好"` 返回模型回复（说明 model 配置正确、出站 443 正常）
-3. `lyzbot tools` 能列出工具（说明 tools JSON 的 Windows 路径/可执行名正确）
-4. `lyzbot qq` / `lyzbot weixin` 启动后，在 QQ / 微信里发消息能收到回复
-5. 退出服务进程（Ctrl+C）后重新启动，会话历史仍在（SQLite 在 `%USERPROFILE%\.lyzbot\lyzbot.db`）
+## 8. MCP（可选）
 
-## 8. 与 Linux 的差异 / 已知限制
+lyzbot 只支持 **stdio** 型 MCP：
 
-- **`/restart` 会话命令**：Linux 版依赖 `systemd-run` 触发自重启；Windows 下该命令会失败（返回「重启失败: systemd-run 不可用」）。用 WinSW / 服务管理器重启进程即可。其余会话命令（`/stop`、`/model`、`/new`、`/retry`、`/compress`、`/status` 等）不受影响
-- **后台任务终止**：Linux 用进程组信号；Windows 改走 `taskkill /PID <pid> /T /F`（已实现，终止整个进程树）
-- **cron 本地时间**：Linux 用 libc localtime_r；Windows 用 `chrono::Local`（已做 `#[cfg(windows)]` 支持，Cargo.toml 里只有 Windows 目标会拉 chrono 依赖）
-- **工具脚本语言**：`tools/*.json` 指向的脚本必须是 Windows 能执行的；原来的 bash 脚本要有 Git Bash/WSL，Python 脚本用 `py`/`python`
-- **自动重启不适用**：`/compress`、hooks 等若涉及外部 bash 脚本同样需要 Git Bash
-- **测试**：`cargo test` 里少数用例与 `tests/verify_*.sh`、`tests/e2e.sh` 是 Linux/macOS 专用（依赖 `setsid` / `bash` / `/tmp`），Windows 上不保证通过；`cargo build --release` 与全部运行时功能不受影响
-- **原生构建校验**：Linux 上做过 Windows 代码路径审校（`#[cfg(windows)]` 分支、`chrono` 依赖），**尚未在真实 Windows 机器上实测**——首次在 Windows 上 `cargo build` 若报错，把报错贴出来即可修复
-- **托盘/桌面版**：lyzbot 是后台 CLI + 常驻通道进程，没有 GUI 托盘；QQ/微信通道对端是手机 App
+```toml
+[[mcp_servers]]
+name = "xxx"
+command = "py"
+args = ["C:/path/to/bridge.py"]
+[mcp_servers.env]
+KEY = "V"
+```
 
-## 9. 常见问题
+- 工具注册名：`mcp__<server>__<tool>`；是 deferred 的，模型按需 `tool_search`/`tool_call`。
+- 只有 HTTP/SSE 的 MCP 服务 → 需要一个 **stdio→HTTP 桥**（stdio 每行一条 JSON-RPC 2.0；`initialize` → `notifications/initialized` → `tools/list` → `tools/call`；HTTP 端处理 `Mcp-Session-Id` 头与 `data: {json}` SSE 行）。
+- 建议：先只暴露**只读**工具；写库类工具确认过行为再加。
 
-| 现象 | 原因 / 解决 |
-|---|---|
-| `cargo build` 报 `link.exe not found` / `cargo` 提示需要 C++ | 没装 MSVC Build Tools C++ workload，装完重开终端 |
-| 启动后日志说模型 401 / 超时 | 检查 `config.toml` 的 `api_base` / `api_key`；公司网络可能需要设置 `HTTPS_PROXY` 环境变量 |
-| `lyzbot tools` 为空 | tools JSON 不在 `%USERPROFILE%\.lyzbot\tools\`，或者 JSON 里的 command 第一项不是可执行命令（如写了 `python3`） |
-| 微信通道不回复 | 看服务日志（WinSW 的 `lyzbot-qq.log*` 同目录）：能否看到「收到[微信]」→「sendmessage 应答」；能收到消息但回复不到就先确认 bot 是否还在微信侧在线（重新 `lyzbot weixin login`） |
-| 覆盖 exe 时报「文件被占用」 | 先停服务（`lyzbot-qq.exe stop`），再 copy，再 start |
-| cron 任务不触发 | 定时任务只在对应通道进程里 tick（`lyzbot qq` 只跑 `qq:` 前缀、`lyzbot weixin` 只跑 `weixin:` 前缀），确认目标进程在跑 |
+---
+
+## 9. 技能（`<LYZBOT_HOME>\skills\`）
+
+- 格式与常见 agent 技能一致（SKILL.md + frontmatter）；`lyzbot` 有 `skill_view` / `skill_manage`。
+- 从别的 agent（如 Hermes）搬技能时：只搬**不依赖原框架专属工具**的流程型技能；`config.toml` 有 `skills_dir` 可改目录，但别直接指到会变的框架目录，先拷过来试。
+- 验证：`lyzbot chat "列出你的技能"`。
+
+---
+
+## 10. 与其它 agent 框架共存
+
+- **通道凭据绝对不共用**：每个机器人只给一个运行体（长连接互踢）。要并行就再建一个 bot。
+- **端口/文件不冲突**：lyzbot 没有监听端口（出站长连接），但两者都写 `~/.lyzbot` / 自己的数据目录，不要混。
+- 如果同一机器上还有别的常驻 agent，各自做各自的启动器；不要让两个启动器互相拉起同名进程。
+
+---
+
+## 11. 验收清单
+
+- [ ] `lyzbot --version` 正常
+- [ ] `lyzbot tools` 列出全部工具
+- [ ] `lyzbot chat "用 terminal 跑 echo hi，把输出告诉我"` 回 `hi`
+- [ ] 通道日志：企微 `企微长连接订阅成功 ✅`；QQ「QQ 网关就绪」
+- [ ] 发消息能收到并回复
+- [ ] `Get-CimInstance Win32_Process -Filter "name='lyzbot.exe'"` 只有 **1** 条
+- [ ] 重启 / 重登录后进程能自动起来
+- [ ] `config.toml` ACL 仅本人可读
+- [ ] 日志文件在 `%USERPROFILE%\.lyzbot\logs\` 且会轮转
