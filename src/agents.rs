@@ -1943,6 +1943,86 @@ fn run_hooks_in(dir: &std::path::Path) -> Vec<(String, String)> {
     run_hooks_in_ctx(dir, None, &[])
 }
 
+/// 脚本解释器选择：.py → python3（Windows: python）；.sh → bash（Windows 不支持 → None）；
+/// 其他扩展名当可执行文件直接跑。供 hooks / cron 脚本 / 压缩插件统一使用。
+pub fn script_prog(path: &std::path::Path) -> Option<(String, Vec<String>)> {
+    let p = path.to_string_lossy().to_string();
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("py") => {
+            #[cfg(windows)]
+            let interp = "python";
+            #[cfg(not(windows))]
+            let interp = "python3";
+            Some((interp.to_string(), vec![p]))
+        }
+        Some("sh") => {
+            #[cfg(windows)]
+            {
+                let _ = p;
+                None
+            }
+            #[cfg(not(windows))]
+            {
+                Some(("bash".to_string(), vec![p]))
+            }
+        }
+        _ => Some((p, vec![])),
+    }
+}
+
+/// 跨平台限时运行子进程（替代 Linux 的 `timeout` 命令）：超时 kill；成功返回 trim 后 stdout
+fn run_limited(
+    mut cmd: std::process::Command,
+    secs: u64,
+    stdin: Option<&str>,
+) -> Result<String> {
+    use std::io::Read;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    if stdin.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(s) = stdin {
+        if let Some(mut si) = child.stdin.take() {
+            use std::io::Write;
+            let _ = si.write_all(s.as_bytes());
+        }
+    }
+    let mut so = child.stdout.take().ok_or_else(|| anyhow::anyhow!("无 stdout"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = so.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => break false,
+        }
+    };
+    let buf = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default();
+    if ok {
+        Ok(String::from_utf8_lossy(&buf).trim().to_string())
+    } else {
+        Err(anyhow::anyhow!("退出码非零或超时({secs}s)"))
+    }
+}
+
 fn run_hooks_in_ctx(
     dir: &std::path::Path,
     stdin: Option<&str>,
@@ -1960,44 +2040,22 @@ fn run_hooks_in_ctx(
         if name.starts_with('.') {
             continue;
         }
-        let prog: Vec<String> = match p.extension().and_then(|s| s.to_str()) {
-            Some("py") => vec!["python3".into(), p.to_string_lossy().to_string()],
-            Some("sh") => vec!["bash".into(), p.to_string_lossy().to_string()],
-            _ => vec![p.to_string_lossy().to_string()],
+        let Some((interp, args)) = script_prog(&p) else {
+            tracing::warn!("hook {dir:?}/{name} 在 Windows 上不支持 .sh（改写为 .py）");
+            continue;
         };
-        let mut cmd = std::process::Command::new("timeout");
-        cmd.arg("10")
-            .args(&prog)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        if stdin.is_some() {
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.stdin(std::process::Stdio::null());
-        }
+        let mut cmd = std::process::Command::new(&interp);
+        cmd.args(&args);
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(s) = stdin {
-                    if let Some(mut si) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = si.write_all(s.as_bytes());
-                    }
-                }
-                match child.wait_with_output() {
-                    Ok(o) if o.status.success() => {
-                        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        if !t.is_empty() {
-                            out.push((name, t));
-                        }
-                    }
-                    Ok(o) => tracing::warn!("hook {dir:?}/{name} 退出码 {:?}", o.status.code()),
-                    Err(e) => tracing::warn!("hook {dir:?}/{name} 等待失败: {e}"),
+        match run_limited(cmd, 10, stdin) {
+            Ok(t) => {
+                if !t.is_empty() {
+                    out.push((name, t));
                 }
             }
-            Err(e) => tracing::warn!("hook {dir:?}/{name} 启动失败: {e}"),
+            Err(e) => tracing::warn!("hook {dir:?}/{name} 失败: {e}"),
         }
     }
     out

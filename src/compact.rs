@@ -58,18 +58,14 @@ pub fn find_plugin() -> Option<PathBuf> {
 }
 
 fn build_cmd(path: &Path) -> Command {
-    match path.extension().and_then(|s| s.to_str()) {
-        Some("py") => {
-            let mut c = Command::new("python3");
-            c.arg(path);
+    // .py → python3（Windows: python）；.sh → bash（Windows 不支持，落回直跑会启动失败）
+    match crate::agents::script_prog(path) {
+        Some((interp, args)) => {
+            let mut c = Command::new(interp);
+            c.args(args);
             c
         }
-        Some("sh") => {
-            let mut c = Command::new("bash");
-            c.arg(path);
-            c
-        }
-        _ => Command::new(path),
+        None => Command::new(path),
     }
 }
 

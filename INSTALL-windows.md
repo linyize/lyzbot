@@ -114,21 +114,15 @@ web_tools = true
 
 校验：`lyzbot tools` 应列出全部工具；为空 = JSON 没放对或 `command[0]` 不是有效命令。
 
-### 3.1 `terminal` 工具的 bash 依赖（Windows 最容易踩的坑）
+### 3.1 `terminal` 工具的 shell 行为（Windows 已原生化）
 
-仓库里的 `tools/terminal.py` 是 **`bash -c`** 实现，没有 Windows/PowerShell 分支。它在 Windows 上能不能跑，取决于：
+仓库里的 `tools/terminal.py` **已带 Windows 分支**：
+- 前台：`powershell -NoProfile -Command <cmd>`（Linux 才是 `bash -c`），stdout/stderr 合并返回、超 8000 字裁中段、退出码附末；
+- 后台：脱离会话进程跑 PowerShell，输出写 `%TEMP%\lyzbot_bg\<id>.log`、退出码写 `<id>.rc`（Linux 是 `/tmp/lyzbot_bg`）；
+- 差异：**Windows 不持久化 cwd/环境变量会话状态**（Linux 下 `cd`/`export` 跨调用保留；Windows 每次从 `cwd` 参数或 `~` 开始，需要就在命令里自己 `Set-Location`）。
 
-- 运行环境 PATH 里有没有 `bash.exe`（装了 Git for Windows / Git Bash / MSYS2 通常有）；
-- 用 **服务 / SYSTEM 账号** 跑时，PATH 往往很干净 → 找不到 `bash`，`terminal` 直接报错。
-
-三种解法（按推荐序）：
-
-1. **写一个 PowerShell 版 `terminal_ps.py`**（同样的 JSONL 协议，只把 `subprocess.run(["bash","-c",cmd])` 换成 `["powershell","-NoProfile","-Command",cmd]`），配 `terminal_ps.json`。
-2. 在 `terminal.json` 里把 bash 写成**绝对路径**（不依赖 PATH）：
-   ```json
-   "command": ["C:/Program Files/Git/bin/bash.exe", "C:/Users/<USER>/lyzbot/tools/terminal.py"]
-   ```
-3. 给服务/任务的环境里显式加上 git-bash 的 bin 目录。
+> 从旧版拷过去的 `terminal.py` 若还是 bash 版：直接覆盖成本仓库新版的即可；或按旧文档做法把 `terminal.json` 的 `command[0]` 写 Git Bash 的 bash.exe 绝对路径。
+> 服务/SYSTEM 身份跑时 PATH 很干净——`terminal.json` 里 `command[0]` 写 `py`/`python` 可能也找不到，写**绝对路径**（如 `C:/Users/<USER>/AppData/Local/Programs/Python/Python312/python.exe`）最稳。
 
 ### 3.2 可选依赖（不装不影响核心对话）
 
@@ -249,6 +243,8 @@ WinSW（把 exe 包成服务，`<onfailure action="restart" delay="5 sec"/>`）�
 | `terminal` 报找不到 bash | 见 3.1 |
 | `/restart` 报重启失败 | Windows 无 systemd-run，正常；用服务/任务重启 |
 | cron 不触发 | cron 只在对应通道进程里 tick：`lyzbot wecom` 只跑 `wecom:` 前缀，`lyzbot qq` 只跑 `qq:` |
+| hooks / cron `--script` 里的 `.sh` 没生效 | Windows 不支持 `.sh`（会打 warn 跳过）：改写为 `.py`（用 `python` 跑，无需 bash） |
+| 会话里 `cd` / `export` 不保留 | Windows 版 `terminal.py` 不持久化会话状态，命令内自己 `Set-Location`/设环境变量 |
 
 ---
 

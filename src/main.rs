@@ -1836,14 +1836,19 @@ async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (Stri
             script_out = "（script 名非法，需为 scripts/ 下相对名，已忽略）".to_string();
         } else {
             let path = config::data_dir().join("scripts").join(name);
-            let mut cmd = if name.ends_with(".py") {
-                let mut c = std::process::Command::new("python3");
-                c.arg(&path);
-                c
-            } else {
-                let mut c = std::process::Command::new("bash");
-                c.arg(&path);
-                c
+            let mut cmd = match agents::script_prog(&path) {
+                Some((interp, args)) => {
+                    let mut c = std::process::Command::new(interp);
+                    c.args(args);
+                    c
+                }
+                None => {
+                    // Windows 上 .sh 不可用：直接给出提示
+                    script_out = "（.sh 脚本在 Windows 不支持，请改写为 .py 或 .ps1）".to_string();
+                    let mut c = std::process::Command::new("cmd");
+                    c.arg("/c").arg("exit 1");
+                    c
+                }
             };
             match cmd.output() {
                 Ok(o) => {
