@@ -1,0 +1,2805 @@
+use anyhow::Result;
+
+use crate::config::Config;
+use crate::memory;
+use crate::model::{self, Message};
+use crate::skills;
+use crate::store::Store;
+use crate::tools::ToolRegistry;
+
+/// delegate_task 单个子任务
+#[derive(Debug, Clone)]
+struct SubTask {
+    goal: String,
+    context: String,
+    output_schema: Option<serde_json::Value>,
+}
+
+/// 后台 terminal 任务完成通知：通道层在 agent.run 返回后对每个 job 起 watcher，退出码文件出现就推送结果
+#[derive(Debug, Clone)]
+pub struct BgJob {
+    /// bg_jobs 表 id（0 = 未登记，如无通道会话）
+    pub id: i64,
+    /// 后台进程 pid（setsid 后的进程组号；0 = 未知）
+    pub pid: i64,
+    pub cmd: String,
+    pub log: String,
+    pub rc: String,
+    /// unix 秒
+    pub created_at: i64,
+}
+
+/// 一次会话里的 agent：组装上下文 → 调模型（流式）→ 执行 tool_calls → 回灌 → 回答
+pub struct Agent<'a> {
+    pub cfg: &'a Config,
+    pub store: &'a Store,
+    pub tools: &'a ToolRegistry,
+    /// 内置 send_media 工具把要发的附件路径排进这里，由 channel 层真正发送
+    pub outbox: &'a std::sync::Mutex<Vec<String>>,
+    /// 本轮 terminal 后台任务（background=true）登记在这，由 channel 层起 watcher 推送完成通知
+    pub bg_jobs: &'a std::sync::Mutex<Vec<BgJob>>,
+    /// 危险工具审批通道（None = 本地 chat/cron，needs_approval 工具直接拒绝）
+    pub approve: Option<&'a crate::approve::Approver>,
+}
+
+impl<'a> Agent<'a> {
+    pub async fn run(&self, session: &str, user_text: &str) -> Result<String> {
+        self.store.add_message(session, "user", user_text)?;
+        let _ = self.maybe_compact(session, false).await?;
+
+        let summary = self.store.summary(session)?;
+        let upto = self.store.summary_upto(session)?;
+        let hist = self.store.history_since(session, upto, 500)?;
+
+        let mut msgs = vec![Message::system(&self.system_prompt(session, summary.as_deref())?)];
+        let last_idx = hist.len().saturating_sub(1);
+        for (i, (_id, role, content)) in hist.into_iter().enumerate() {
+            if i == last_idx && role == "user" {
+                msgs.push(user_message_with_media(&content));
+            } else {
+                msgs.push(Message::text(&role, &content));
+            }
+        }
+
+        let mut schemas = self.tools.schemas();
+        schemas.push(builtin_send_media_schema());
+        schemas.push(builtin_send_voice_schema());
+        schemas.push(builtin_search_history_schema());
+        schemas.push(builtin_skill_view_schema());
+        schemas.push(builtin_skills_list_schema());
+        schemas.push(builtin_skill_manage_schema());
+        schemas.push(builtin_remember_schema());
+        schemas.push(builtin_forget_memory_schema());
+        schemas.push(builtin_replace_memory_schema());
+        schemas.push(builtin_ask_user_schema());
+        schemas.push(builtin_cron_manage_schema());
+        schemas.push(builtin_bg_manage_schema());
+        schemas.push(builtin_delegate_schema());
+        schemas.push(builtin_tool_search_schema());
+        schemas.push(builtin_tool_describe_schema());
+        schemas.push(builtin_tool_call_schema());
+        let mut final_text = String::new();
+        let mut attempted_send = false;
+        // 本轮是否向用户发过走通道的提示/按钮（ask_user 等）——「已发送」防线只看它 + send_media
+        let mut asked_user = false;
+        // 空回复（如上游 finish_reason=length / 空 delta）只自动重试一次
+        let mut empty_retried = false;
+        // 工具循环上限（config max_steps，默认 40）；到上限会请模型做一次总结收尾
+        let max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+
+        for _step in 0..max_steps {
+            // 后台子代理完成结果 → 注入上下文让模型整合
+            let finished = crate::subagents::take_finished(session);
+            if !finished.is_empty() {
+                let txt = finished
+                    .iter()
+                    .map(|(id, goal, out)| {
+                        format!("[子代理 {id} 完成] 任务「{goal}」\n结果: {}", out.trim())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                msgs.push(Message::text(
+                    "user",
+                    &format!("{txt}\n\n（以上是后台子代理的完成结果，请整合后回复用户）"),
+                ));
+            }
+            let reply = model::chat_stream(&self.cfg.model, &msgs, schemas.clone()).await?;
+            if let Some((pt, ct)) = reply.usage {
+                let _ = self.store.add_usage(session, pt, ct);
+                let _ = self.store.set_prompt_tokens(session, pt as usize);
+            }
+            if reply.tool_calls.is_empty() {
+                let mut text = reply.content.unwrap_or_default();
+                if text.trim().is_empty() {
+                    let fr = reply.finish_reason.clone().unwrap_or_default();
+                    if !empty_retried {
+                        empty_retried = true;
+                        tracing::warn!(%session, finish_reason = %fr, "模型返回空回复，重试一次");
+                        msgs.push(Message::assistant_raw(&reply.message));
+                        msgs.push(Message::text(
+                            "user",
+                            "（系统提示：你上一条回复为空。请直接给出最终答复；若仍需调用工具请正常调用。）",
+                        ));
+                        continue;
+                    }
+                    tracing::warn!(%session, finish_reason = %fr, "模型再次返回空回复，改用兜底提示");
+                    text = if fr == "length" {
+                        "⚠️ 模型输出触及长度上限被截断，没能给出最终回复（可回复「继续」或换个说法）。"
+                            .to_string()
+                    } else {
+                        "⚠️ 模型返回了空回复，请再试一次（或换个说法）。".to_string()
+                    };
+                }
+                final_text = text;
+                // 收尾瞬间有后台子代理刚完成：不结束，注入结果继续一轮
+                let fin = crate::subagents::take_finished(session);
+                if !fin.is_empty() {
+                    let txt = fin
+                        .iter()
+                        .map(|(id, goal, out)| {
+                            format!("[子代理 {id} 完成] 任务「{goal}」\n结果: {}", out.trim())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    msgs.push(Message::assistant_raw(&reply.message));
+                    msgs.push(Message::text(
+                        "user",
+                        &format!("{txt}\n\n（以上是后台子代理的完成结果，请整合后回复用户）"),
+                    ));
+                    final_text.clear();
+                    continue;
+                }
+                // 收尾瞬间到达的中途补充：不结束，带着补充继续一轮
+                if let Some(s) = crate::steer::take(session) {
+                    tracing::info!(%session, "收尾前注入中途补充: {}", s.chars().take(60).collect::<String>());
+                    msgs.push(Message::assistant_raw(&reply.message));
+                    msgs.push(Message::text(
+                        "user",
+                        &format!("[用户中途补充 — 用户在你回复前后紧接着发来的消息，可能针对你刚说的内容] {s}"),
+                    ));
+                    final_text.clear();
+                    continue;
+                }
+                break;
+            }
+            msgs.push(Message::assistant_raw(&reply.message));
+            // 同轮多个「普通 JSON 工具」调用 → 并行执行（内置工具/需审批/钩子要确认/后台 terminal 走顺序路径）
+            let mut did_parallel = false;
+            if reply.tool_calls.len() > 1 && self.parallel_ok(&reply.tool_calls) {
+                let futs = reply.tool_calls.iter().map(|tc| {
+                    let id = tc.id.clone();
+                    let name = tc.name.clone();
+                    let args = tc.arguments.clone();
+                    async move {
+                        let o = match self.tools.call(&id, &name, &args).await {
+                            Ok(s) => s,
+                            Err(e) => format!("ERROR: {e}"),
+                        };
+                        (id, apply_after_tool_hook(&name, humanize_tool_error(&name, o)))
+                    }
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (id, out) in results {
+                    msgs.push(Message::tool_result(&id, out));
+                }
+                tracing::info!("并行执行 {} 个工具调用", reply.tool_calls.len());
+                did_parallel = true;
+            }
+            if !did_parallel {
+            for tc in &reply.tool_calls {
+                if tc.name == "send_media" {
+                    attempted_send = true;
+                    let args: serde_json::Value =
+                        serde_json::from_str(&tc.arguments).unwrap_or_default();
+                    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+                    let out = if path.starts_with('/') && std::path::Path::new(&path).is_file() {
+                        self.outbox.lock().unwrap().push(path.clone());
+                        tracing::info!("send_media 排队: {path}");
+                        format!("已加入发送队列: {path}")
+                    } else {
+                        format!("ERROR: 文件不存在或不是绝对路径: {path}")
+                    };
+                    msgs.push(Message::tool_result(&tc.id, out));
+                    continue;
+                }
+                match tc.name.as_str() {
+                    "skill_view" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let name = args["name"].as_str().unwrap_or("").trim();
+                        let file_path = args["file_path"].as_str().unwrap_or("").trim();
+                        let out = if !file_path.is_empty() {
+                            // 读技能附属文件（references/x.md 等）
+                            match skills::load_attached(&self.cfg.skills_dir(), name, file_path) {
+                                Ok(t) => {
+                                    tracing::info!("skill_view 读附属文件: {name}/{file_path}");
+                                    truncate_skill_text(&t)
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            }
+                        } else {
+                            match skills::load(&self.cfg.skills_dir(), name) {
+                                Some(t) => {
+                                    tracing::info!("skill_view 加载技能: {name}");
+                                    truncate_skill_text(&t)
+                                }
+                                None => {
+                                    let names: Vec<String> = skills::index(&self.cfg.skills_dir())
+                                        .into_iter()
+                                        .map(|s| s.name)
+                                        .collect();
+                                    format!(
+                                        "ERROR: 没有这个技能: {name}（可用: {}）",
+                                        names.join(", ")
+                                    )
+                                }
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "skills_list" => {
+                        let out = skills_list_text(&self.cfg.skills_dir());
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "remember" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let content = args["content"].as_str().unwrap_or("").trim();
+                        let which = match memory::norm_store(
+                            args["store"].as_str().unwrap_or(""),
+                        ) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                msgs.push(Message::tool_result(&tc.id, format!("ERROR: {e}")));
+                                continue;
+                            }
+                        };
+                        let budget = self.mem_budget(which);
+                        let out = if content.is_empty() {
+                            "ERROR: content 不能为空".to_string()
+                        } else {
+                            let u = memory::used(self.store, which).unwrap_or(0);
+                            if u + memory::cost(content) > budget {
+                                format!(
+                                    "ERROR: [{which}] 记忆已满（{u}/{budget} 字符）。先用 forget_memory 删掉不用的旧条目，或用 replace_memory 压缩替换旧条目，再 remember。"
+                                )
+                            } else {
+                                match memory::add_dedup(self.store, which, content) {
+                                    Ok(true) => {
+                                        tracing::info!("remember 新增记忆[{which}]: {content}");
+                                        format!("已记住[{which}]: {content}")
+                                    }
+                                    Ok(false) => "已存在相同记忆，未重复添加".to_string(),
+                                    Err(e) => format!("ERROR: {e}"),
+                                }
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "forget_memory" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let spec = args["spec"].as_str().unwrap_or("").trim();
+                        // store 不传 = 两个库都搜；传了只搜该库
+                        let scope = match args["store"].as_str().map(str::trim) {
+                            None | Some("") => None,
+                            Some(s) => match memory::norm_store(s) {
+                                Ok(w) => Some(w),
+                                Err(e) => {
+                                    msgs.push(Message::tool_result(
+                                        &tc.id,
+                                        format!("ERROR: {e}"),
+                                    ));
+                                    continue;
+                                }
+                            },
+                        };
+                        let out = match memory::forget(self.store, scope, spec) {
+                            Ok(v) if v.is_empty() => format!("没有找到匹配「{spec}」的记忆"),
+                            Ok(v) => {
+                                tracing::info!("forget_memory 删除 {} 条: {spec}", v.len());
+                                format!("已删除 {} 条记忆: {}", v.len(), v.join("；"))
+                            }
+                            Err(e) => format!("ERROR: {e}"),
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "replace_memory" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let old_text = args["old_text"].as_str().unwrap_or("").trim();
+                        let new_text = args["new_text"].as_str().unwrap_or("").trim();
+                        let which = match memory::norm_store(
+                            args["store"].as_str().unwrap_or(""),
+                        ) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                msgs.push(Message::tool_result(&tc.id, format!("ERROR: {e}")));
+                                continue;
+                            }
+                        };
+                        let budget = self.mem_budget(which);
+                        let out = match memory::replace(
+                            self.store, which, old_text, new_text, budget,
+                        ) {
+                            Ok(old) => {
+                                tracing::info!("replace_memory[{which}]: {old} -> {new_text}");
+                                format!("已替换记忆: 「{old}」→「{new_text}」")
+                            }
+                            Err(e) => format!("ERROR: {e}"),
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "delegate_task" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let action = args["action"].as_str().unwrap_or("run");
+                        let out = match action {
+                            "list" => {
+                                let v = crate::subagents::list(session);
+                                if v.is_empty() {
+                                    "本会话没有子代理记录".to_string()
+                                } else {
+                                    v.join("\n")
+                                }
+                            }
+                            "steer" => {
+                                let id = args["id"].as_str().unwrap_or("").trim();
+                                let message = args["message"].as_str().unwrap_or("").trim();
+                                if id.is_empty() || message.is_empty() {
+                                    "ERROR: steer 需要 id 和 message".to_string()
+                                } else if crate::subagents::push_steer(id, message) {
+                                    format!("已把补充转给子代理 {id}")
+                                } else {
+                                    format!("ERROR: 子代理 {id} 不存在或不在运行中")
+                                }
+                            }
+                            "stop" => {
+                                let id = args["id"]
+                                    .as_str()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let n = crate::subagents::stop(session, id.as_deref());
+                                format!("已停止 {n} 个子代理")
+                            }
+                            _ => {
+                                let tasks: Vec<SubTask> = args["tasks"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|t| {
+                                                let goal = t["goal"]
+                                                    .as_str()
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    .to_string();
+                                                if goal.is_empty() {
+                                                    return None;
+                                                }
+                                                let ctx = t["context"]
+                                                    .as_str()
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    .to_string();
+                                                let schema = t
+                                                    .get("output_schema")
+                                                    .filter(|v| v.is_object())
+                                                    .cloned();
+                                                Some(SubTask { goal, context: ctx, output_schema: schema })
+                                            })
+                                            .take(10)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if tasks.is_empty() {
+                                    "ERROR: action=run 需要 tasks 数组，每项 {goal, context?, output_schema?}（1-10 个）"
+                                        .to_string()
+                                } else {
+                                    // 每个子任务起一个独立 tokio 任务（自带独立 Store/工具表），登记进子代理注册表
+                                    let mut handles: Vec<(String, SubTask, tokio::task::JoinHandle<()>)> =
+                                        Vec::new();
+                                    for t in tasks.into_iter() {
+                                        let id = crate::subagents::register(session, &t.goal);
+                                        let sid = id.clone();
+                                        let cfg_c = self.cfg.clone();
+                                        let goal = t.goal.clone();
+                                        let ctx = t.context.clone();
+                                        let schema = t.output_schema.clone();
+                                        let h = tokio::spawn(async move {
+                                            let res: Result<String, String> = async {
+                                                let store_c = crate::store::Store::open(&cfg_c.db_path())
+                                                    .map_err(|e| format!("store: {e}"))?;
+                                                let reg_c = crate::tools::ToolRegistry::discover(
+                                                    &cfg_c.tools_dir(),
+                                                )
+                                                .map_err(|e| format!("tools: {e}"))?;
+                                                let outbox_c = std::sync::Mutex::new(Vec::new());
+                                                let bg_c = std::sync::Mutex::new(Vec::new());
+                                                let ag = Agent {
+                                                    cfg: &cfg_c,
+                                                    store: &store_c,
+                                                    tools: &reg_c,
+                                                    outbox: &outbox_c,
+                                                    bg_jobs: &bg_c,
+                                                    approve: None,
+                                                };
+                                                ag.run_subagent(Some(&sid), &goal, &ctx, schema.as_ref())
+                                                    .await
+                                                    .map_err(|e| e.to_string())
+                                            }
+                                            .await;
+                                            crate::subagents::finish(&sid, res);
+                                        });
+                                        crate::subagents::set_abort(&id, h.abort_handle());
+                                        handles.push((id, t, h));
+                                    }
+                                    let background = args["background"].as_bool().unwrap_or(false);
+                                    tracing::info!(
+                                        "delegate_task: {} 个子代理（background={background}）",
+                                        handles.len()
+                                    );
+                                    if background {
+                                        let lines: Vec<String> = handles
+                                            .iter()
+                                            .map(|(id, t, _)| {
+                                                format!(
+                                                    "{id} 「{}」",
+                                                    t.goal.chars().take(40).collect::<String>()
+                                                )
+                                            })
+                                            .collect();
+                                        format!(
+                                            "已在后台启动 {} 个子代理：\n{}\n可 delegate_task action=list 查看、action=steer（id+message）纠偏、action=stop 取消；完成后结果会自动注入本会话。",
+                                            handles.len(),
+                                            lines.join("\n")
+                                        )
+                                    } else {
+                                        // 阻塞等全部完成；期间把用户中途补充转发给所有子代理
+                                        let mut forwarded = String::new();
+                                        loop {
+                                            if handles.iter().all(|(_, _, h)| h.is_finished()) {
+                                                break;
+                                            }
+                                            if let Some(s) = crate::steer::take(session) {
+                                                for (id, _, _) in &handles {
+                                                    crate::subagents::push_steer(id, &s);
+                                                }
+                                                forwarded.push_str(&format!(
+                                                    "\n[用户中途补充已转发给所有子代理] {s}"
+                                                ));
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_millis(250))
+                                                .await;
+                                        }
+                                        let mut parts = Vec::new();
+                                        for (id, t, _) in &handles {
+                                            let head: String =
+                                                t.goal.chars().take(40).collect();
+                                            match crate::subagents::take_one(id) {
+                                                Some((_, txt)) => {
+                                                    let trimmed = txt.trim();
+                                                    if trimmed.starts_with("ERROR:") {
+                                                        parts.push(format!(
+                                                            "### 子任务「{head}」失败\n{trimmed}"
+                                                        ));
+                                                    } else {
+                                                        parts.push(format!(
+                                                            "### 子任务「{head}」结果\n{trimmed}"
+                                                        ));
+                                                    }
+                                                }
+                                                None => parts.push(format!(
+                                                    "### 子任务「{head}」结果\n（结果未取到）"
+                                                )),
+                                            }
+                                        }
+                                        let mut joined = parts.join("\n\n");
+                                        joined.push_str(&forwarded);
+                                        joined
+                                    }
+                                }
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "tool_search" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let queries: Vec<String> = args["queries"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut hits: Vec<String> = Vec::new();
+                        for d in &self.tools.defs {
+                            let hay = format!("{} {}", d.name, d.description).to_lowercase();
+                            if queries.is_empty()
+                                || queries.iter().any(|q| hay.contains(q.as_str()))
+                            {
+                                let desc: String = d.description.chars().take(150).collect();
+                                hits.push(format!(
+                                    "{}: {}{}",
+                                    d.name,
+                                    desc,
+                                    if d.deferred { "（deferred，需 tool_call 调用）" } else { "" }
+                                ));
+                            }
+                        }
+                        let out = if hits.is_empty() {
+                            "没有匹配的工具。换关键词再搜，或直接用已注入 schema 的工具。"
+                                .to_string()
+                        } else {
+                            hits.join("\n")
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "tool_describe" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let mut names: Vec<String> = Vec::new();
+                        if let Some(arr) = args["names"].as_array() {
+                            names.extend(arr.iter().filter_map(|x| x.as_str().map(String::from)));
+                        }
+                        if let Some(n) = args["name"].as_str() {
+                            names.push(n.to_string());
+                        }
+                        let mut parts: Vec<String> = Vec::new();
+                        for n in names {
+                            match self.tools.defs.iter().find(|d| d.name == n) {
+                                Some(d) => parts.push(
+                                    serde_json::json!({
+                                        "name": d.name,
+                                        "description": d.description,
+                                        "parameters": d.input_schema,
+                                        "deferred": d.deferred,
+                                        "needs_approval": d.needs_approval
+                                    })
+                                    .to_string(),
+                                ),
+                                None => parts.push(format!("ERROR: 没有工具 {n}")),
+                            }
+                        }
+                        let out = if parts.is_empty() {
+                            "ERROR: 需要 names（工具名数组）".to_string()
+                        } else {
+                            parts.join("\n")
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "tool_call" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let name = args["name"].as_str().unwrap_or("").trim().to_string();
+                        let call_args = args
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::json!({}));
+                        let call_args_s = call_args.to_string();
+                        let known = self.tools.defs.iter().find(|d| d.name == name);
+                        let out = match known {
+                            None => format!("ERROR: 没有这个工具: {name}（用 tool_search 找）"),
+                            Some(d) => {
+                                // smart approval 钩子优先
+                                let mut hook_allow = false;
+                                let mut hook_ask: Option<String> = None;
+                                if let Some(sd) = smart_approve(&name, &call_args_s) {
+                                    match sd {
+                                        SmartDecision::Allow(r) => {
+                                            tracing::info!("smart approval 自动放行 {name}：{r}");
+                                            hook_allow = true;
+                                        }
+                                        SmartDecision::Deny(r) => {
+                                            tracing::info!("smart approval 拒绝 {name}：{r}");
+                                            msgs.push(Message::tool_result(
+                                                &tc.id,
+                                                format!("ERROR: 审批规则拒绝执行 {name}：{r}"),
+                                            ));
+                                            continue;
+                                        }
+                                        SmartDecision::Ask(r) => hook_ask = Some(r),
+                                    }
+                                }
+                                let need_ask = hook_ask.is_some()
+                                    || (!hook_allow
+                                        && d.needs_approval
+                                        && !self.store.approve_is_allowed(&name).unwrap_or(false));
+                                let allow = if need_ask {
+                                    let brief: String = call_args_s.chars().take(500).collect();
+                                    let hook_line = match &hook_ask {
+                                        Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
+                                        None => String::new(),
+                                    };
+                                    let prompt = format!(
+                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
+                                        name, brief, hook_line
+                                    );
+                                    let decision = match self.approve {
+                                        Some(ap) => ap.ask(&prompt).await,
+                                        None => crate::approve::Decision::Deny,
+                                    };
+                                    match decision {
+                                        crate::approve::Decision::Deny => false,
+                                        crate::approve::Decision::AllowAlways => {
+                                            let _ = self.store.approve_allow_add(&name);
+                                            true
+                                        }
+                                        crate::approve::Decision::AllowOnce => true,
+                                    }
+                                } else {
+                                    true
+                                };
+                                if allow {
+                                    match self.tools.call(&tc.id, &name, &call_args_s).await {
+                                        Ok(s) => apply_after_tool_hook(&name, s),
+                                        Err(e) => format!("ERROR: {e}"),
+                                    }
+                                } else {
+                                    "ERROR: 用户未确认（拒绝或超时），未执行该工具。".to_string()
+                                }
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "send_voice" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let text = args["text"].as_str().unwrap_or("").trim().to_string();
+                        let fmt = args["format"].as_str().unwrap_or("silk").to_string();
+                        let voice = args["voice"].as_str().unwrap_or("").trim().to_string();
+                        let out = if text.is_empty() {
+                            "ERROR: send_voice 需要 text".to_string()
+                        } else {
+                            let mut tts_args = serde_json::json!({"text": text, "format": fmt});
+                            if !voice.is_empty() {
+                                tts_args["voice"] = serde_json::json!(voice);
+                            }
+                            let req_json = serde_json::json!({"id": "tts", "args": tts_args}).to_string();
+                            let home = std::env::var("HOME").unwrap_or_default();
+                            let spawn = tokio::process::Command::new(format!("{home}/lyzbot/.venv-asr/bin/python"))
+                                .arg(format!("{home}/lyzbot/tools/tts.py"))
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .stderr(std::process::Stdio::piped())
+                                .spawn();
+                            match spawn {
+                                Ok(mut child) => {
+                                    use tokio::io::AsyncWriteExt;
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = stdin.write_all(req_json.as_bytes()).await;
+                                    }
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(120),
+                                        child.wait_with_output(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(o)) => {
+                                            let line = String::from_utf8_lossy(&o.stdout)
+                                                .lines()
+                                                .last()
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let v: serde_json::Value =
+                                                serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+                                            if v["ok"].as_bool().unwrap_or(false) {
+                                                let path =
+                                                    v["text"].as_str().unwrap_or("").to_string();
+                                                if path.starts_with('/')
+                                                    && std::path::Path::new(&path).is_file()
+                                                {
+                                                    attempted_send = true;
+                                                    self.outbox.lock().unwrap().push(path.clone());
+                                                    tracing::info!("send_voice 排队: {path}");
+                                                    format!("已加入发送队列（语音）: {path}")
+                                                } else {
+                                                    format!("ERROR: 合成结果路径无效: {path}")
+                                                }
+                                            } else {
+                                                format!(
+                                                    "ERROR: {}",
+                                                    v["text"].as_str().unwrap_or("TTS 失败")
+                                                )
+                                            }
+                                        }
+                                        _ => "ERROR: TTS 超时或执行失败".to_string(),
+                                    }
+                                }
+                                Err(e) => format!("ERROR: 启动 TTS 失败: {e}"),
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "search_history" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let query = args["query"].as_str().unwrap_or("").trim().to_string();
+                        let all = args["all_sessions"].as_bool().unwrap_or(false);
+                        let limit = args["limit"].as_u64().unwrap_or(10).min(30) as usize;
+                        let out = if query.is_empty() {
+                            "ERROR: query 不能为空".to_string()
+                        } else {
+                            let scope = if all { None } else { Some(session) };
+                            match self.store.search_messages(scope, &query, limit) {
+                                Ok(rows) if rows.is_empty() => {
+                                    format!("没有找到包含「{query}」的历史消息")
+                                }
+                                Ok(rows) => {
+                                    let ql = query.to_lowercase();
+                                    rows.iter()
+                                        .map(|(sess, role, content, ts)| {
+                                            // 截取命中位置前后片段
+                                            let snippet: String = match content.to_lowercase().find(&ql) {
+                                                Some(pos) => {
+                                                    let cs: Vec<char> = content.chars().collect();
+                                                    // pos 是字节偏移，粗略转字符窗口：直接按字节取并容错
+                                                    let start = content[..pos].chars().count().saturating_sub(60);
+                                                    let take: String = cs.into_iter().skip(start).take(180).collect();
+                                                    take
+                                                }
+                                                None => content.chars().take(160).collect(),
+                                            };
+                                            format!("[{sess}] {role} ts={ts}: {snippet}")
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            }
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "bg_manage" => {
+                        let out = bg_manage_op(self.store, session, &tc.arguments);
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "skill_manage" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let op = args["op"].as_str().unwrap_or("").trim();
+                        let name = args["name"].as_str().unwrap_or("").trim();
+                        let dir = self.cfg.skills_dir();
+                        let out = match op {
+                            "create" => {
+                                let content = args["content"].as_str().unwrap_or("");
+                                let category = args["category"].as_str();
+                                if content.trim().is_empty() {
+                                    "ERROR: create 需要 content".to_string()
+                                } else if skills::load(&dir, name).is_some() {
+                                    format!("ERROR: 技能 {name} 已存在，用 op=update 修改")
+                                } else {
+                                    match skills::save(&dir, name, content, category) {
+                                        Ok(()) => {
+                                            tracing::info!("skill_manage 创建技能: {name}");
+                                            match category.filter(|c| !c.trim().is_empty()) {
+                                                Some(c) => format!("已创建技能 {name}（分类 {}）", c.trim()),
+                                                None => format!("已创建技能 {name}"),
+                                            }
+                                        }
+                                        Err(e) => format!("ERROR: {e}"),
+                                    }
+                                }
+                            }
+                            "update" => match skills::load(&dir, name) {
+                                None => format!("ERROR: 没有这个技能: {name}"),
+                                Some(cur) => {
+                                    let new_content = if let Some(old) = args["old_string"].as_str() {
+                                        skills::patch_text(&cur, old, args["new_string"].as_str().unwrap_or(""))
+                                    } else {
+                                        let c = args["content"].as_str().unwrap_or("");
+                                        if c.trim().is_empty() {
+                                            Err("update 需要 content，或 old_string+new_string".to_string())
+                                        } else {
+                                            Ok(c.to_string())
+                                        }
+                                    };
+                                    match new_content.and_then(|c| skills::save(&dir, name, &c, None)) {
+                                        Ok(()) => {
+                                            tracing::info!("skill_manage 更新技能: {name}");
+                                            format!("已更新技能 {name}")
+                                        }
+                                        Err(e) => format!("ERROR: {e}"),
+                                    }
+                                }
+                            },
+                            "delete" => match skills::delete(&dir, name) {
+                                Ok(true) => {
+                                    tracing::info!("skill_manage 删除技能: {name}");
+                                    format!("已删除技能 {name}")
+                                }
+                                Ok(false) => format!("没有这个技能: {name}"),
+                                Err(e) => format!("ERROR: {e}"),
+                            },
+                            "write_file" => {
+                                let rel = args["path"].as_str().unwrap_or("");
+                                let content = args["content"].as_str().unwrap_or("");
+                                match skills::write_attached(&dir, name, rel, content) {
+                                    Ok(p) => {
+                                        tracing::info!("skill_manage 写附属文件: {p}");
+                                        format!("已写入附属文件: {p}")
+                                    }
+                                    Err(e) => format!("ERROR: {e}"),
+                                }
+                            }
+                            "remove_file" => {
+                                let rel = args["path"].as_str().unwrap_or("");
+                                match skills::remove_attached(&dir, name, rel) {
+                                    Ok(true) => format!("已删除附属文件: {name}/{rel}"),
+                                    Ok(false) => format!("附属文件不存在: {name}/{rel}"),
+                                    Err(e) => format!("ERROR: {e}"),
+                                }
+                            }
+                            _ => "ERROR: op 必须是 create/update/delete/write_file/remove_file".to_string(),
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    "cron_manage" => {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.arguments).unwrap_or_default();
+                        let op = args["op"].as_str().unwrap_or("").trim();
+                        // target: 默认=当前会话；args.target="local" 时只在本地写文件（不推送）
+                        let target_arg = args["target"].as_str().unwrap_or("").trim();
+                        let cur_target = session.strip_prefix("cron:").unwrap_or(session).to_string();
+                        let target = if target_arg == "local" {
+                            "local".to_string()
+                        } else if !target_arg.is_empty() {
+                            target_arg.to_string()
+                        } else {
+                            cur_target.clone()
+                        };
+                        // 合法目标：local；或同通道的会话地址（qq:… 只能在 qq 会话里建，wecom:… 反之——
+                        // 两个通道分属不同 profile 数据库，跨通道建的任务另一个进程永远看不到）
+                        let target_ok = target == "local"
+                            || ((target.starts_with("qq:c2c:") || target.starts_with("qq:group:"))
+                                && cur_target.starts_with("qq:"))
+                            || ((target.starts_with("wecom:single:") || target.starts_with("wecom:group:"))
+                                && cur_target.starts_with("wecom:"));
+                        let out = match op {
+                            "list" => match self.store.cron_list() {
+                                Ok(rows) => {
+                                    if rows.is_empty() {
+                                        "（无定时任务）".to_string()
+                                    } else {
+                                        rows.iter()
+                                            .map(|r| {
+                                                format!(
+                                                    "[{}] {} | {} | {} | target={}{}",
+                                                    r.id,
+                                                    if r.enabled { "启用" } else { "停用" },
+                                                    r.cron,
+                                                    r.prompt,
+                                                    r.target,
+                                                    if r.script.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        format!(" | script={}", r.script)
+                                                    }
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    }
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            },
+                            "add" => {
+                                let expr = args["expr"].as_str().unwrap_or("").trim();
+                                let prompt = args["prompt"].as_str().unwrap_or("").trim();
+                                let script = args["script"].as_str().unwrap_or("").trim();
+                                let script_ok = script.is_empty()
+                                    || (!script.contains("..")
+                                        && !script.starts_with('/')
+                                        && crate::config::data_dir().join("scripts").join(script).is_file());
+                                if expr.split_whitespace().count() != 5 {
+                                    "ERROR: expr 必须是 5 字段 cron（分 时 日 月 周，本地时间，例 \"30 9 * * *\" 每天 9:30）".to_string()
+                                } else if prompt.is_empty() && script.is_empty() {
+                                    "ERROR: prompt 与 script 至少给一个".to_string()
+                                } else if !script_ok {
+                                    format!("ERROR: script 必须是 scripts/ 下已存在的相对文件名（先 write_text_file 写到 {}/scripts/），不能带 / 或 ..", crate::config::data_dir().display())
+                                } else if !target_ok {
+                                    "ERROR: target 非法：留空=当前会话；\"local\"=只写本地文件；或同通道的会话地址（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid>，不能跨通道——QQ 与企微分属不同 profile 数据库）".to_string()
+                                } else {
+                                    match self.store.cron_add(expr, prompt, &target, script) {
+                                        Ok(id) => {
+                                            tracing::info!("cron_manage 添加 [{id}] {expr} → {target}");
+                                            format!("已添加定时任务 [{id}] {expr} → {target}")
+                                        }
+                                        Err(e) => format!("ERROR: {e}"),
+                                    }
+                                }
+                            }
+                            "rm" | "remove" | "delete" | "enable" | "disable" => {
+                                let id = args["id"].as_i64().unwrap_or(0);
+                                if id <= 0 {
+                                    "ERROR: 需要 id（数字）".to_string()
+                                } else {
+                                    let res = match op {
+                                        "rm" | "remove" | "delete" => self
+                                            .store
+                                            .cron_remove(id)
+                                            .map(|b| if b { "已删除定时任务" } else { "未找到该任务" }),
+                                        _ => self
+                                            .store
+                                            .cron_set_enabled(id, op == "enable")
+                                            .map(|b| if b { "已更新启用状态" } else { "未找到该任务" }),
+                                    };
+                                    match res {
+                                        Ok(s) => s.to_string(),
+                                        Err(e) => format!("ERROR: {e}"),
+                                    }
+                                }
+                            }
+                            _ => "ERROR: op 必须是 list/add/rm/enable/disable".to_string(),
+                        };
+                        msgs.push(Message::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    _ => {}
+                }
+                // ask_user 内建工具：发按钮选择题（1-4 个问题，各 2-6 选项；兼容老式单问题格式）
+                if tc.name == "ask_user" {
+                    let args: serde_json::Value =
+                        serde_json::from_str(&tc.arguments).unwrap_or_default();
+                    let pick_options = |q: &serde_json::Value| -> Vec<String> {
+                        q["options"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .take(6)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let mut qlist: Vec<(String, Vec<String>, bool)> = Vec::new();
+                    if let Some(arr) = args["questions"].as_array() {
+                        for q in arr {
+                            let question = q["question"].as_str().unwrap_or("").trim().to_string();
+                            let options = pick_options(q);
+                            let multi = q["multi_select"].as_bool().unwrap_or(false);
+                            if !question.is_empty() && options.len() >= 2 {
+                                qlist.push((question, options, multi));
+                            }
+                        }
+                    }
+                    if qlist.is_empty() {
+                        let question = args["question"].as_str().unwrap_or("").trim().to_string();
+                        let options = pick_options(&args);
+                        if !question.is_empty() && options.len() >= 2 {
+                            qlist.push((question, options, false));
+                        }
+                    }
+                    qlist.truncate(4);
+                    let out = if qlist.is_empty() {
+                        "ERROR: ask_user 需要 questions 数组，每项 {question, options(2-6个)}（兼容单个 question+options）".to_string()
+                    } else {
+                        match self.approve {
+                            Some(ap) => {
+                                asked_user = true;
+                                let mut parts: Vec<String> = Vec::new();
+                                for (question, options, multi) in &qlist {
+                                    tracing::info!("等待用户选择: {question}（multi={multi}）");
+                                    let ans: Option<(String, String)> = if *multi {
+                                        // 多选：纯文本编号列表，等下一条文字回复
+                                        ap.ask_multi(question, options)
+                                            .await
+                                            .map(|t| (t.clone(), format!("问题「{question}」→ 用户选择了（多选/文字）：{t}")))
+                                    } else {
+                                        ap.ask_choice(question, options)
+                                            .await
+                                            .map(|c| (c.clone(), format!("问题「{question}」→ 用户选择了：{c}")))
+                                    };
+                                    match ans {
+                                        Some((c, line)) => {
+                                            tracing::info!("用户选择: {c}");
+                                            parts.push(line);
+                                        }
+                                        None => {
+                                            parts.push(format!(
+                                                "问题「{question}」→ 用户未在 120 秒内作答（或取消）"
+                                            ));
+                                            if qlist.len() > 1 {
+                                                parts.push("（用户未作答，剩余问题不再追问）".to_string());
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                parts.join("\n")
+                            }
+                            None => "ERROR: 当前场景不支持向用户提问（需要聊天通道）".to_string(),
+                        }
+                    };
+                    msgs.push(Message::tool_result(&tc.id, out));
+                    continue;
+                }
+                // 审批：hooks/approve 钩子（smart approval）优先；不表态则按 needs_approval/白名单走用户确认
+                let mut hook_allow_reason: Option<String> = None;
+                let mut hook_ask_reason: Option<String> = None;
+                if let Some(d) = smart_approve(&tc.name, &tc.arguments) {
+                    match d {
+                        SmartDecision::Allow(r) => {
+                            tracing::info!("smart approval 自动放行 {}：{}", tc.name, r);
+                            hook_allow_reason = Some(r);
+                        }
+                        SmartDecision::Deny(r) => {
+                            tracing::info!("smart approval 拒绝 {}：{}", tc.name, r);
+                            msgs.push(Message::tool_result(
+                                &tc.id,
+                                format!("ERROR: 审批规则拒绝执行 {}：{}", tc.name, r),
+                            ));
+                            continue;
+                        }
+                        SmartDecision::Ask(r) => {
+                            tracing::info!("smart approval 要求确认 {}：{}", tc.name, r);
+                            hook_ask_reason = Some(r);
+                        }
+                    }
+                }
+                let _ = &hook_allow_reason;
+                // 危险工具审批：needs_approval 的工具先问用户（始终允许过的跳过）
+                let needs_approval = self
+                    .tools
+                    .defs
+                    .iter()
+                    .any(|d| d.name == tc.name && d.needs_approval);
+                let allowed_always = needs_approval && self.store.approve_is_allowed(&tc.name).unwrap_or(false);
+                if needs_approval && allowed_always {
+                    tracing::info!("在始终允许名单内，跳过审批: {}", tc.name);
+                }
+                let need_ask = hook_ask_reason.is_some()
+                    || (hook_allow_reason.is_none() && needs_approval && !allowed_always);
+                if need_ask {
+                    let brief: String = tc.arguments.chars().take(500).collect();
+                    let hook_line = match &hook_ask_reason {
+                        Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
+                        None => String::new(),
+                    };
+                    let decision = match self.approve {
+                        Some(ap) => {
+                            let prompt = format!(
+                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
+                                tc.name, brief, hook_line
+                            );
+                            tracing::info!("等待审批: {}", tc.name);
+                            ap.ask(&prompt).await
+                        }
+                        None => crate::approve::Decision::Deny,
+                    };
+                    match decision {
+                        crate::approve::Decision::AllowOnce => {
+                            tracing::info!("审批通过(一次): {}", tc.name);
+                        }
+                        crate::approve::Decision::AllowAlways => {
+                            tracing::info!("审批通过(始终允许): {} → 写入白名单", tc.name);
+                            let _ = self.store.approve_allow_add(&tc.name);
+                        }
+                        crate::approve::Decision::Deny => {
+                            tracing::info!("审批未通过/无通道，拒绝执行: {}", tc.name);
+                            msgs.push(Message::tool_result(
+                                &tc.id,
+                                "ERROR: 用户未确认（拒绝或超时），未执行该工具。请告知用户工具未执行。"
+                                    .to_string(),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                // terminal background=true 的任务：登记到 bg_jobs，通道层会在其结束时推送通知
+                let bg_launched = tc.name == "terminal"
+                    && serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                        .map(|a| a["background"].as_bool().unwrap_or(false))
+                        .unwrap_or(false);
+                let out = match self.tools.call(&tc.id, &tc.name, &tc.arguments).await {
+                    Ok(s) => s,
+                    Err(e) => format!("ERROR: {e}"),
+                };
+                let out = apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out));
+                if bg_launched {
+                    let log = out.lines().find_map(|l| {
+                        l.trim().strip_prefix("日志文件: ").map(|s| s.trim().to_string())
+                    });
+                    let rc = out.lines().find_map(|l| {
+                        l.trim()
+                            .strip_prefix("退出码文件: ")
+                            .map(|s| s.split('（').next().unwrap_or(s).trim().to_string())
+                    });
+                    let pid: i64 = out
+                        .lines()
+                        .find_map(|l| {
+                            l.trim().strip_prefix("已后台启动 pid=").map(|s| {
+                                s.split(|c: char| !c.is_ascii_digit())
+                                    .next()
+                                    .unwrap_or("")
+                                    .parse::<i64>()
+                                    .unwrap_or(0)
+                            })
+                        })
+                        .unwrap_or(0);
+                    if let (Some(log), Some(rc)) = (log, rc) {
+                        let cmd_show: String = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                            .ok()
+                            .and_then(|a| a["command"].as_str().map(String::from))
+                            .unwrap_or_default()
+                            .chars()
+                            .take(80)
+                            .collect();
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        // 持久登记（服务重启后可恢复追踪）；仅通道会话
+                        let id = if session.starts_with("qq:") || session.starts_with("wecom:") {
+                            self.store.bg_add(session, &cmd_show, pid, &log, &rc, now).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.bg_jobs.lock().unwrap().push(BgJob {
+                            id,
+                            pid,
+                            cmd: cmd_show,
+                            log,
+                            rc,
+                            created_at: now,
+                        });
+                    }
+                }
+                msgs.push(Message::tool_result(&tc.id, out));
+            }
+            }
+            // 中途插话：执行工具期间用户发来的消息注入上下文（附到最后一个 tool 结果，或作为 user 消息）
+            if let Some(s) = crate::steer::take(session) {
+                tracing::info!(%session, "注入中途补充: {}", s.chars().take(60).collect::<String>());
+                inject_steer(&mut msgs, &s);
+            }
+        }
+
+        // 工具循环跑满上限仍无最终文本（模型一直发 tool_calls 未收尾）→ 学 Hermes：先请模型做一次总结（不带工具，杜绝继续调工具）
+        if final_text.trim().is_empty() {
+            tracing::warn!(%session, "工具循环达 {} 步上限仍无最终文本，请求模型总结收尾", max_steps);
+            msgs.push(Message::text(
+                "user",
+                "（系统提示：本轮工具调用已达步数上限。请不要再调用工具，直接基于已有信息总结已完成的工作并给出最终答复。）",
+            ));
+            let mut got = String::new();
+            for attempt in 0..2 {
+                match model::chat_stream(&self.cfg.model, &msgs, vec![]).await {
+                    Ok(r) => {
+                        let t = r.content.unwrap_or_default();
+                        if !t.trim().is_empty() {
+                            got = t;
+                            break;
+                        }
+                        tracing::warn!(%session, "上限总结请求第 {} 次返回空回复", attempt + 1);
+                    }
+                    Err(e) => tracing::warn!(%session, "上限总结请求失败: {e}"),
+                }
+            }
+            final_text = if got.trim().is_empty() {
+                "⚠️ 本轮工具调用已达步数上限，且模型未能给出总结，请回复「继续」让我接着做。".to_string()
+            } else {
+                got
+            };
+        }
+
+        // 反幻觉守卫：回复声称「已发送/请查收」但本轮根本没调 send_media（也没发过按钮提问）→ 明确纠正
+        if !attempted_send && !asked_user {
+            let claims = ["已发送", "已经发送", "已发给你", "发给你了", "发送成功", "请查收"];
+            if claims.iter().any(|c| final_text.contains(c)) {
+                tracing::warn!(
+                    "回复声称已发送但未调用 send_media，追加纠正提示（原文: {}）",
+                    final_text.chars().take(80).collect::<String>()
+                );
+                final_text.push_str(
+                    "\n\n⚠️ 系统提示：本轮并未实际调用 send_media，文件没有发出去（上面的「已发送」是错误表述）。请让我重新发送一次。",
+                );
+            }
+        }
+
+        self.store.add_message(session, "assistant", &final_text)?;
+        Ok(final_text)
+    }
+
+    /// 同轮多个工具能否并行：全是普通 JSON 工具、无需审批、smart approval 钩子不表态、非后台 terminal
+    fn parallel_ok(&self, calls: &[model::ToolCall]) -> bool {
+        calls.iter().all(|tc| {
+            if BUILTIN_TOOLS.contains(&tc.name.as_str()) {
+                return false;
+            }
+            let Some(d) = self.tools.defs.iter().find(|d| d.name == tc.name) else {
+                return false;
+            };
+            if d.needs_approval && !self.store.approve_is_allowed(&tc.name).unwrap_or(false) {
+                return false;
+            }
+            if tc.name == "terminal" {
+                let bg = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                    .map(|a| a["background"].as_bool().unwrap_or(false))
+                    .unwrap_or(false);
+                if bg {
+                    return false;
+                }
+            }
+            matches!(smart_approve(&tc.name, &tc.arguments), None)
+        })
+    }
+
+    /// 历史超过预算时，把较旧的一段压缩成摘要（保留最近 keep_recent 条原样）。
+    /// force=true 直接压缩（/compress 命令）；返回 Some(信息) 表示执行了压缩
+    pub async fn maybe_compact(&self, session: &str, force: bool) -> Result<Option<String>> {
+        let budget = self.cfg.context_budget.unwrap_or(24_000); // 按字符估算（未设 token 口径时用）
+        let keep = self.cfg.keep_recent.unwrap_or(12);
+        let upto = self.store.summary_upto(session)?;
+        let hist = self.store.history_since(session, upto, 500)?;
+        let total: usize = hist.iter().map(|(_, _, c)| c.chars().count()).sum();
+        // token 口径（配置了 context_tokens 或 context_window 时）：字符估算 与 上次 API 的 prompt_tokens 取大者
+        let tok_budget = self
+            .cfg
+            .context_tokens
+            .or_else(|| self.cfg.context_window.map(|w| w * 3 / 5));
+        let over = match tok_budget {
+            Some(tb) => {
+                let est: usize = hist.iter().map(|(_, _, c)| est_tokens(c)).sum();
+                let last = self.store.prompt_tokens(session).unwrap_or(0);
+                est.max(last) > tb
+            }
+            None => total > budget,
+        };
+        if !force && (!over || hist.len() <= keep) {
+            return Ok(None);
+        }
+        if hist.len() <= 1 {
+            return Ok(None);
+        }
+        let cut = hist.len() - keep;
+        let old = &hist[..cut];
+        let new_upto = old.last().unwrap().0;
+
+        let prev_summary = self.store.summary(session)?;
+        let mut transcript = String::new();
+        if let Some(prev) = &prev_summary {
+            transcript.push_str(&format!("[之前摘要]\n{prev}\n\n"));
+        }
+        for (_id, role, content) in old {
+            transcript.push_str(&format!("[{role}] {content}\n"));
+        }
+        // 原文存档（可恢复）：压缩前把旧对话全文存盘，摘要里留路径指针，压掉的内容仍可 read_file 找回
+        let context_dir = crate::config::data_dir().join("context");
+        let _ = std::fs::create_dir_all(&context_dir);
+        let archive_path = context_dir.join(format!("{}_{}.md", session.replace(':', "_"), new_upto));
+        let archived = std::fs::write(&archive_path, &transcript).is_ok();
+        if archived {
+            tracing::info!(%session, "旧对话原文已存档: {}", archive_path.display());
+        }
+
+        // hooks/before_compact：压缩前钩子（env SESSION，stdin=待压转录全文；stdout 追加到摘要指令里，限 4000 字）
+        let extra: String = run_hooks_ctx("before_compact", Some(&transcript), &[("SESSION", session)])
+            .into_iter()
+            .map(|(n, t)| {
+                format!("\n[hook: {n}]\n{}", t.chars().take(4000).collect::<String>())
+            })
+            .collect();
+        // 常驻压缩插件（hooks/compact/*）：存在则优先由它生成摘要（常驻子进程 JSONL，可替代内置 LLM 摘要）；
+        // 返回 None（失败/超时/进程退）则回退内置 LLM 摘要
+        let mut text = String::new();
+        let mut plugin_used = false;
+        if let Some(plugin) = crate::compact::find_plugin() {
+            let req = serde_json::json!({
+                "session": session,
+                "transcript": &transcript,
+                "prev_summary": prev_summary.clone().unwrap_or_default(),
+                "hook_extra": &extra,
+                "budget": budget,
+                "keep_recent": keep,
+                "upto": new_upto,
+            });
+            let p = plugin.clone();
+            if let Ok(Some(t)) = tokio::task::spawn_blocking(move || {
+                crate::compact::try_compact(&p, &req, std::time::Duration::from_secs(120))
+            })
+            .await
+            {
+                tracing::info!(
+                    %session,
+                    "摘要由常驻压缩插件生成: {}（{} 字）",
+                    plugin.display(),
+                    t.chars().count()
+                );
+                text = t;
+                plugin_used = true;
+            }
+        }
+        if !plugin_used {
+            let prompt = format!(
+                "把下面这段对话压缩成要点摘要：保留事实、结论、待办事项和关键数据；\
+                 不超过 400 字；只输出摘要正文。{extra}\n\n{transcript}"
+            );
+            let msgs = vec![
+                Message::system(
+                    &read_prompt_file("summary_prompt.md")
+                        .unwrap_or_else(|| "你是对话摘要器，只输出摘要正文。".to_string()),
+                ),
+                Message::text("user", &prompt),
+            ];
+            let r = model::chat(&self.cfg.model, &msgs, vec![]).await?;
+            text = r.content.unwrap_or_default();
+        }
+        if text.is_empty() {
+            tracing::warn!(%session, "摘要为空，跳过压缩");
+            return Ok(None);
+        }
+        let stored = if archived {
+            format!(
+                "{text}\n（更早对话原文存档: {}，查旧细节用 read_file 读取）",
+                archive_path.display()
+            )
+        } else {
+            text.clone()
+        };
+        self.store.set_summary(session, &stored, new_upto)?;
+        // 压缩后上下文已缩小：清零记录的 prompt_tokens，避免下一轮按旧值重复触发压缩
+        let _ = self.store.set_prompt_tokens(session, 0);
+        tracing::info!(%session, "压缩了 {} 条旧消息 → 摘要 {} 字", old.len(), text.chars().count());
+        Ok(Some(format!(
+            "已把 {} 条旧消息压缩为摘要（{} 字）",
+            old.len(),
+            text.chars().count()
+        )))
+    }
+
+    /// 子代理：隔离上下文独立完成一个子任务（只能调 JSON 工具；内置工具不可用；needs_approval 且未始终允许的工具不可用）
+    /// 子代理也可用的安全内置工具（只读技能/记忆/历史检索；不能发消息/提问/写技能）
+    pub fn builtin_safe(&self, name: &str, arguments: &str) -> Option<String> {
+        let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+        match name {
+            "skills_list" => Some(skills_list_text(&self.cfg.skills_dir())),
+            "skill_view" => {
+                let n = args["name"].as_str().unwrap_or("").trim();
+                let fp = args["file_path"].as_str().unwrap_or("").trim();
+                if !fp.is_empty() {
+                    Some(match skills::load_attached(&self.cfg.skills_dir(), n, fp) {
+                        Ok(t) => truncate_skill_text(&t),
+                        Err(e) => format!("ERROR: {e}"),
+                    })
+                } else {
+                    Some(match skills::load(&self.cfg.skills_dir(), n) {
+                        Some(t) => truncate_skill_text(&t),
+                        None => format!("ERROR: 没有这个技能: {n}"),
+                    })
+                }
+            }
+            "remember" => {
+                let content = args["content"].as_str().unwrap_or("").trim();
+                let which = match memory::norm_store(args["store"].as_str().unwrap_or("")) {
+                    Ok(w) => w,
+                    Err(e) => return Some(format!("ERROR: {e}")),
+                };
+                if content.is_empty() {
+                    return Some("ERROR: content 不能为空".to_string());
+                }
+                let budget = self.mem_budget(which);
+                let u = memory::used(self.store, which).unwrap_or(0);
+                if u + memory::cost(content) > budget {
+                    return Some(format!(
+                        "ERROR: [{which}] 记忆已满（{u}/{budget} 字符），先删/压缩旧条目再 remember"
+                    ));
+                }
+                Some(match memory::add_dedup(self.store, which, content) {
+                    Ok(true) => format!("已记住[{which}]: {content}"),
+                    Ok(false) => "已存在相同记忆，未重复添加".to_string(),
+                    Err(e) => format!("ERROR: {e}"),
+                })
+            }
+            "forget_memory" => {
+                let spec = args["spec"].as_str().unwrap_or("").trim();
+                let scope = match args["store"].as_str().map(str::trim) {
+                    None | Some("") => None,
+                    Some(s) => match memory::norm_store(s) {
+                        Ok(w) => Some(w),
+                        Err(e) => return Some(format!("ERROR: {e}")),
+                    },
+                };
+                Some(match memory::forget(self.store, scope, spec) {
+                    Ok(v) if v.is_empty() => format!("没有找到匹配「{spec}」的记忆"),
+                    Ok(v) => format!("已删除 {} 条记忆: {}", v.len(), v.join("；")),
+                    Err(e) => format!("ERROR: {e}"),
+                })
+            }
+            "replace_memory" => {
+                let old_text = args["old_text"].as_str().unwrap_or("").trim();
+                let new_text = args["new_text"].as_str().unwrap_or("").trim();
+                let which = match memory::norm_store(args["store"].as_str().unwrap_or("")) {
+                    Ok(w) => w,
+                    Err(e) => return Some(format!("ERROR: {e}")),
+                };
+                let budget = self.mem_budget(which);
+                Some(match memory::replace(self.store, which, old_text, new_text, budget) {
+                    Ok(old) => format!("已替换记忆: 「{old}」→「{new_text}」"),
+                    Err(e) => format!("ERROR: {e}"),
+                })
+            }
+            "search_history" => {
+                let query = args["query"].as_str().unwrap_or("").trim().to_string();
+                let limit = args["limit"].as_u64().unwrap_or(10).min(30) as usize;
+                if query.is_empty() {
+                    return Some("ERROR: query 不能为空".to_string());
+                }
+                // 子代理无自己的会话 → 默认全库搜
+                Some(match self.store.search_messages(None, &query, limit) {
+                    Ok(rows) if rows.is_empty() => format!("没有找到包含「{query}」的历史消息"),
+                    Ok(rows) => rows
+                        .iter()
+                        .map(|(sess, role, content, ts)| {
+                            format!("[{sess}] {role} ts={ts}: {}", content.chars().take(160).collect::<String>())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Err(e) => format!("ERROR: {e}"),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn run_subagent(
+        &self,
+        steer_id: Option<&str>,
+        goal: &str,
+        context: &str,
+        output_schema: Option<&serde_json::Value>,
+    ) -> Result<String> {
+        let mut sys = read_prompt_file("subagent_prompt.md").unwrap_or_else(|| {
+            String::from(
+                "你是 lyzbot 的子代理：独立完成一个子任务，用工具干活，最后用简洁文字汇报结果（只输出结论与关键数据，不要客套）。",
+            )
+        });
+        if let Some(schema) = output_schema {
+            sys.push_str(&format!(
+                "\n最终回答必须是一个合法的 JSON（不要 markdown 代码块、不要多余解释），严格符合这个 JSON Schema:\n{schema}"
+            ));
+        }
+        let mut msgs = vec![
+            Message::system(&sys),
+            Message::text(
+                "user",
+                &format!("任务: {goal}\n\n背景/上下文:\n{context}"),
+            ),
+        ];
+        let mut schemas = self.tools.schemas_all();
+        schemas.push(builtin_skills_list_schema());
+        schemas.push(builtin_skill_view_schema());
+        schemas.push(builtin_remember_schema());
+        schemas.push(builtin_forget_memory_schema());
+        schemas.push(builtin_replace_memory_schema());
+        schemas.push(builtin_search_history_schema());
+        let mut schema_retries = 0usize; // output_schema 校验失败后的纠偏重试（最多 1 次）
+        for _ in 0..6 {
+            // 子代理中途补充（delegate_task action=steer 或用户中途插话转发）
+            if let Some(sid) = steer_id {
+                if let Some(s) = crate::subagents::take_steer(sid) {
+                    msgs.push(Message::text(
+                        "user",
+                        &format!("[用户中途补充 — 执行期间发来的消息，请纳入考虑并据此调整] {s}"),
+                    ));
+                }
+            }
+            let reply = model::chat_stream(&self.cfg.model, &msgs, schemas.clone()).await?;
+            if reply.tool_calls.is_empty() {
+                let text = reply.content.unwrap_or_default();
+                // 收尾瞬间到达的中途补充：继续一轮
+                if let Some(sid) = steer_id {
+                    if let Some(s) = crate::subagents::take_steer(sid) {
+                        msgs.push(Message::text("assistant", &text));
+                        msgs.push(Message::text("user", &format!("[用户中途补充] {s}")));
+                        continue;
+                    }
+                }
+                if let Some(schema) = output_schema {
+                    match extract_json_block(&text) {
+                        Some(v) => {
+                            let errs = validate_json_schema(&v, schema, "$");
+                            if errs.is_empty() {
+                                return Ok(text.trim().to_string());
+                            }
+                            if schema_retries < 1 {
+                                schema_retries += 1;
+                                msgs.push(Message::text("assistant", &text));
+                                msgs.push(Message::text(
+                                    "user",
+                                    &format!(
+                                        "你的输出未通过 output_schema 校验：{}\n请修正后只输出符合 schema 的 JSON（不要解释、不要代码块）。",
+                                        errs.join("; ")
+                                    ),
+                                ));
+                                continue;
+                            }
+                            return Ok(format!(
+                                "{}\n\n[output_schema 校验未通过: {}]",
+                                text.trim(),
+                                errs.join("; ")
+                            ));
+                        }
+                        None => {
+                            if schema_retries < 1 {
+                                schema_retries += 1;
+                                msgs.push(Message::text("assistant", &text));
+                                msgs.push(Message::text(
+                                    "user",
+                                    "你的输出不是合法 JSON。请只输出符合 output_schema 的 JSON（不要解释、不要代码块）。",
+                                ));
+                                continue;
+                            }
+                            return Ok(format!(
+                                "{}\n\n[output_schema 校验未通过: 输出不是合法 JSON]",
+                                text.trim()
+                            ));
+                        }
+                    }
+                }
+                return Ok(text);
+            }
+            msgs.push(Message::assistant_raw(&reply.message));
+            for tc in &reply.tool_calls {
+                // 子代理内置小工具：skills_list/skill_view/记忆/search_history
+                if let Some(out) = self.builtin_safe(&tc.name, &tc.arguments) {
+                    msgs.push(Message::tool_result(&tc.id, out));
+                    continue;
+                }
+                let known = self.tools.defs.iter().find(|d| d.name == tc.name);
+                let out = match known {
+                    None => format!("ERROR: 子代理不能调用工具 {}（不存在）", tc.name),
+                    Some(d) => {
+                        // smart approval 钩子：deny 直接拒；allow 即使 needs_approval 也放行
+                        let mut hook_allow = false;
+                        if let Some(sd) = smart_approve(&tc.name, &tc.arguments) {
+                            match sd {
+                                SmartDecision::Deny(r) => {
+                                    tracing::info!("smart approval 拒绝(子代理) {}：{}", tc.name, r);
+                                    msgs.push(Message::tool_result(
+                                        &tc.id,
+                                        format!("ERROR: 审批规则拒绝执行 {}：{}", tc.name, r),
+                                    ));
+                                    continue;
+                                }
+                                SmartDecision::Allow(r) => {
+                                    tracing::info!("smart approval 放行(子代理) {}：{}", tc.name, r);
+                                    hook_allow = true;
+                                }
+                                SmartDecision::Ask(_) => {}
+                            }
+                        }
+                        if !hook_allow
+                            && d.needs_approval
+                            && !self.store.approve_is_allowed(&tc.name).unwrap_or(false)
+                        {
+                            format!("ERROR: 子代理不能调用需要审批的工具 {}（请改用其他方式或汇报）", tc.name)
+                        } else {
+                            let o = match self.tools.call(&tc.id, &tc.name, &tc.arguments).await {
+                                Ok(s) => s,
+                                Err(e) => format!("ERROR: {e}"),
+                            };
+                            apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, o))
+                        }
+                    }
+                };
+                msgs.push(Message::tool_result(&tc.id, out));
+            }
+        }
+        Ok("（子代理步数用尽，未给出结论）".to_string())
+    }
+
+    /// 记忆库预算：memory 用 cfg.memory_budget（默认 2000），user 用 cfg.user_budget（默认 1500）
+    fn mem_budget(&self, which: &str) -> usize {
+        if which == "user" {
+            self.cfg.user_budget.unwrap_or(1500)
+        } else {
+            self.cfg.memory_budget.unwrap_or(2000)
+        }
+    }
+
+    fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
+        // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
+        // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
+        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n";
+        let mut p = match read_prompt_file("system_prompt.md") {
+            Some(custom) => {
+                tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
+                let mut s = custom;
+                s.push('\n');
+                s
+            }
+            None => default_base.to_string(),
+        };
+        // hooks：<data_dir>/hooks/before_prompt/* 脚本输出追加进 system prompt（每次组 prompt 现跑，10s 超时）
+        for (name, out) in run_hooks("before_prompt") {
+            p.push_str(&format!("\n[hook: {name}]\n{out}\n"));
+        }
+        // 自我信息：被问「你是谁/什么模型/能做什么」时如实回答（含当前模型、真实能力）
+        let model_name = model::effective_model(&self.cfg.model);
+        p.push_str(&format!(
+            "\n[关于你自己]（被问到时如实、简洁回答，不要编造）\n- 你叫 lyzbot，跑在 Rust agent harness 上；当前模型: {model_name}（用户可发 /model 查看或切换，/status 看会话状态）。\n- 能力：文件查找/读/写/改/发送（任意大小，>5MB 自动分片）、shell 与脚本执行、联网搜索与网页抓取、PDF/Word/Excel/PPT 正文提取、看图分析、语音转文字与文字转语音、定时任务、长期记忆、技能沉淀、子代理并行、按钮提问与工具审批。\n"
+        ));
+        // 通道格式：QQ/本地是纯文本气泡，不渲染 markdown；企微渲染 markdown
+        if !session.contains("wecom") {
+            p.push_str("- 本通道按纯文本显示（不渲染 markdown）：不要用 **加粗**、#标题、`代码`、```代码块``` 等记号，列表用 1. / - / • 纯文本。\n");
+        }
+        // 自定义人格/设定：<data_dir>/soul.md（每个 profile 独立，改文件即时生效，无需重启）
+        if let Some(soul) = load_soul(&crate::config::data_dir()) {
+            p.push_str("\n[自定义设定 soul.md]\n");
+            p.push_str(&soul);
+            p.push('\n');
+        }
+        if let Some(s) = summary {
+            p.push_str("\n[更早对话的摘要]\n");
+            p.push_str(s);
+            p.push('\n');
+        }
+        // 双记忆库注入：memory=助手笔记/任务经验，user=用户画像/偏好；各自独立预算，带用量%提示
+        for (which, title) in [("memory", "[记忆]"), ("user", "[用户画像]")] {
+            let budget = self.mem_budget(which);
+            let mems = memory::with_budget(self.store, which, budget)?;
+            if mems.is_empty() {
+                continue;
+            }
+            let used = memory::used(self.store, which)?;
+            let pct = if budget > 0 { used * 100 / budget } else { 0 };
+            p.push_str(&format!("\n{title}（用量 {used}/{budget} = {pct}%）\n"));
+            for (id, m) in &mems {
+                p.push_str(&format!("[{id}] {m}\n"));
+            }
+            let total = self.store.memories(which)?.len();
+            if total > mems.len() {
+                p.push_str(&format!(
+                    "（还有 {} 条更早的未在预算内；用 forget_memory 清理旧的）\n",
+                    total - mems.len()
+                ));
+            }
+            if pct >= 80 {
+                p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——replace_memory 替换、forget_memory 删除）\n");
+            }
+        }
+        let idx = skills::index(&self.cfg.skills_dir());
+        if !idx.is_empty() {
+            p.push_str("\n[可用技能]（用 skill_view 加载全文；按分类分组）\n");
+            let mut cats: Vec<String> = idx
+                .iter()
+                .map(|s| s.category.clone())
+                .filter(|c| !c.is_empty())
+                .collect();
+            cats.sort();
+            cats.dedup();
+            for c in &cats {
+                p.push_str(&format!("[{c}]\n"));
+                for s in idx.iter().filter(|s| &s.category == c) {
+                    p.push_str(&format!("- {}: {}\n", s.name, s.description));
+                }
+            }
+            let flat: Vec<&skills::SkillInfo> =
+                idx.iter().filter(|s| s.category.is_empty()).collect();
+            if !flat.is_empty() {
+                if !cats.is_empty() {
+                    p.push_str("[未分类]\n");
+                }
+                for s in flat {
+                    p.push_str(&format!("- {}: {}\n", s.name, s.description));
+                }
+            }
+        }
+        // deferred 工具目录：不注入 schema，按需 tool_search/tool_describe/tool_call
+        let deferred: Vec<&crate::tools::ToolDef> =
+            self.tools.defs.iter().filter(|d| d.deferred).collect();
+        if !deferred.is_empty() {
+            p.push_str("\n[更多工具]（未注入 schema；用 tool_search 搜、tool_describe 看参数、tool_call 调用）\n");
+            for d in deferred {
+                let desc: String = d.description.chars().take(80).collect();
+                p.push_str(&format!("- {}: {}\n", d.name, desc));
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// 从子代理输出里提取 JSON（容忍 ```json 代码块包裹 / 前后有说明文字）
+fn extract_json_block(text: &str) -> Option<serde_json::Value> {
+    let t = text.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        return Some(v);
+    }
+    // 剥 ``` 代码块
+    if let Some(pos) = t.find("```") {
+        let rest = &t[pos + 3..];
+        let body = rest.splitn(2, '\n').nth(1).unwrap_or(rest);
+        let body = body.trim();
+        let body = body.strip_suffix("```").unwrap_or(body).trim();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+            return Some(v);
+        }
+    }
+    // 截取第一个 { 到最后一个 }（或 [ 到 ]）
+    for (open, close) in [('{', '}'), ('[', ']')] {
+        if let (Some(s), Some(e)) = (t.find(open), t.rfind(close)) {
+            if s < e {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t[s..=e]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 极简 JSON Schema 校验（type / properties / required / items / enum / additionalProperties=false），
+/// 返回错误列表，空 = 通过。刻意宽松：不认识的关键字忽略。
+fn validate_json_schema(
+    v: &serde_json::Value,
+    schema: &serde_json::Value,
+    path: &str,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    // 布尔 schema：true=任意通过，false=什么都不接受
+    if let Some(b) = schema.as_bool() {
+        if !b {
+            errs.push(format!("{path}: 有任何值都不允许（schema=false）"));
+        }
+        return errs;
+    }
+    if let Some(t) = schema.get("type").and_then(|t| t.as_str()) {
+        let ok = match t {
+            "object" => v.is_object(),
+            "array" => v.is_array(),
+            "string" => v.is_string(),
+            "number" => v.is_number(),
+            "integer" => {
+                v.is_i64() || v.is_u64() || v.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false)
+            }
+            "boolean" => v.is_boolean(),
+            "null" => v.is_null(),
+            _ => true,
+        };
+        if !ok {
+            errs.push(format!("{path}: 期望类型 {t}"));
+            return errs;
+        }
+    }
+    if let Some(en) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !en.iter().any(|x| x == v) {
+            errs.push(format!("{path}: 不在 enum 枚举里"));
+        }
+    }
+    if let Some(o) = v.as_object() {
+        if let Some(req) = schema.get("required").and_then(|r| r.as_array()) {
+            for k in req.iter().filter_map(|x| x.as_str()) {
+                if !o.contains_key(k) {
+                    errs.push(format!("{path}: 缺少必填字段 {k}"));
+                }
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+            for (k, sub) in props {
+                if let Some(val) = o.get(k) {
+                    errs.extend(validate_json_schema(val, sub, &format!("{path}.{k}")));
+                }
+            }
+            if schema.get("additionalProperties").and_then(|a| a.as_bool()) == Some(false) {
+                for k in o.keys() {
+                    if !props.contains_key(k) {
+                        errs.push(format!("{path}: 不允许的字段 {k}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (i, item) in arr.iter().enumerate() {
+                errs.extend(validate_json_schema(item, items, &format!("{path}[{i}]")));
+            }
+        }
+    }
+    errs
+}
+
+/// 运行 <data_dir>/hooks/<point>/ 下所有钩子脚本，返回 (文件名, stdout) 列表。
+/// .py→python3、.sh→bash、其他按可执行文件直跑；timeout 10s；失败/空输出跳过（不阻塞主流程）。
+fn run_hooks(point: &str) -> Vec<(String, String)> {
+    run_hooks_ctx(point, None, &[])
+}
+
+pub(crate) fn run_hooks_ctx(
+    point: &str,
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let base = crate::config::data_dir();
+    let mut dirs = vec![base.join("hooks").join(point)];
+    dirs.extend(crate::plugins::plugin_subdirs(&base, &format!("hooks/{point}")));
+    let mut out = Vec::new();
+    for d in dirs {
+        out.extend(run_hooks_in_ctx(&d, stdin, envs));
+    }
+    out
+}
+
+/// 内置工具名（走 agent loop 内部拦截，不能并行执行）
+const BUILTIN_TOOLS: &[&str] = &[
+    "send_media",
+    "skill_view",
+    "remember",
+    "forget_memory",
+    "replace_memory",
+    "delegate_task",
+    "tool_search",
+    "tool_describe",
+    "tool_call",
+    "send_voice",
+    "search_history",
+    "skill_manage",
+    "cron_manage",
+    "ask_user",
+    "skills_list",
+    "bg_manage",
+];
+
+/// 粗略 token 估算：ASCII 约 4 字符/token，非 ASCII（中文等）约 0.75 token/字
+pub(crate) fn est_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii = 0usize;
+    let mut non = 0usize;
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1
+        } else {
+            non += 1
+        }
+    }
+    let t = ascii as f64 / 4.0 + non as f64 * 0.75;
+    (t.ceil() as usize).max(1)
+}
+
+/// 把中途补充注入上下文：优先附到最后一个 tool 结果末尾（不打乱 tool_calls 应答格式）；否则作为 user 消息
+fn inject_steer(msgs: &mut Vec<Message>, text: &str) {
+    let note = format!(
+        "\n\n[用户中途补充 — 用户在你执行期间发来的消息，请纳入考虑并据此调整] {}",
+        text
+    );
+    if let Some(last) = msgs.last_mut() {
+        if last.role == "tool" {
+            if let Some(serde_json::Value::String(s)) = last.content.as_mut() {
+                s.push_str(&note);
+                return;
+            }
+        }
+    }
+    msgs.push(Message::text("user", &format!("[用户中途补充] {text}")));
+}
+
+/// 审批钩子（smart approval）的裁决
+pub(crate) enum SmartDecision {
+    Allow(String),
+    Deny(String),
+    Ask(String),
+}
+
+/// 审批钩子：hooks/approve/*（stdin={"tool","arguments"}，env TOOL_NAME）
+/// stdout JSON {"decision":"allow"|"deny"|"ask","reason":"..."}；首个有表态的钩子生效；
+/// ask → 走用户确认流程；空输出/非 JSON/无钩子 → 不表态（沿用 needs_approval/白名单）
+fn smart_approve(tool: &str, args_json: &str) -> Option<SmartDecision> {
+    smart_approve_in(&crate::config::data_dir().join("hooks").join("approve"), tool, args_json)
+}
+
+fn smart_approve_in(dir: &std::path::Path, tool: &str, args_json: &str) -> Option<SmartDecision> {
+    let argv: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let stdin = serde_json::json!({"tool": tool, "arguments": argv}).to_string();
+    for (name, out) in run_hooks_in_ctx(dir, Some(&stdin), &[("TOOL_NAME", tool)]) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+            tracing::warn!("approve hook {name} 输出非 JSON，忽略");
+            continue;
+        };
+        let r = format!("{name}: {}", v["reason"].as_str().unwrap_or(""));
+        match v["decision"].as_str().unwrap_or("") {
+            "allow" => return Some(SmartDecision::Allow(r)),
+            "deny" => return Some(SmartDecision::Deny(r)),
+            "ask" => return Some(SmartDecision::Ask(r)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 工具执行后钩子：hooks/after_tool/*（env TOOL_NAME，stdin=JSON {tool,result}；stdout 追加到工具结果后，限 4000 字）
+fn apply_after_tool_hook(tool: &str, out: String) -> String {
+    let stdin = serde_json::json!({"tool": tool, "result": out}).to_string();
+    let hooks = run_hooks_ctx("after_tool", Some(&stdin), &[("TOOL_NAME", tool)]);
+    let mut s = out;
+    for (name, t) in hooks {
+        let t: String = t.chars().take(4000).collect();
+        s.push_str(&format!("\n[hook: {name}]\n{t}\n"));
+    }
+    s
+}
+
+#[cfg(test)]
+fn run_hooks_in(dir: &std::path::Path) -> Vec<(String, String)> {
+    run_hooks_in_ctx(dir, None, &[])
+}
+
+fn run_hooks_in_ctx(
+    dir: &std::path::Path,
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut files: Vec<std::path::PathBuf> =
+        rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+    files.sort();
+    for p in files {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let prog: Vec<String> = match p.extension().and_then(|s| s.to_str()) {
+            Some("py") => vec!["python3".into(), p.to_string_lossy().to_string()],
+            Some("sh") => vec!["bash".into(), p.to_string_lossy().to_string()],
+            _ => vec![p.to_string_lossy().to_string()],
+        };
+        let mut cmd = std::process::Command::new("timeout");
+        cmd.arg("10")
+            .args(&prog)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        if stdin.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(s) = stdin {
+                    if let Some(mut si) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = si.write_all(s.as_bytes());
+                    }
+                }
+                match child.wait_with_output() {
+                    Ok(o) if o.status.success() => {
+                        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !t.is_empty() {
+                            out.push((name, t));
+                        }
+                    }
+                    Ok(o) => tracing::warn!("hook {dir:?}/{name} 退出码 {:?}", o.status.code()),
+                    Err(e) => tracing::warn!("hook {dir:?}/{name} 等待失败: {e}"),
+                }
+            }
+            Err(e) => tracing::warn!("hook {dir:?}/{name} 启动失败: {e}"),
+        }
+    }
+    out
+}
+
+/// 读 <data_dir>/<file> 提示词覆盖文件（非空才生效；供 system_prompt.md / subagent_prompt.md / summary_prompt.md 用）
+fn read_prompt_file(file: &str) -> Option<String> {
+    read_prompt_in(&crate::config::data_dir(), file)
+}
+
+fn read_prompt_in(dir: &std::path::Path, file: &str) -> Option<String> {
+    let pick = |p: std::path::PathBuf| -> Option<String> {
+        let s = std::fs::read_to_string(p).ok()?;
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    if let Some(s) = pick(dir.join(file)) {
+        return Some(s);
+    }
+    for d in crate::plugins::plugin_subdirs(dir, "prompts") {
+        if let Some(s) = pick(d.join(file)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 读 <data_dir>/soul.md（自定义人格/设定）；空文件/不存在 → None
+fn load_soul(dir: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join("soul.md")).ok()?;
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// 内置 send_media 工具 schema（不走子进程，由 agent 循环直接拦截）
+pub fn builtin_send_media_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "send_media",
+            "description": "把本地图片/文件/语音/视频作为附件发送到当前会话。用户要求发图、发文件、转发图片时必须调用本工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "要发送的本地文件的绝对路径" }
+                },
+                "required": ["path"]
+            }
+        }
+    })
+}
+
+/// 内置 send_voice schema：文字合成语音发到会话（TTS）
+pub fn builtin_send_voice_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "send_voice",
+            "description": "把一段文字用 TTS 合成语音（edge-tts 中文女声）并作为语音消息发到当前会话。用户说「语音回复我/说给我听/念出来」时用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "要念的文字（建议简短口语化，≤200 字）" },
+                    "voice": { "type": "string", "description": "可选音色（默认女声 zh-CN-XiaoxiaoNeural）。男声: zh-CN-YunxiNeural(云希,年轻), zh-CN-YunyangNeural(云扬,播音腔), zh-CN-YunjianNeural(云健,沉稳)；女声: zh-CN-XiaoyiNeural(晓伊,活泼), zh-CN-XiaohanNeural(晓涵)" }
+                },
+                "required": ["text"]
+            }
+        }
+    })
+}
+
+/// 内置 search_history schema：搜索历史对话
+pub fn builtin_search_history_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "search_history",
+            "description": "在本会话（或全部会话）的历史消息里按关键词搜索，返回命中片段。用户说「之前/上次说过的…」找旧消息时用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "搜索关键词（子串匹配）" },
+                    "all_sessions": { "type": "boolean", "description": "true=搜所有会话，默认只搜当前会话" },
+                    "limit": { "type": "integer", "description": "返回条数上限（默认 10，最多 30）" }
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+/// 内置 skill_view 工具 schema
+pub fn builtin_skill_view_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "skill_view",
+            "description": "读取一个技能的完整 markdown 内容（先看系统提示里的 [可用技能] 列表再调用）。技能是目录：正文 <name>.md，附属文件在 <data_dir>/skills/<name>/ 下（references/scripts 等），给 file_path 读附属文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "技能名（不含 .md）" },
+                    "file_path": { "type": "string", "description": "可选：技能内附属文件的相对路径（如 references/api.md）" }
+                },
+                "required": ["name"]
+            }
+        }
+    })
+}
+
+/// 内置 remember 工具 schema
+pub fn builtin_remember_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "保存一条长期记忆（跨会话生效）。两个库：store=memory（默认）存助手笔记/任务经验/环境事实；store=user 存用户画像/偏好/身份。只存明确该记住的内容，简短陈述句（不是指令口吻）。库满会报错并提示先压缩替换。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "要记住的内容（简明一句）" },
+                    "store": { "type": "string", "enum": ["memory", "user"], "description": "记忆库：memory=助手笔记（默认），user=用户画像/偏好" }
+                },
+                "required": ["content"]
+            }
+        }
+    })
+}
+
+/// 内置 replace_memory 工具 schema
+pub fn builtin_replace_memory_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "replace_memory",
+            "description": "替换一条旧记忆（按子串定位，恰好命中 1 条时整条换成新内容）。用于记忆库接近上限时压缩合并条目、更新过期事实。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "old_text": { "type": "string", "description": "旧记忆里的唯一子串（定位用）" },
+                    "new_text": { "type": "string", "description": "替换后的完整新内容（整条替换）" },
+                    "store": { "type": "string", "enum": ["memory", "user"], "description": "记忆库，默认 memory" }
+                },
+                "required": ["old_text", "new_text"]
+            }
+        }
+    })
+}
+
+/// 内置 forget_memory 工具 schema
+pub fn builtin_forget_memory_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "forget_memory",
+            "description": "删除长期记忆：spec 传记忆 id（[id] 里的数字）或内容子串；store 不传则两个库都搜。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "string", "description": "记忆 id 或内容子串" },
+                    "store": { "type": "string", "enum": ["memory", "user"], "description": "只在该库删除（不传=全部）" }
+                },
+                "required": ["spec"]
+            }
+        }
+    })
+}
+
+/// 内置 ask_user 工具 schema（按钮选择题；可一次问 1-4 个问题）
+pub fn builtin_ask_user_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "向用户提问并给出按钮选项（用户点击直接作答）。可一次问 1-4 个问题（按顺序逐题弹出）。每个问题默认单选；需要多选/自由文本时给该项 multi_select=true（改为文字编号列表回答）。有多种方案/选择拿不准用户意图时用它，比开放式提问体验好。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": "问题列表（1-4 个），每个 {question, options}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "问题文本（简明一句）" },
+                                "options": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "选项列表，2-6 个，每个尽量短"
+                                },
+                                "multi_select": { "type": "boolean", "description": "true=多选（按钮不支持多选，改为纯文本编号列表，用户回复编号如「1 3」或直接打文字作答）" }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    },
+                    "question": { "type": "string", "description": "（旧格式，单问题时可用）问题文本" },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "（旧格式，单问题时可用）选项列表 2-6 个"
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// 技能正文截断（skill_view 共用：超 3 万字截断）
+fn truncate_skill_text(t: &str) -> String {
+    let total = t.chars().count();
+    if total > 30_000 {
+        let mut cut: String = t.chars().take(30_000).collect();
+        cut.push_str(&format!("\n…[技能正文共 {total} 字，已截断]"));
+        cut
+    } else {
+        t.to_string()
+    }
+}
+
+/// 技能列表文本：按分类分组（[分类] 段，未分类在最后）
+fn skills_list_text(dir: &std::path::Path) -> String {
+    let idx = skills::index(dir);
+    if idx.is_empty() {
+        return "（没有技能）".to_string();
+    }
+    let mut cats: Vec<String> = idx
+        .iter()
+        .map(|s| s.category.clone())
+        .filter(|c| !c.is_empty())
+        .collect();
+    cats.sort();
+    cats.dedup();
+    let mut lines: Vec<String> = Vec::new();
+    for c in &cats {
+        lines.push(format!("[{c}]"));
+        for s in idx.iter().filter(|s| &s.category == c) {
+            lines.push(format!("- {} — {}", s.name, s.description));
+        }
+    }
+    let flat: Vec<&skills::SkillInfo> = idx.iter().filter(|s| s.category.is_empty()).collect();
+    if !flat.is_empty() {
+        if !cats.is_empty() {
+            lines.push("[未分类]".to_string());
+        }
+        for s in flat {
+            lines.push(format!("- {} — {}", s.name, s.description));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn builtin_bg_manage_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bg_manage",
+            "description": "管理本会话的后台任务（terminal background=true 起的长期任务）。op=list 看列表（id/pid/运行状态/日志）；op=kill 终止（id，杀整个进程组）。/stop 不会杀后台任务，要停它们用这个。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "kill"], "description": "操作类型" },
+                    "id": { "type": "integer", "description": "kill 时必填：任务 id（先 op=list 查）" }
+                },
+                "required": ["op"]
+            }
+        }
+    })
+}
+
+/// bg_manage 内建工具实现：list / kill（本会话的 background 任务）
+pub fn bg_manage_op(store: &crate::store::Store, session: &str, arguments: &str) -> String {
+    let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    let op = args["op"].as_str().unwrap_or("").trim();
+    match op {
+        "list" => match store.bg_list_session(session) {
+            Ok(rows) if rows.is_empty() => "（本会话没有后台任务）".to_string(),
+            Ok(rows) => rows
+                .iter()
+                .map(|r| {
+                    let done = std::path::Path::new(&r.rc).exists();
+                    format!(
+                        "[{}] {} | pid {} | {} | 日志 {} | rc {}",
+                        r.id,
+                        r.cmd,
+                        r.pid,
+                        if done { "已完成(待通知/已通知)" } else { "运行中" },
+                        r.log,
+                        r.rc
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(e) => format!("ERROR: {e}"),
+        },
+        "kill" | "stop" => {
+            let id = args["id"].as_i64().unwrap_or(0);
+            if id <= 0 {
+                return "ERROR: kill 需要 id（先 op=list 查）".to_string();
+            }
+            match store.bg_get(id) {
+                Ok(Some(r)) if r.session == session => {
+                    if r.pid <= 0 {
+                        return format!(
+                            "ERROR: 任务 [{id}] 没有记录 pid，无法杀（可用 terminal 手动 kill；日志 {}）",
+                            r.log
+                        );
+                    }
+                    // background 用 setsid：pid 即进程组号 → 杀整个进程组
+                    let rc1 = unsafe { libc::kill(-(r.pid as i32), libc::SIGTERM) };
+                    if rc1 != 0 {
+                        let rc2 = unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+                        if rc2 != 0 {
+                            let _ = store.bg_remove(id);
+                            return format!(
+                                "任务 [{id}]（pid {}）进程已不存在，已清理记录",
+                                r.pid
+                            );
+                        }
+                    }
+                    let _ = store.bg_remove(id);
+                    tracing::info!("bg_manage 终止后台任务 [{id}] pid {} cmd {}", r.pid, r.cmd);
+                    format!("已终止后台任务 [{id}]（pid {}，cmd {}）", r.pid, r.cmd)
+                }
+                Ok(Some(_)) => format!("ERROR: 任务 [{id}] 不属于本会话"),
+                Ok(None) => format!("ERROR: 没有后台任务 [{id}]"),
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        _ => "ERROR: op 必须是 list 或 kill".to_string(),
+    }
+}
+
+pub fn builtin_skills_list_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "skills_list",
+            "description": "列出已装技能（名字 — 描述），用来发现有哪些技能可 skill_view。",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    })
+}
+
+/// 内置 delegate_task schema：子代理委派（隔离上下文、可并行）
+pub fn builtin_delegate_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "把子任务委派给子代理（独立上下文，互不干扰，可并行 1-10 个）。适合：多文件/多来源并行调研、批量处理、需要隔离上下文的独立子问题。子代理可用全部 JSON 工具 + skills_list/skill_view/记忆/search_history（不能向用户发消息/提问/写技能）。默认阻塞并返回每个子任务结论；background=true 则后台跑（完成结果自动注入本会话）。控制动作：action=list 查看本会话子代理（id/状态/结果预览）、action=steer（id+message 给运行中的子代理纠正方向）、action=stop（id，可省=停全部）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["run", "list", "steer", "stop"], "description": "动作，默认 run" },
+                    "tasks": {
+                        "type": "array",
+                        "description": "action=run 时必填：子任务列表（1-10 个，并行执行，每个自包含）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "goal": { "type": "string", "description": "子任务目标（自包含，写明要产出什么）" },
+                                "context": { "type": "string", "description": "子代理需要的背景信息/文件路径等" },
+                                "output_schema": { "type": "object", "description": "可选 JSON Schema：要求子代理最终输出严格符合它的 JSON；父端校验失败会自动纠偏重试 1 次，仍失败标注 schema 未通过" }
+                            },
+                            "required": ["goal"]
+                        }
+                    },
+                    "id": { "type": "string", "description": "action=steer/stop 用：子代理 id（如 sub-1）；stop 可省略=停全部" },
+                    "message": { "type": "string", "description": "action=steer 用：给子代理的补充指令" },
+                    "background": { "type": "boolean", "description": "action=run 时：true=后台执行立即返回 id；默认 false 阻塞等结果" }
+                },
+                "required": []
+            }
+        }
+    })
+}
+
+/// 内置 tool_search schema：按关键词搜索工具目录
+pub fn builtin_tool_search_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "tool_search",
+            "description": "在「更多工具」（deferred 工具）目录里按关键词搜索：返回工具名+简介。搜到后用 tool_describe 看参数、tool_call 调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "queries": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "关键词列表（并行搜索）"
+                    }
+                },
+                "required": ["queries"]
+            }
+        }
+    })
+}
+
+/// 内置 tool_describe schema：查看工具完整参数 schema
+pub fn builtin_tool_describe_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "tool_describe",
+            "description": "查看一个或多个工具的完整定义（描述 + 参数 JSON schema）。调用 deferred 工具前先看参数。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "工具名列表"
+                    }
+                },
+                "required": ["names"]
+            }
+        }
+    })
+}
+
+/// 内置 tool_call schema：调用 deferred 工具
+pub fn builtin_tool_call_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "tool_call",
+            "description": "调用一个 deferred 工具（先 tool_search/tool_describe）。arguments 是符合该工具 schema 的参数对象。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "工具名" },
+                    "arguments": { "type": "object", "description": "工具参数对象" }
+                },
+                "required": ["name", "arguments"]
+            }
+        }
+    })
+}
+
+/// 内置 skill_manage schema：创建/修改/删除技能
+pub fn builtin_skill_manage_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "skill_manage",
+            "description": "管理系统技能（~/.lyzbot/skills 下的 markdown 流程文档，之后遇到同类任务会出现在 [可用技能] 列表里）。遇到新套路或踩坑后更好的做法，主动沉淀成/更新技能。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["create", "update", "delete", "write_file", "remove_file"], "description": "操作类型" },
+                    "name": { "type": "string", "description": "技能名（字母数字-_，不含 .md）" },
+                    "content": { "type": "string", "description": "create 时的完整 markdown 正文；update 时整体重写可选；write_file 时文件内容" },
+                    "old_string": { "type": "string", "description": "update 时可选：只替换这段旧文本（需唯一命中）" },
+                    "new_string": { "type": "string", "description": "update 时配合 old_string 的替换文本" },
+                    "category": { "type": "string", "description": "create 时可选：分类目录名（字母数字-_，如 bioinfo / devops）；不给=放根目录" },
+                    "path": { "type": "string", "description": "write_file/remove_file 的附属文件相对路径，如 scripts/check.py" }
+                },
+                "required": ["op", "name"]
+            }
+        }
+    })
+}
+
+/// 内置 cron_manage schema：定时任务管理（新增任务自动投递到当前会话）
+pub fn builtin_cron_manage_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "cron_manage",
+            "description": "管理定时任务（到点把 prompt 发给 AI 执行并把结果推回当前会话）。用户说「每天/明天 X 点提醒我…」时用 op=add 建任务（target 自动=当前会话）。用户明确说「不要推送/只存本地/写文件」时给 target=\"local\"（结果追加写 <数据目录>/cron/output/<id>.md）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "add", "rm", "enable", "disable"], "description": "操作类型" },
+                    "expr": { "type": "string", "description": "add 时必填：5 字段 cron（分 时 日 月 周，本地时间），如 \"30 9 * * *\" 每天 9:30、\"0 8 * * 1\" 每周一 8:00" },
+                    "prompt": { "type": "string", "description": "add 时必填（或给 script）：到点时交给 AI 的任务指令（自包含，如「查一下今天宁波天气并发摘要」）" },
+                    "script": { "type": "string", "description": "可选（add）：scripts/ 目录下已存在的脚本相对文件名（如 daily.py，先用 write_text_file 写到 <数据目录>/scripts/）；到点先跑脚本，stdout 会拼进 prompt（prompt 可省，此时直接整理脚本输出回复）" },
+                    "target": { "type": "string", "description": "可选（add）：留空=推送回当前会话；\"local\"=不推送，结果追加写到 <数据目录>/cron/output/<id>.md；或同通道的别的会话地址（如 qq:group:<gid> / wecom:group:<chatid>，不能跨通道）" },
+                    "id": { "type": "integer", "description": "rm/enable/disable 时必填：任务 id（先 op=list 查）" }
+                },
+                "required": ["op"]
+            }
+        }
+    })
+}
+
+/// 找出消息文本里引用的本地图片（来自 handle 层「已保存到: /path」标记），转成 data URL
+pub fn extract_image_data_urls(text: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let prefix = crate::config::data_dir().join("media");
+    let prefix_s = prefix.to_string_lossy().to_string();
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(&prefix_s) {
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c == ']' || c == ')' || c == '\n' || c == ' ' || c == '，' || c == '。')
+            .unwrap_or(tail.len());
+        let path = &tail[..end];
+        rest = &tail[end..];
+        let lower = path.to_ascii_lowercase();
+        let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".png") {
+            "image/png"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else {
+            continue;
+        };
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+                continue;
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            out.push(format!("data:{mime};base64,{b64}"));
+        }
+    }
+    out
+}
+
+/// 用户消息：若文本引用了本地图片，则组装成多模态（text + image_url[]）
+pub fn user_message_with_media(text: &str) -> Message {
+    let imgs = extract_image_data_urls(text);
+    if imgs.is_empty() {
+        Message::text("user", text)
+    } else {
+        Message::user_with_images(text, &imgs)
+    }
+}
+
+/// error-humanizer：给工具错误追加可操作提示（规则式，保留原文，只追加一行 [提示]）
+fn humanize_tool_error(tool: &str, out: String) -> String {
+    let low = out.to_lowercase();
+    let hint: Option<&str> = if low.contains("超时") || low.contains("timed out") || low.contains("timeout") {
+        Some("执行超时：加大 timeout、拆小任务，或 terminal 用 background=true 后台跑")
+    } else if low.contains("no such file") || low.contains("文件不存在") || low.contains("不存在") && low.contains("path") {
+        Some("路径不对：先用 find_files / search_files 确认真实路径（写绝对路径，~ 要展开）")
+    } else if low.contains("permission denied") {
+        Some("权限不足：检查属主/权限，或在 /tmp、主目录下操作")
+    } else if low.contains("command not found") || low.contains("not found") && low.contains("command") {
+        Some("命令不存在：先 which 检查，或 apt/pip 安装后再跑")
+    } else if low.contains("connection refused") || low.contains("connection failed") || low.contains("failed to connect") || low.contains("dns") {
+        Some("连接失败：目标服务可能没起或网络不通，先 curl 探活再重试")
+    } else if low.contains("no space left") {
+        Some("磁盘已满：df -h 看分区，清理后再继续")
+    } else if tool == "tool_call" && (low.contains("没有这个工具") || low.contains("未知工具")) {
+        Some("工具名不对：先用 tool_search 搜工具名，tool_describe 看参数")
+    } else if low.contains("exit code") {
+        Some("命令退出码非 0：看上面的错误输出定位原因，修好再重试")
+    } else {
+        None
+    };
+    match hint {
+        Some(h) if !low.contains("[提示]") => format!("{out}\n[提示] {h}"),
+        _ => out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_saved_paths_from_markers() {
+        let dir = crate::config::data_dir().join("media").join("test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.png");
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\nxx").unwrap();
+        let text = format!("[用户发送了图片（a.png），已保存到: {}]", p.display());
+        let urls = extract_image_data_urls(&text);
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].starts_with("data:image/png;base64,"));
+        // 非图片不进来
+        let p2 = dir.join("y.txt");
+        std::fs::write(&p2, b"hi").unwrap();
+        let text2 = format!("[用户发送了文件（b.txt），已保存到: {}]", p2.display());
+        assert!(extract_image_data_urls(&text2).is_empty());
+    }
+    #[tokio::test]
+    async fn force_compact_noop_on_small_history() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_agents_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let cfg = Config {
+            model: crate::config::ModelCfg {
+                api_base: "http://127.0.0.1:1".into(),
+                api_key: "x".into(),
+                model: "test-model".into(),
+                reasoning_effort: None,
+                web_tools: false,
+                fallback: vec![],
+            },
+            qq: None,
+            wecom: None,
+            db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
+            tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
+            skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),
+            context_budget: None,
+            context_tokens: None,
+            context_window: None,
+            keep_recent: None,
+            memory_budget: None,
+            user_budget: None,
+            owners: vec![],
+            max_steps: None,
+            mcp_servers: vec![],
+        };
+        let st = Store::open(&cfg.db_path()).unwrap();
+        let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();
+        let outbox = std::sync::Mutex::new(Vec::new());
+        let bg = std::sync::Mutex::new(Vec::new());
+        let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, approve: None };
+        // 空历史：force 也返回 None（不触发模型调用）
+        assert!(agent.maybe_compact("s", true).await.unwrap().is_none());
+        // 只有 1 条消息也不压
+        st.add_message("s", "user", "hi").unwrap();
+        assert!(agent.maybe_compact("s", true).await.unwrap().is_none());
+        // 非 force 且未超预算 → None
+        assert!(agent.maybe_compact("s", false).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_soul_md() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_soul_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 不存在 → None
+        assert!(load_soul(&dir).is_none());
+        // 空/纯空白 → None
+        std::fs::write(dir.join("soul.md"), "  \n\t\n").unwrap();
+        assert!(load_soul(&dir).is_none());
+        // 有内容 → 去掉首尾空白
+        std::fs::write(dir.join("soul.md"), "\n你是金铭谱助手。\n").unwrap();
+        assert_eq!(load_soul(&dir).as_deref(), Some("你是金铭谱助手。"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_schema_validator_and_extract() {
+        use serde_json::json;
+        let schema = json!({
+            "type": "object",
+            "required": ["items", "count"],
+            "additionalProperties": false,
+            "properties": {
+                "count": {"type": "integer"},
+                "items": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "kind": {"enum": ["a", "b"]}}}}
+            }
+        });
+        // 通过
+        let ok = json!({"count": 2, "items": [{"name": "x", "kind": "a"}, {"name": "y"}]});
+        assert!(validate_json_schema(&ok, &schema, "$").is_empty());
+        // 缺必填
+        let e = validate_json_schema(&json!({"items": []}), &schema, "$");
+        assert!(e.iter().any(|s| s.contains("count")), "{e:?}");
+        // 类型错
+        let e = validate_json_schema(&json!({"count": 1.5, "items": []}), &schema, "$");
+        assert!(e.iter().any(|s| s.contains("integer")), "{e:?}");
+        // 嵌套 items 缺字段 + enum 错
+        let e = validate_json_schema(&json!({"count": 1, "items": [{"kind": "c"}]}), &schema, "$");
+        assert!(e.iter().any(|s| s.contains("name")), "{e:?}");
+        assert!(e.iter().any(|s| s.contains("enum")), "{e:?}");
+        // additionalProperties=false
+        let e = validate_json_schema(&json!({"count": 1, "items": [], "extra": 1}), &schema, "$");
+        assert!(e.iter().any(|s| s.contains("extra")), "{e:?}");
+        // extract：纯 JSON / ```json 包裹 / 前后有解释
+        assert_eq!(extract_json_block("{\"a\":1}").unwrap()["a"], 1);
+        assert_eq!(
+            extract_json_block("```json\n{\"a\":2}\n```").unwrap()["a"],
+            2
+        );
+        assert_eq!(
+            extract_json_block("结果如下：{\"a\":3} 以上。").unwrap()["a"],
+            3
+        );
+        assert!(extract_json_block("没有 json").is_none());
+    }
+
+    #[test]
+    fn prompt_override_files() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_prompt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 不存在 → None（走默认）
+        assert!(read_prompt_in(&dir, "system_prompt.md").is_none());
+        // 空白 → None
+        std::fs::write(dir.join("system_prompt.md"), "  \n ").unwrap();
+        assert!(read_prompt_in(&dir, "system_prompt.md").is_none());
+        // 非空 → Some(trim)
+        std::fs::write(dir.join("system_prompt.md"), "\n自定义基础提示。\n").unwrap();
+        assert_eq!(read_prompt_in(&dir, "system_prompt.md").as_deref(), Some("自定义基础提示。"));
+        // 子代理/摘要覆盖互不影响
+        assert!(read_prompt_in(&dir, "subagent_prompt.md").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hooks_run_and_collect() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_hooks_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 不存在目录 → 空
+        assert!(run_hooks_in(&dir.join("nope")).is_empty());
+        // 正常 py 钩子 + 空输出 + 失败
+        std::fs::write(dir.join("a.py"), "print('HOOK_A_OK')").unwrap();
+        std::fs::write(dir.join("b.py"), "print('  ')").unwrap();
+        std::fs::write(dir.join("c.py"), "import sys; sys.exit(3)").unwrap();
+        std::fs::write(dir.join(".hidden.py"), "print('HIDDEN')").unwrap();
+        let out = run_hooks_in(&dir);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "a.py");
+        assert_eq!(out[0].1, "HOOK_A_OK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hooks_stdin_env() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_hooks_ctx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("e.py"),
+            "import sys,os; print(os.environ.get('TOOL_NAME','')+'|'+sys.stdin.read()[:30])",
+        )
+        .unwrap();
+        let out = run_hooks_in_ctx(&dir, Some("BODY123"), &[("TOOL_NAME", "find_files")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "find_files|BODY123");
+        // 无 stdin 时钩子读到空
+        let out2 = run_hooks_in_ctx(&dir, None, &[]);
+        assert_eq!(out2[0].1, "|");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_approve_decisions() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_approve_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rules.py"),
+            r#"
+import sys, json
+req = json.loads(sys.stdin.read() or "{}")
+cmd = (req.get("arguments") or {}).get("command", "")
+if "DENYME" in cmd:
+    print(json.dumps({"decision": "deny", "reason": "nope"}))
+elif "ASKME" in cmd:
+    print(json.dumps({"decision": "ask", "reason": "check"}))
+elif "ALLOWME" in cmd:
+    print(json.dumps({"decision": "allow", "reason": "safe"}))
+"#,
+        )
+        .unwrap();
+        let a = |c: &str| serde_json::json!({"command": c}).to_string();
+        assert!(matches!(
+            smart_approve_in(&dir, "terminal", &a("echo DENYME")),
+            Some(SmartDecision::Deny(_))
+        ));
+        assert!(matches!(
+            smart_approve_in(&dir, "terminal", &a("echo ASKME")),
+            Some(SmartDecision::Ask(_))
+        ));
+        match smart_approve_in(&dir, "terminal", &a("echo ALLOWME")) {
+            Some(SmartDecision::Allow(r)) => assert!(r.contains("safe")),
+            _ => panic!("expected allow"),
+        }
+        assert!(smart_approve_in(&dir, "terminal", &a("ls")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steer_inject_into_tool_or_user() {
+        let mut msgs = vec![Message::tool_result("c1", "OUT".into())];
+        inject_steer(&mut msgs, "换个方向");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].content.as_ref().unwrap().as_str().unwrap().contains("换个方向"));
+        let mut msgs2: Vec<Message> = vec![Message::text("assistant", "好的")];
+        inject_steer(&mut msgs2, "再补一句");
+        assert_eq!(msgs2.len(), 2);
+        assert_eq!(msgs2[1].role, "user");
+    }
+
+    #[test]
+    fn est_tokens_mixed() {
+        assert_eq!(est_tokens(""), 0);
+        assert_eq!(est_tokens("abcd"), 1); // 4 ascii = 1 token
+        assert_eq!(est_tokens("你好"), 2); // 2*0.75=1.5 → ceil 2
+        assert_eq!(est_tokens("hello world 你好"), 5); // 12/4=3 + 1.5 = 4.5 → ceil 5
+        assert_eq!(est_tokens(" "), 1); // 非空至少 1
+    }
+
+}

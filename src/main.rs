@@ -1,0 +1,2048 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::sync::Arc;
+
+mod agents;
+mod approve;
+mod channel;
+mod compact;
+mod config;
+mod cron;
+mod exec;
+mod mcp;
+mod memory;
+mod model;
+mod plugins;
+mod qqbind;
+mod skills;
+mod steer;
+mod store;
+mod subagents;
+mod tools;
+
+#[derive(Subcommand)]
+enum QqCmd {
+    /// 扫码绑定 QQ 机器人（手机 QQ 打开链接授权，凭据自动写入 config.toml）
+    Bind,
+}
+
+#[derive(Subcommand)]
+enum ApproveCmd {
+    /// 列出「始终允许」白名单工具
+    List,
+    /// 从白名单移除（之后该工具会重新弹审批）
+    Rm { tool: String },
+}
+
+#[derive(Subcommand)]
+enum CronCmd {
+    /// 列出定时任务
+    List,
+    /// 添加定时任务：expr 是 5 字段 cron（分 时 日 月 周，本地时间），target 形如 qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid>，或 local（只写本地文件）
+    Add {
+        expr: String,
+        prompt: String,
+        target: String,
+        /// 可选：<data_dir>/scripts/ 下的脚本相对名；触发时先跑脚本，stdout 送进 prompt
+        #[arg(long, default_value = "")]
+        script: String,
+    },
+    /// 删除定时任务
+    Rm { id: i64 },
+    /// 启用定时任务
+    Enable { id: i64 },
+    /// 停用定时任务
+    Disable { id: i64 },
+    /// 立刻执行一次该定时任务（不等待到点；输出打印到 stdout）
+    Run { id: i64 },
+}
+
+#[derive(Parser)]
+#[command(name = "lyzbot", version, about = "轻量 Rust agent harness（QQ 通道）")]
+struct Cli {
+    /// profile 名：数据隔离到 ~/.lyzbot/profiles/<name>（不设=default，即 ~/.lyzbot）。也可用环境变量 LYZBOT_PROFILE
+    #[arg(long, global = true)]
+    profile: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 起 QQ 通道（常驻）；qq bind = 扫码绑定机器人凭据
+    Qq {
+        #[command(subcommand)]
+        sub: Option<QqCmd>,
+    },
+    /// 起企业微信「智能机器人」长连接通道（常驻）
+    Wecom,
+    /// 本地调试：直接对话
+    Chat { prompt: String },
+    /// 初始化 ~/.lyzbot 目录与示例配置
+    Init,
+    /// 列出工具
+    Tools,
+    /// 列出插件包（<数据目录>/plugins/<name>/{tools,hooks,skills,prompts}）
+    Plugins,
+    /// 查看记忆（memory/user 双库）；--delete <id或子串> 删除；--move <id> <store> 挪库；--replace <id> <text> 改内容
+    Memory {
+        #[arg(long)]
+        delete: Option<String>,
+        #[arg(long, num_args = 2, value_names = ["ID", "STORE"])]
+        move_: Option<Vec<String>>,
+        #[arg(long, num_args = 2, value_names = ["ID", "TEXT"])]
+        replace: Option<Vec<String>>,
+    },
+    /// 加一条记忆（--store user 存用户画像；默认 memory）
+    Remember {
+        text: String,
+        #[arg(long, default_value = "memory")]
+        store: String,
+    },
+    /// 查询 DeepSeek 账户余额（GET /user/balance）
+    Balance,
+    /// 列出模型（GET /models）
+    Models,
+    /// 查看 token 用量统计（按天+会话）
+    Usage,
+    /// 列出历史会话（消息数/最后时间）
+    Sessions,
+    /// 定时任务管理（cron 表）
+    Cron {
+        #[command(subcommand)]
+        sub: CronCmd,
+    },
+    /// 审批「始终允许」白名单管理
+    Approve {
+        #[command(subcommand)]
+        sub: ApproveCmd,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("lyzbot=info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    if let Some(p) = &cli.profile {
+        config::set_profile(p);
+    }
+    if !config::profile().is_empty() {
+        tracing::info!(profile = %config::profile(), dir = %config::data_dir().display(), "使用 profile");
+    }
+    match cli.cmd {
+        Cmd::Init => {
+            let dir = config::data_dir();
+            std::fs::create_dir_all(dir.join("tools"))?;
+            std::fs::create_dir_all(dir.join("skills"))?;
+            let cfg_path = config::Config::path();
+            if !cfg_path.exists() {
+                let example = r#"# lyzbot 配置
+[model]
+api_base = "https://api.deepseek.com/v1"   # 任何 OpenAI 兼容端点
+api_key  = "sk-..."
+model    = "deepseek-chat"
+
+[qq]
+app_id = "你的QQ机器人 AppID"
+client_secret = "你的 QQ 机器人 ClientSecret"
+"#;
+                std::fs::write(&cfg_path, example)?;
+                println!("已写示例配置 {}", cfg_path.display());
+            } else {
+                println!("配置已存在 {}", cfg_path.display());
+            }
+            println!("目录: {}", dir.display());
+        }
+        Cmd::Tools => {
+            let cfg = config::Config::load()?;
+            let reg = tools::ToolRegistry::discover(&cfg.tools_dir())?;
+            if reg.defs.is_empty() {
+                println!("还没有工具（往 {} 里放 <name>.json）", cfg.tools_dir().display());
+            }
+            for d in &reg.defs {
+                println!("{}: {}", d.name, d.description);
+            }
+        }
+        Cmd::Plugins => {
+            let base = config::data_dir();
+            let list = plugins::scan(&base);
+            if list.is_empty() {
+                println!("还没有插件包（目录格式: {}/plugins/<name>/{{tools,hooks,skills,prompts}}）", base.display());
+            }
+            for (name, p, enabled) in list {
+                let cnt = |rel: &str| -> Option<usize> {
+                    let d = p.join(rel);
+                    if !d.is_dir() {
+                        return None;
+                    }
+                    Some(std::fs::read_dir(&d).map(|r| r.flatten().count()).unwrap_or(0))
+                };
+                let parts: Vec<String> = [
+                    ("tools", cnt("tools")),
+                    ("skills", cnt("skills")),
+                    ("prompts", cnt("prompts")),
+                    ("hooks/before_prompt", cnt("hooks/before_prompt")),
+                    ("hooks/after_tool", cnt("hooks/after_tool")),
+                    ("hooks/before_compact", cnt("hooks/before_compact")),
+                    ("hooks/before_model", cnt("hooks/before_model")),
+                    ("hooks/approve", cnt("hooks/approve")),
+                    ("hooks/compact", cnt("hooks/compact")),
+                ]
+                .iter()
+                .filter_map(|(k, v)| v.map(|n| format!("{k}:{n}")))
+                .collect();
+                println!(
+                    "{} {}  [{}]  ({})",
+                    if enabled { "✅" } else { "⛔️" },
+                    name,
+                    parts.join(" "),
+                    p.display()
+                );
+            }
+        }
+        Cmd::Memory { delete, move_, replace } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            if let Some(spec) = delete {
+                let removed = memory::forget(&store, None, &spec)?;
+                if removed.is_empty() {
+                    println!("没有找到匹配「{spec}」的记忆");
+                } else {
+                    println!("已删除 {} 条:", removed.len());
+                    for c in removed {
+                        println!("- {c}");
+                    }
+                }
+            } else if let Some(v) = move_ {
+                let id: i64 = v[0].parse().map_err(|_| anyhow::anyhow!("id 需为数字"))?;
+                let which = memory::norm_store(&v[1]).map_err(|e| anyhow::anyhow!(e))?;
+                match store.move_memory_store(id, which)? {
+                    Some((c, old)) => println!("已挪库 [{id}] {old} -> {which}: {c}"),
+                    None => println!("没有 id={id} 的记忆"),
+                }
+            } else if let Some(v) = replace {
+                let id: i64 = v[0].parse().map_err(|_| anyhow::anyhow!("id 需为数字"))?;
+                match store.update_memory_content(id, &v[1])? {
+                    Some(old) => println!("已替换 [{id}]: {old} -> {}", v[1]),
+                    None => println!("没有 id={id} 的记忆"),
+                }
+            } else {
+                let b_mem = cfg.memory_budget.unwrap_or(2000);
+                let b_user = cfg.user_budget.unwrap_or(1500);
+                for (id, m, st) in store.memories_all()? {
+                    let tag = if st == "user" { "user" } else { "memory" };
+                    println!("[{id}] ({tag}) {m}");
+                }
+                println!(
+                    "用量: memory {}/{} · user {}/{}",
+                    memory::used(&store, "memory")?,
+                    b_mem,
+                    memory::used(&store, "user")?,
+                    b_user
+                );
+            }
+        }
+        Cmd::Remember { text, store: which } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            let which = memory::norm_store(&which).map_err(|e| anyhow::anyhow!(e))?;
+            memory::add(&store, which, &text)?;
+            println!("已记住[{which}]");
+        }
+        Cmd::Balance => {
+            let cfg = config::Config::load()?;
+            let url = format!("{}/user/balance", cfg.model.api_base.trim_end_matches('/').trim_end_matches("/v1"));
+            let v: serde_json::Value = reqwest::Client::new()
+                .get(&url)
+                .bearer_auth(&cfg.model.api_key)
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{v}");
+        }
+        Cmd::Models => {
+            let cfg = config::Config::load()?;
+            let url = format!("{}/models", cfg.model.api_base.trim_end_matches('/'));
+            let v: serde_json::Value = reqwest::Client::new()
+                .get(&url)
+                .bearer_auth(&cfg.model.api_key)
+                .send()
+                .await?
+                .json()
+                .await?;
+            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                for m in arr {
+                    println!("{}", m.get("id").and_then(|x| x.as_str()).unwrap_or("?"));
+                }
+            } else {
+                println!("{v}");
+            }
+        }
+        Cmd::Usage => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            let rows = store.usage_rows()?;
+            if rows.is_empty() {
+                println!("（还没有用量记录——从本次升级后开始累积）");
+            }
+            let (mut tp, mut tc) = (0i64, 0i64);
+            for (day, sess, p, c) in rows {
+                println!("{day} | {sess} | prompt={p} completion={c} total={}", p + c);
+                tp += p;
+                tc += c;
+            }
+            if tp + tc > 0 {
+                println!("合计: prompt={tp} completion={tc} total={}", tp + tc);
+            }
+        }
+        Cmd::Sessions => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            let rows = store.session_list()?;
+            if rows.is_empty() {
+                println!("（无会话）");
+            }
+            for (sess, n, last) in rows {
+                println!("{sess} | {n} 条 | 最后活动 {last}");
+            }
+        }
+        Cmd::Chat { prompt } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            let reg = tools::ToolRegistry::discover(&cfg.tools_dir())?;
+            let outbox = std::sync::Mutex::new(Vec::new());
+            let bg_jobs = std::sync::Mutex::new(Vec::new());
+            let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+            let out = agent.run("local", &prompt).await?;
+            println!("{out}");
+            for p in outbox.into_inner().unwrap() {
+                println!("MEDIA:{p}");
+            }
+        }
+        Cmd::Cron { sub } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            match sub {
+                CronCmd::List => {
+                    let rows = store.cron_list()?;
+                    if rows.is_empty() {
+                        println!("（无定时任务）");
+                    }
+                    for r in rows {
+                        println!(
+                            "[{}] {} | {} | {} | target={} | last_run={}",
+                            r.id,
+                            if r.enabled { "启用" } else { "停用" },
+                            r.cron,
+                            r.prompt,
+                            r.target,
+                            r.last_run
+                        );
+                        if !r.script.is_empty() {
+                            println!("    script={}", r.script);
+                        }
+                    }
+                }
+                CronCmd::Add { expr, prompt, target, script } => {
+                    if expr.split_whitespace().count() != 5 {
+                        anyhow::bail!(
+                            "cron 表达式要 5 个字段：分 时 日 月 周（例：\"30 9 * * *\" 每天 9:30）"
+                        );
+                    }
+                    if !(target.starts_with("qq:") || target.starts_with("wecom:") || target == "local") {
+                        anyhow::bail!(
+                            "target 要以 qq: 或 wecom: 开头（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid>），或 \"local\"（不推送，结果写 <data_dir>/cron/output/<id>.md）"
+                        );
+                    }
+                    if prompt.trim().is_empty() && script.trim().is_empty() {
+                        anyhow::bail!("prompt 与 --script 至少给一个");
+                    }
+                    let id = store.cron_add(&expr, &prompt, &target, &script)?;
+                    println!("已添加定时任务 [{id}] {expr} → {target}");
+                    println!("（对应通道进程在跑即生效：QQ=lyzbot.service，企微=lyzbot-wecom）");
+                }
+                CronCmd::Rm { id } => {
+                    println!("{}", if store.cron_remove(id)? { "已删除" } else { "未找到该任务" });
+                }
+                CronCmd::Enable { id } => {
+                    println!("{}", if store.cron_set_enabled(id, true)? { "已启用" } else { "未找到该任务" });
+                }
+                CronCmd::Disable { id } => {
+                    println!("{}", if store.cron_set_enabled(id, false)? { "已停用" } else { "未找到该任务" });
+                }
+                CronCmd::Run { id } => {
+                    let row = store.cron_list()?.into_iter().find(|r| r.id == id);
+                    match row {
+                        Some(r) => {
+                            let cfg2 = Arc::new(config::Config::load()?);
+                            let (text, media) = exec_cron_job(&cfg2, &r).await;
+                            println!("{text}");
+                            for m in media {
+                                println!("MEDIA: {m}");
+                            }
+                        }
+                        None => println!("未找到该任务"),
+                    }
+                }
+            }
+        }
+        Cmd::Approve { sub } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            match sub {
+                ApproveCmd::List => {
+                    let tools = store.approve_allow_list()?;
+                    if tools.is_empty() {
+                        println!("（白名单为空）");
+                    }
+                    for t in tools {
+                        println!("{t}");
+                    }
+                }
+                ApproveCmd::Rm { tool } => {
+                    println!("{}", if store.approve_allow_remove(&tool)? { "已移除（下次会重新弹审批）" } else { "白名单里没有该工具" });
+                }
+            }
+        }
+        Cmd::Qq { sub } => {
+            if let Some(QqCmd::Bind) = sub {
+                return qqbind::bind().await;
+            }
+            let cfg = Arc::new(config::Config::load()?);
+            let qq_cfg = cfg
+                .qq
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("config 里缺少 [qq] 段"))?;
+            let client = Arc::new(channel::qq::QqClient::new(qq_cfg));
+            // 上次 /restart 重启回来 → 发确认（轮询等通道/网络就绪，最多 ~60s）
+            if let Some(t) = take_restart_notify("qq:") {
+                if let Some(target) = channel::qq::Target::parse(&t) {
+                    let c = client.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..30 {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            if c.send(&target, "", "✅ lyzbot 已重启，服务恢复正常。").await.is_ok() {
+                                tracing::info!("重启确认已发送 → {t}");
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            respawn_bg_watchers_qq(&cfg, &client);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::qq::Inbound>(64);
+
+            // 审批：本进程内各会话的待确认答复通道（session → oneshot）
+            let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let exec_rx = exec::SessionExec::new();
+            let cfg2 = cfg.clone();
+            let c2 = client.clone();
+            let pend2 = pending.clone();
+            tokio::spawn(async move {
+                while let Some(mut inb) = rx.recv().await {
+                    let sess0 = inb.target.session_key();
+                    // 内联按钮点击（INTERACTION_CREATE）→ 直接答复审批 / 选择题
+                    if let Some(click) = inb.click {
+                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                            let done = pend.tx;
+                            match &click {
+                                approve::Click::Decision(d) => {
+                                    tracing::info!(%sess0, "按钮审批: {d:?}");
+                                    let _ = done.send(approve::Answer::Decision(*d));
+                                    let text = match d {
+                                        approve::Decision::AllowOnce => "✅ 已允许，开始执行。",
+                                        approve::Decision::AllowAlways => "⭐ 已始终允许，之后该工具不再询问。",
+                                        approve::Decision::Deny => "❌ 已拒绝执行。",
+                                    };
+                                    let _ = c2.send(&inb.target, "", text).await;
+                                }
+                                approve::Click::Choice(i) => {
+                                    tracing::info!(%sess0, "按钮选择: {i}");
+                                    let _ = done.send(approve::Answer::Choice(*i));
+                                }
+                            }
+                        } else {
+                            tracing::info!(%sess0, "按钮点击但当前没有待审批/待选择");
+                        }
+                        continue;
+                    }
+                    // 主人白名单（config.owners 非空时生效）
+                    if !cfg2.owners.is_empty() && !cfg2.owners.iter().any(|o| o == &inb.sender) {
+                        tracing::warn!(%sess0, "非主人消息已忽略: sender={}", inb.sender);
+                        let _ = c2.send(&inb.target, &inb.msg_id, "⛔ 本机器人仅限主人使用。").await;
+                        continue;
+                    }
+                    // /restart 自重启：写重启通知 + systemd-run 起独立临时 unit 延迟重启（避免自己杀自己）
+                    if matches!(inb.content.trim(), "/restart" | "/重启") {
+                        tracing::info!(%sess0, "收到 /restart，触发服务重启");
+                        match trigger_self_restart(&inb.target.session_key()) {
+                            Ok(_) => {
+                                let _ = c2.send(&inb.target, &inb.msg_id, "♻️ 正在重启 lyzbot…（约 2 秒后重启，回来后会再发一条确认）").await;
+                            }
+                            Err(e) => {
+                                let _ = c2.send(&inb.target, &inb.msg_id, &format!("重启失败: {e}")).await;
+                            }
+                        }
+                        continue;
+                    }
+                    // /stop 停止指令：中断本会话在跑的任务
+                    if exec::is_stop_command(&inb.content) {
+                        let n = exec_rx.abort_all(&sess0);
+                        tracing::info!(session = %sess0, "收到中断指令（{}），abort {n} 个任务", inb.content.trim());
+                        let msg = if n > 0 { "⏹ 已中断当前任务。" } else { "当前没有在执行的任务。" };
+                        let _ = c2.send(&inb.target, &inb.msg_id, msg).await;
+                        continue;
+                    }
+                    // 内置会话命令：/new /help /undo /usage /status /skills /tools
+                    if let Ok(st) = store::Store::open(&cfg2.db_path()) {
+                        if let Some(reply) = exec::session_command(&inb.content, &st, &cfg2, &sess0) {
+                            let _ = c2.send(&inb.target, &inb.msg_id, &reply).await;
+                            continue;
+                        }
+                    }
+                    // /model 切换模型
+                    if let Some(reply) = model_command(&inb.content, &cfg2) {
+                        let _ = c2.send(&inb.target, &inb.msg_id, &reply).await;
+                        continue;
+                    }
+                    // /retry：撤掉上一轮并重发上一条用户消息
+                    if inb.content.trim().eq_ignore_ascii_case("/retry") {
+                        match store::Store::open(&cfg2.db_path())
+                            .and_then(|st| st.pop_last_exchange(&sess0))
+                        {
+                            Ok(Some(prev)) => {
+                                tracing::info!(%sess0, "/retry 重发上一条用户消息");
+                                inb.content = prev;
+                            }
+                            Ok(None) => {
+                                let _ = c2.send(&inb.target, &inb.msg_id, "没有可重试的上一条消息").await;
+                                continue;
+                            }
+                            Err(e) => {
+                                let _ = c2.send(&inb.target, &inb.msg_id, &format!("/retry 失败: {e}")).await;
+                                continue;
+                            }
+                        }
+                    }
+                    // /compress：立即压缩历史为摘要
+                    if inb.content.trim().eq_ignore_ascii_case("/compress") {
+                        let reply = compress_command(&cfg2, &sess0).await;
+                        let _ = c2.send(&inb.target, &inb.msg_id, &reply).await;
+                        continue;
+                    }
+                    // /agents：本会话执行中的任务数
+                    if inb.content.trim().eq_ignore_ascii_case("/agents") {
+                        let n = exec_rx.count(&sess0);
+                        let _ = c2
+                            .send(&inb.target, &inb.msg_id, &format!("本会话运行/排队中的任务: {n} 个"))
+                            .await;
+                        continue;
+                    }
+                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
+                        match kind {
+                            approve::PendingKind::Approval => {
+                                if let Some(v) = approve::verdict(&inb.content) {
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "审批回答: {v:?}");
+                                        let _ = pend.tx.send(approve::Answer::Decision(v));
+                                        let _ = c2
+                                            .send(&inb.target, &inb.msg_id, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" })
+                                            .await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Choice { options } => {
+                                // 文字回序号也能选（如「2」）
+                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
+                                    if idxs.len() == 1 {
+                                        let label = options[idxs[0]].clone();
+                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                            tracing::info!(%sess0, "文字选择: {label}");
+                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
+                                            let _ = c2.send(&inb.target, &inb.msg_id, &format!("✅ 已选择：{label}")).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Multi { options } => {
+                                // 多选/自由文本：下一条文字消息即作答
+                                let ans = approve::multi_answer_text(&inb.content, &options);
+                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                    tracing::info!(%sess0, "文字作答(多选): {}", inb.content.trim());
+                                    let _ = pend.tx.send(approve::Answer::Text(ans));
+                                    let _ = c2.send(&inb.target, &inb.msg_id, "✅ 已收到你的作答。").await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let cfg3 = cfg2.clone();
+                    let c3 = c2.clone();
+                    let pend3 = pend2.clone();
+                    let exec3 = exec_rx.clone();
+                    let tid = exec3.next_id();
+                    let reg_session = inb.target.session_key();
+                    let jh = tokio::spawn(async move {
+                        let session = inb.target.session_key();
+                        let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
+                        // 同会话串行：拿到会话锁才开跑；上一条未完则排队
+                        let slock = exec3.lock_for(&session);
+                        let _sl = match slock.try_lock() {
+                            Ok(g) => {
+                                // 拿到锁=没有在跑的任务，丢弃可能残留的陈旧中途补充
+                                let n = steer::clear(&session);
+                                if n > 0 {
+                                    tracing::warn!(%session, "丢弃 {n} 条陈旧中途补充");
+                                }
+                                g
+                            }
+                            Err(_) => {
+                                // 中途插话：不排队，直接注入正在运行的任务
+                                steer::push(&session, &inb.content);
+                                tracing::info!(%session, "会话忙，已作为中途补充注入: {}", inb.content);
+                                let _ = c3
+                                    .send(&inb.target, &inb.msg_id, "⏳ 上一条还在执行，已把你的话作为中途补充注入（/stop 可中断）")
+                                    .await;
+                                return;
+                            }
+                        };
+                        tracing::info!(%session, "收到: {}", &inb.content);
+                        // QQ 语音（silk）自动转写成文字再交给模型
+                        let user_text = maybe_transcribe_voice(&inb.content).await;
+                        let store = match store::Store::open(&cfg3.db_path()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!("store: {e}");
+                                return;
+                            }
+                        };
+                        let reg = match tools::ToolRegistry::discover(&cfg3.tools_dir()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::error!("tools: {e}");
+                                return;
+                            }
+                        };
+                        let outbox = std::sync::Mutex::new(Vec::new());
+                        let bg_jobs = std::sync::Mutex::new(Vec::new());
+                        // 审批提示发送任务：agent 要确认时把提示发到当前聊天（QQ 用原生按钮卡片）
+                        let (ntx, mut nrx) = tokio::sync::mpsc::channel::<approve::Prompt>(4);
+                        {
+                            let c4 = c3.clone();
+                            let t4 = inb.target.clone();
+                            let m4 = inb.msg_id.clone();
+                            tokio::spawn(async move {
+                                while let Some(p) = nrx.recv().await {
+                                    let r = match p {
+                                        approve::Prompt::Approval { text } => {
+                                            c4.send_keyboard(&t4, &m4, &text).await
+                                        }
+                                        approve::Prompt::Ask { question, options } => {
+                                            c4.send_ask(&t4, &m4, &question, &options).await
+                                        }
+                                        approve::Prompt::AskMulti { question, options } => {
+                                            let txt = approve::multi_prompt_text(&question, &options);
+                                            c4.send(&t4, &m4, &txt).await
+                                        }
+                                    };
+                                    if let Err(e) = r {
+                                        tracing::error!("审批提示发送失败: {e}");
+                                    }
+                                }
+                            });
+                        }
+                        let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let mut reply = match agent.run(&session, &user_text).await {
+                            Ok(r) => r,
+                            Err(e) => format!("出错: {e}"),
+                        };
+                        // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
+                        while let Some(extra) = steer::take(&session) {
+                            tracing::info!(%session, "收尾时消费中途补充: {}", extra.chars().take(60).collect::<String>());
+                            let r2 = match agent.run(&session, &format!("[用户中途补充] {extra}")).await {
+                                Ok(r) => r,
+                                Err(e) => format!("出错: {e}"),
+                            };
+                            if !reply.is_empty() {
+                                reply.push('\n');
+                            }
+                            reply.push_str(&r2);
+                        }
+                        let (text, mut media) = split_media(&reply);
+                        media.extend(outbox.into_inner().unwrap());
+                        if !text.is_empty() {
+                            if let Err(e) = c3.send(&inb.target, &inb.msg_id, &text).await {
+                                tracing::error!("send: {e}");
+                            }
+                        }
+                        for p in media {
+                            if let Err(e) = c3.send_media(&inb.target, &inb.msg_id, &p).await {
+                                tracing::error!("send_media {p}: {e}");
+                                let _ = c3
+                                    .send(&inb.target, &inb.msg_id, &format!("[附件发送失败: {p} — {e}]"))
+                                    .await;
+                            }
+                        }
+                        // terminal background 任务完成 → 推送到会话
+                        for j in bg_jobs.into_inner().unwrap() {
+                            let c5 = c3.clone();
+                            let t5 = inb.target.clone();
+                            let db5 = cfg3.db_path();
+                            tokio::spawn(async move { watch_bg_job_qq(&c5, &t5, j, db5).await; });
+                        }
+                        // 后台子代理还没跑完 → 起 watcher，完成后发回会话
+                        if subagents::running(&session) > 0 {
+                            let c6 = c3.clone();
+                            let t6 = inb.target.clone();
+                            let s6 = session.clone();
+                            let cfg6 = cfg3.clone();
+                            let ex6 = exec3.clone();
+                            tokio::spawn(async move {
+                                watch_subagents_qq(&c6, &t6, &s6, &cfg6, &ex6).await;
+                            });
+                        }
+                    });
+                    exec_rx.register(&reg_session, tid, jh.abort_handle());
+                }
+            });
+
+            // cron tick：本进程只跑 target 以 qq: 开头的任务
+            {
+                let cfgc = cfg.clone();
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+                    loop {
+                        tick.tick().await;
+                        if let Err(e) = run_cron_qq(&cfgc, &c).await {
+                            tracing::error!("cron: {e:#}");
+                        }
+                        if let Err(e) = run_cron_local(&cfgc).await {
+                            tracing::error!("cron local: {e:#}");
+                        }
+                    }
+                });
+            }
+
+            client.run(tx).await?;
+        }
+        Cmd::Wecom => {
+            let cfg = Arc::new(config::Config::load()?);
+            let wcfg = cfg
+                .wecom
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("config 里缺少 [wecom] 段"))?;
+            let client = Arc::new(channel::wecom::WecomClient::new(wcfg));
+            // 上次 /restart 重启回来 → 发确认（企微要等长连接订阅成功，轮询重试）
+            if let Some(t) = take_restart_notify("wecom:") {
+                if let Some(target) = channel::wecom::Target::parse(&t) {
+                    let c = client.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..30 {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            if c.send_proactive(&target, "✅ lyzbot 已重启，服务恢复正常。").await.is_ok() {
+                                tracing::info!("重启确认已发送(企微) → {t}");
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            respawn_bg_watchers_wecom(&cfg, &client);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::wecom::Inbound>(64);
+
+            // 审批通道（同 QQ）
+            let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let exec_rx = exec::SessionExec::new();
+            let cfg2 = cfg.clone();
+            let c2 = client.clone();
+            let pend2 = pending.clone();
+            tokio::spawn(async move {
+                while let Some(mut inb) = rx.recv().await {
+                    let sess0 = inb.target.session_key();
+                    // 模板卡片按钮点击（template_card_event）→ 直接答复审批 / 选择题（卡片已由通道层更新）
+                    if let Some(click) = inb.click {
+                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                            let done = pend.tx;
+                            let ans = match &click {
+                                approve::Click::Decision(d) => {
+                                    tracing::info!(%sess0, "企微按钮审批: {d:?}");
+                                    approve::Answer::Decision(*d)
+                                }
+                                approve::Click::Choice(i) => {
+                                    tracing::info!(%sess0, "企微按钮选择: {i}");
+                                    approve::Answer::Choice(*i)
+                                }
+                            };
+                            let _ = done.send(ans);
+                        } else {
+                            tracing::info!(%sess0, "企微按钮点击但当前没有待审批/待选择");
+                        }
+                        continue;
+                    }
+                    // 主人白名单（config.owners 非空时生效）
+                    if !cfg2.owners.is_empty() && !cfg2.owners.iter().any(|o| o == &inb.sender) {
+                        tracing::warn!(%sess0, "非主人消息已忽略(企微): sender={}", inb.sender);
+                        let _ = c2.respond(&inb.req_id, "⛔ 本机器人仅限主人使用。").await;
+                        continue;
+                    }
+                    // /restart 自重启（同 QQ）
+                    if matches!(inb.content.trim(), "/restart" | "/重启") {
+                        tracing::info!(%sess0, "收到 /restart，触发服务重启(企微)");
+                        match trigger_self_restart(&inb.target.session_key()) {
+                            Ok(_) => {
+                                let _ = c2.respond(&inb.req_id, "♻️ 正在重启 lyzbot…（约 2 秒后重启，回来后会再发一条确认）").await;
+                            }
+                            Err(e) => {
+                                let _ = c2.respond(&inb.req_id, &format!("重启失败: {e}")).await;
+                            }
+                        }
+                        continue;
+                    }
+                    // /stop 停止指令：中断本会话在跑的任务
+                    if exec::is_stop_command(&inb.content) {
+                        let n = exec_rx.abort_all(&sess0);
+                        tracing::info!(session = %sess0, "收到中断指令（{}），abort {n} 个任务", inb.content.trim());
+                        let msg = if n > 0 { "⏹ 已中断当前任务。" } else { "当前没有在执行的任务。" };
+                        let _ = c2.respond(&inb.req_id, msg).await;
+                        continue;
+                    }
+                    // 内置会话命令：/new /help /undo /usage /status /skills /tools
+                    if let Ok(st) = store::Store::open(&cfg2.db_path()) {
+                        if let Some(reply) = exec::session_command(&inb.content, &st, &cfg2, &sess0) {
+                            let _ = c2.respond(&inb.req_id, &reply).await;
+                            continue;
+                        }
+                    }
+                    // /model 切换模型
+                    if let Some(reply) = model_command(&inb.content, &cfg2) {
+                        let _ = c2.respond(&inb.req_id, &reply).await;
+                        continue;
+                    }
+                    // /retry：撤掉上一轮并重发上一条用户消息
+                    if inb.content.trim().eq_ignore_ascii_case("/retry") {
+                        match store::Store::open(&cfg2.db_path())
+                            .and_then(|st| st.pop_last_exchange(&sess0))
+                        {
+                            Ok(Some(prev)) => {
+                                tracing::info!(%sess0, "/retry 重发上一条用户消息");
+                                inb.content = prev;
+                            }
+                            Ok(None) => {
+                                let _ = c2.respond(&inb.req_id, "没有可重试的上一条消息").await;
+                                continue;
+                            }
+                            Err(e) => {
+                                let _ = c2.respond(&inb.req_id, &format!("/retry 失败: {e}")).await;
+                                continue;
+                            }
+                        }
+                    }
+                    // /compress：立即压缩历史为摘要
+                    if inb.content.trim().eq_ignore_ascii_case("/compress") {
+                        let reply = compress_command(&cfg2, &sess0).await;
+                        let _ = c2.respond(&inb.req_id, &reply).await;
+                        continue;
+                    }
+                    // /agents：本会话执行中的任务数
+                    if inb.content.trim().eq_ignore_ascii_case("/agents") {
+                        let n = exec_rx.count(&sess0);
+                        let _ = c2.respond(&inb.req_id, &format!("本会话运行/排队中的任务: {n} 个")).await;
+                        continue;
+                    }
+                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
+                        match kind {
+                            approve::PendingKind::Approval => {
+                                if let Some(v) = approve::verdict(&inb.content) {
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "企微审批回答: {v:?}");
+                                        let _ = pend.tx.send(approve::Answer::Decision(v));
+                                        let _ = c2.respond(&inb.req_id, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" }).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Choice { options } => {
+                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
+                                    if idxs.len() == 1 {
+                                        let label = options[idxs[0]].clone();
+                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                            tracing::info!(%sess0, "企微文字选择: {label}");
+                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
+                                            let _ = c2.respond(&inb.req_id, &format!("✅ 已选择：{label}")).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            approve::PendingKind::Multi { options } => {
+                                let ans = approve::multi_answer_text(&inb.content, &options);
+                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                    tracing::info!(%sess0, "企微文字作答(多选): {}", inb.content.trim());
+                                    let _ = pend.tx.send(approve::Answer::Text(ans));
+                                    let _ = c2.respond(&inb.req_id, "✅ 已收到你的作答。").await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let cfg3 = cfg2.clone();
+                    let c3 = c2.clone();
+                    let pend3 = pend2.clone();
+                    let exec3 = exec_rx.clone();
+                    let tid = exec3.next_id();
+                    let reg_session = inb.target.session_key();
+                    let jh = tokio::spawn(async move {
+                        let session = inb.target.session_key();
+                        let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
+                        // 同会话串行：拿到会话锁才开跑；上一条未完则排队
+                        let slock = exec3.lock_for(&session);
+                        let _sl = match slock.try_lock() {
+                            Ok(g) => {
+                                let n = steer::clear(&session);
+                                if n > 0 {
+                                    tracing::warn!(%session, "丢弃 {n} 条陈旧中途补充");
+                                }
+                                g
+                            }
+                            Err(_) => {
+                                steer::push(&session, &inb.content);
+                                tracing::info!(%session, "会话忙，已作为中途补充注入[企微]: {}", inb.content);
+                                let _ = c3
+                                    .respond(&inb.req_id, "⏳ 上一条还在执行，已把你的话作为中途补充注入（/stop 可中断）")
+                                    .await;
+                                return;
+                            }
+                        };
+                        tracing::info!(%session, "收到[企微]: {}", &inb.content);
+                        let store = match store::Store::open(&cfg3.db_path()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!("store: {e}");
+                                return;
+                            }
+                        };
+                        let reg = match tools::ToolRegistry::discover(&cfg3.tools_dir()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::error!("tools: {e}");
+                                return;
+                            }
+                        };
+                        let outbox = std::sync::Mutex::new(Vec::new());
+                        let bg_jobs = std::sync::Mutex::new(Vec::new());
+                        // 审批提示发送任务：企微发按钮交互模板卡片（模板卡片事件回调点击）
+                        let (ntx, mut nrx) = tokio::sync::mpsc::channel::<approve::Prompt>(4);
+                        {
+                            let c4 = c3.clone();
+                            let req4 = inb.req_id.clone();
+                            static CARD_SEQ: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(1);
+                            tokio::spawn(async move {
+                                while let Some(p) = nrx.recv().await {
+                                    let task_id = format!(
+                                        "approve-{}-{}",
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0),
+                                        CARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                    );
+                                    let r = match p {
+                                        approve::Prompt::Approval { text } => {
+                                            c4.send_card(&req4, "⚠️ 工具执行审批", &text, &task_id).await
+                                        }
+                                        approve::Prompt::Ask { question, options } => {
+                                            c4.send_ask_card(&req4, &question, &options, &task_id).await
+                                        }
+                                        approve::Prompt::AskMulti { question, options } => {
+                                            let txt = approve::multi_prompt_text(&question, &options);
+                                            c4.respond(&req4, &txt).await
+                                        }
+                                    };
+                                    if let Err(e) = r {
+                                        tracing::error!("企微审批卡片发送失败: {e}");
+                                    }
+                                }
+                            });
+                        }
+                        let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let mut reply = match agent.run(&session, &inb.content).await {
+                            Ok(r) => r,
+                            Err(e) => format!("出错: {e}"),
+                        };
+                        // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
+                        while let Some(extra) = steer::take(&session) {
+                            tracing::info!(%session, "收尾时消费中途补充[企微]: {}", extra.chars().take(60).collect::<String>());
+                            let r2 = match agent.run(&session, &format!("[用户中途补充] {extra}")).await {
+                                Ok(r) => r,
+                                Err(e) => format!("出错: {e}"),
+                            };
+                            if !reply.is_empty() {
+                                reply.push('\n');
+                            }
+                            reply.push_str(&r2);
+                        }
+                        let (text, mut media) = split_media(&reply);
+                        media.extend(outbox.into_inner().unwrap());
+                        if !text.is_empty() {
+                            if let Err(e) = c3.respond(&inb.req_id, &text).await {
+                                tracing::error!("企微回复失败: {e}");
+                            }
+                        }
+                        for p in media {
+                            if let Err(e) = c3.send_media(&inb.req_id, &p).await {
+                                tracing::error!("企微发附件 {p}: {e}");
+                                let _ = c3.respond(&inb.req_id, &format!("[附件发送失败: {p} — {e}]")).await;
+                            }
+                        }
+                        // terminal background 任务完成 → 主动推送到会话
+                        for j in bg_jobs.into_inner().unwrap() {
+                            let c5 = c3.clone();
+                            let t5 = inb.target.clone();
+                            let db5 = cfg3.db_path();
+                            tokio::spawn(async move { watch_bg_job_wecom(&c5, &t5, j, db5).await; });
+                        }
+                        // 后台子代理还没跑完 → 起 watcher，完成后发回会话
+                        if subagents::running(&session) > 0 {
+                            let c6 = c3.clone();
+                            let t6 = inb.target.clone();
+                            let s6 = session.clone();
+                            let cfg6 = cfg3.clone();
+                            let ex6 = exec3.clone();
+                            tokio::spawn(async move {
+                                watch_subagents_wecom(&c6, &t6, &s6, &cfg6, &ex6).await;
+                            });
+                        }
+                    });
+                    exec_rx.register(&reg_session, tid, jh.abort_handle());
+                }
+            });
+
+            // cron tick：本进程只跑 target 以 wecom: 开头的任务
+            {
+                let cfgc = cfg.clone();
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+                    loop {
+                        tick.tick().await;
+                        if let Err(e) = run_cron_wecom(&cfgc, &c).await {
+                            tracing::error!("cron: {e:#}");
+                        }
+                        if let Err(e) = run_cron_local(&cfgc).await {
+                            tracing::error!("cron local: {e:#}");
+                        }
+                    }
+                });
+            }
+
+            client.run(tx).await?;
+        }
+    }
+    Ok(())
+}
+
+/// /compress 命令：强制压缩本会话历史为摘要
+async fn compress_command(cfg: &Arc<config::Config>, session: &str) -> String {
+    let store = match store::Store::open(&cfg.db_path()) {
+        Ok(s) => s,
+        Err(e) => return format!("/compress 失败: {e}"),
+    };
+    let reg = match tools::ToolRegistry::discover(&cfg.tools_dir()) {
+        Ok(r) => r,
+        Err(e) => return format!("/compress 失败: {e}"),
+    };
+    let outbox = std::sync::Mutex::new(Vec::new());
+    let bg_jobs = std::sync::Mutex::new(Vec::new());
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    match agent.maybe_compact(session, true).await {
+        Ok(Some(info)) => format!("✅ {info}（原文已存档，摘要已生效）"),
+        Ok(None) => "没有可压缩的历史（消息太少或摘要为空）".to_string(),
+        Err(e) => format!("/compress 失败: {e}"),
+    }
+}
+
+/// /model 命令：查看/切换模型（写 ~/.lyzbot/model_override.txt，模型调用时优先读它）
+fn model_command(content: &str, cfg: &config::Config) -> Option<String> {
+    let t = content.trim();
+    let lower = t.to_ascii_lowercase();
+    if !(lower == "/model" || lower.starts_with("/model ")) {
+        return None;
+    }
+    let path = config::data_dir().join("model_override.txt");
+    let cur = std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.model.model.clone());
+    let arg = t[6..].trim();
+    if arg.is_empty() {
+        return Some(format!(
+            "当前模型: {cur}（config 默认: {}）\n用法: /model <模型名> 切换，/model reset 恢复默认",
+            cfg.model.model
+        ));
+    }
+    if arg == "reset" {
+        let _ = std::fs::remove_file(&path);
+        return Some(format!("已恢复默认模型: {}", cfg.model.model));
+    }
+    Some(match std::fs::write(&path, arg) {
+        Ok(_) => format!("已切换模型为: {arg}（后续对话生效；/model reset 可恢复）"),
+        Err(e) => format!("写入失败: {e}"),
+    })
+}
+
+/// 轮询后台任务退出码文件，出现后把结果推送到 QQ 会话（最长约 4 小时）
+/// 重启恢复：把上轮未完成的后台任务重新挂上 watcher（rc 已存在则立刻补发通知）
+fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClient>) {
+    let Ok(st) = store::Store::open(&cfg.db_path()) else {
+        return;
+    };
+    let Ok(rows) = st.bg_list_prefix("qq:") else { return };
+    if rows.is_empty() {
+        return;
+    }
+    tracing::info!("重启恢复：{} 个未完成后台任务重新挂 watcher", rows.len());
+    for r in rows {
+        let Some(target) = channel::qq::Target::parse(&r.session) else {
+            let _ = st.bg_remove(r.id);
+            continue;
+        };
+        let job = agents::BgJob {
+            id: r.id,
+            pid: r.pid,
+            cmd: r.cmd,
+            log: r.log,
+            rc: r.rc,
+            created_at: r.created_at,
+        };
+        let c = client.clone();
+        let dbp = cfg.db_path();
+        tokio::spawn(async move {
+            watch_bg_job_qq(&c, &target, job, dbp).await;
+        });
+    }
+}
+
+/// 同上，企微
+fn respawn_bg_watchers_wecom(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::wecom::WecomClient>,
+) {
+    let Ok(st) = store::Store::open(&cfg.db_path()) else {
+        return;
+    };
+    let Ok(rows) = st.bg_list_prefix("wecom:") else { return };
+    if rows.is_empty() {
+        return;
+    }
+    tracing::info!("重启恢复：{} 个未完成后台任务重新挂 watcher(企微)", rows.len());
+    for r in rows {
+        let Some(target) = channel::wecom::Target::parse(&r.session) else {
+            let _ = st.bg_remove(r.id);
+            continue;
+        };
+        let job = agents::BgJob {
+            id: r.id,
+            pid: r.pid,
+            cmd: r.cmd,
+            log: r.log,
+            rc: r.rc,
+            created_at: r.created_at,
+        };
+        let c = client.clone();
+        let dbp = cfg.db_path();
+        tokio::spawn(async move {
+            watch_bg_job_wecom(&c, &target, job, dbp).await;
+        });
+    }
+}
+
+async fn watch_bg_job_qq(
+    client: &Arc<channel::qq::QqClient>,
+    target: &channel::qq::Target,
+    job: agents::BgJob,
+    db_path: std::path::PathBuf,
+) {
+    let store = store::Store::open(&db_path).ok();
+    let deadline = job.created_at + 4 * 3600; // unix 秒：创建起 4h 内有效（重启后按创建时间续算）
+    let mut i = 0u32;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        i += 1;
+        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+            let msg = format!(
+                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
+                job.cmd,
+                rc.trim(),
+                tail_file(&job.log, 1500)
+            );
+            if let Err(e) = client.send(target, "", &msg).await {
+                tracing::error!("后台任务通知发送失败: {e}");
+            }
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now >= deadline {
+            tracing::warn!("后台任务 4h 未完成，停止追踪: {}", job.cmd);
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        // 每隔 10s 看登记还在不在（bg_manage kill / 被清理 → 退出）
+        if job.id > 0 && i % 5 == 0 {
+            if let Some(st) = &store {
+                if let Ok(None) = st.bg_get(job.id) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 同上，企微通道（主动消息）
+async fn watch_bg_job_wecom(
+    client: &Arc<channel::wecom::WecomClient>,
+    target: &channel::wecom::Target,
+    job: agents::BgJob,
+    db_path: std::path::PathBuf,
+) {
+    let store = store::Store::open(&db_path).ok();
+    let deadline = job.created_at + 4 * 3600;
+    let mut i = 0u32;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        i += 1;
+        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+            let msg = format!(
+                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
+                job.cmd,
+                rc.trim(),
+                tail_file(&job.log, 1500)
+            );
+            if let Err(e) = client.send_proactive(target, &msg).await {
+                tracing::error!("企微后台任务通知失败: {e}");
+            }
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now >= deadline {
+            tracing::warn!("后台任务 4h 未完成，停止追踪(企微): {}", job.cmd);
+            if job.id > 0 {
+                if let Some(st) = &store {
+                    let _ = st.bg_remove(job.id);
+                }
+            }
+            return;
+        }
+        if job.id > 0 && i % 5 == 0 {
+            if let Some(st) = &store {
+                if let Ok(None) = st.bg_get(job.id) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 后台子代理 watcher（QQ）：等本会话有子代理结束 → 拿会话锁起一轮 agent 整合结果并推送（最长 1 小时）
+async fn watch_subagents_qq(
+    client: &Arc<channel::qq::QqClient>,
+    target: &channel::qq::Target,
+    session: &str,
+    cfg: &Arc<config::Config>,
+    exec: &exec::SessionExec,
+) {
+    for _ in 0..1800 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Some(reply) = run_subagent_followup(session, cfg, exec).await {
+            if let Err(e) = client.send(target, "", &reply).await {
+                tracing::error!("子代理结果推送失败: {e}");
+            }
+            if subagents::running(session) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// 同上，企微通道（主动消息）
+async fn watch_subagents_wecom(
+    client: &Arc<channel::wecom::WecomClient>,
+    target: &channel::wecom::Target,
+    session: &str,
+    cfg: &Arc<config::Config>,
+    exec: &exec::SessionExec,
+) {
+    for _ in 0..1800 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Some(reply) = run_subagent_followup(session, cfg, exec).await {
+            if let Err(e) = client.send_proactive(target, &reply).await {
+                tracing::error!("企微子代理结果推送失败: {e}");
+            }
+            if subagents::running(session) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// 若本会话有已完成的子代理，拿会话锁跑一轮 agent 把结果整合成回复，返回回复文本（没有则 None）
+async fn run_subagent_followup(
+    session: &str,
+    cfg: &Arc<config::Config>,
+    exec: &exec::SessionExec,
+) -> Option<String> {
+    let finished = subagents::take_finished(session);
+    if finished.is_empty() {
+        return None;
+    }
+    let txt = finished
+        .iter()
+        .map(|(id, goal, out)| format!("[子代理 {id} 完成] 任务「{goal}」\n结果: {}", out.trim()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = format!("{txt}\n\n（后台子代理刚完成，请整合结果向用户简洁汇报）");
+    let slock = exec.lock_for(session);
+    let _sl = slock.lock().await;
+    let store = match store::Store::open(&cfg.db_path()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("store: {e}");
+            return None;
+        }
+    };
+    let reg = match tools::ToolRegistry::discover(&cfg.tools_dir()) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("tools: {e}");
+            return None;
+        }
+    };
+    let outbox = std::sync::Mutex::new(Vec::new());
+    let bg_jobs = std::sync::Mutex::new(Vec::new());
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    match agent.run(session, &prompt).await {
+        Ok(r) => Some(r),
+        Err(e) => Some(format!("后台子代理完成，但整合回复出错: {e}\n{txt}")),
+    }
+}
+
+/// 取文件末尾 max_chars 个字符
+fn tail_file(path: &str, max_chars: usize) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => {
+            let cs: Vec<char> = s.chars().collect();
+            let start = cs.len().saturating_sub(max_chars);
+            let t: String = cs[start..].iter().collect();
+            let t = t.trim().to_string();
+            if t.is_empty() { "（无输出）".to_string() } else { t }
+        }
+        Err(_) => "（读不到日志文件）".to_string(),
+    }
+}
+
+/// QQ 语音入站：内容含「[用户发送了语音…已保存到: <path>]」时，调本地 ASR 脚本转写，
+/// 成功则把内容替换成 [用户语音转写] 文本；失败保持原文（模型仍可用 voice_asr 工具再试）。
+async fn maybe_transcribe_voice(content: &str) -> String {
+    if !content.contains("[用户发送了语音") {
+        return content.to_string();
+    }
+    let marker = "已保存到: ";
+    let Some(pos) = content.find(marker) else {
+        return content.to_string();
+    };
+    let rest = &content[pos + marker.len()..];
+    let end = rest
+        .find(|c: char| c == ']' || c == '\n' || c == ' ')
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    if path.is_empty() {
+        return content.to_string();
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let out = tokio::process::Command::new(format!("{home}/lyzbot/.venv-asr/bin/python"))
+        .arg(format!("{home}/lyzbot/tools/voice_asr.py"))
+        .arg(path)
+        .output()
+        .await;
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if text.is_empty() {
+                return content.to_string();
+            }
+            tracing::info!("QQ 语音转写: {text}");
+            format!("[用户语音转写] {text}\n（原语音文件: {path}）")
+        }
+        Ok(o) => {
+            let err: String = String::from_utf8_lossy(&o.stderr).chars().take(200).collect();
+            tracing::warn!("语音转写失败: {err}");
+            content.to_string()
+        }
+        Err(e) => {
+            tracing::warn!("语音转写脚本启动失败: {e}");
+            content.to_string()
+        }
+    }
+}
+
+/// 写重启通知文件并用 systemd-run 起独立临时 unit 延迟重启（避免服务于重启时把自己杀掉）
+fn trigger_self_restart(target: &str) -> Result<()> {
+    let dir = config::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let p = dir.join("restart_notify.json");
+    std::fs::write(&p, serde_json::json!({"target": target, "ts": ts}).to_string())?;
+    let unit = format!("lyzbot-selfrestart-{ts}");
+    let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service";
+    let out = std::process::Command::new("systemd-run")
+        .args(["--user", "--collect", "--no-block", &format!("--unit={unit}"), "bash", "-c", script])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            tracing::info!(%target, "已触发重启（unit {unit}）");
+            Ok(())
+        }
+        Ok(o) => anyhow::bail!("systemd-run 失败: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => anyhow::bail!("systemd-run 不可用: {e}"),
+    }
+}
+
+/// 取走重启通知文件（只取自己通道前缀的；别的通道的不动）
+fn take_restart_notify(prefix: &str) -> Option<String> {
+    let p = config::data_dir().join("restart_notify.json");
+    let s = std::fs::read_to_string(&p).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    let t = v["target"].as_str()?.to_string();
+    if !t.starts_with(prefix) {
+        return None;
+    }
+    let _ = std::fs::remove_file(&p);
+    Some(t)
+}
+
+/// 把一次 local cron 的结果追加写到 <dir>/<id>.md（带时间戳小标题）
+fn append_cron_local_output(
+    dir: &std::path::Path,
+    id: i64,
+    cron_expr: &str,
+    text: &str,
+) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{id}.md"));
+    let stamp = {
+        let (mi, hr, dom, mon, _) = cron::local_now();
+        format!("{mon:02}-{dom:02} {hr:02}:{mi:02}")
+    };
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(f, "\n## {stamp} ({cron_expr})\n{text}")?;
+    Ok(path)
+}
+
+/// local 任务的 cron tick：跑 target == "local" 的任务，结果追加写到 <data_dir>/cron/output/<id>.md
+async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
+    let store = store::Store::open(&cfg.db_path())?;
+    let mk = cron::minute_key();
+    for row in store.cron_due(mk, "local", cron::is_due_now)? {
+        if row.target != "local" {
+            continue;
+        }
+        store.cron_mark_run(row.id, mk)?;
+        tracing::info!("cron [{}] 触发（local）", row.id);
+        let cfg2 = cfg.clone();
+        tokio::spawn(async move {
+            let mut result = exec_cron_job(&cfg2, &row).await;
+            if result.0.starts_with("出错:") {
+                tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                result = exec_cron_job(&cfg2, &row).await;
+            }
+            let (text, media) = result;
+            let mut text = text;
+            if !media.is_empty() {
+                text.push_str("\n\n[附件路径]");
+                for m in &media {
+                    text.push_str(&format!("\n- {m}"));
+                }
+            }
+            let dir = config::data_dir().join("cron").join("output");
+            match append_cron_local_output(&dir, row.id, &row.cron, &text) {
+                Ok(path) => tracing::info!("cron [{}] 结果已写 {}", row.id, path.display()),
+                Err(e) => tracing::error!("cron [{}] 写输出失败: {e}", row.id),
+            }
+        });
+    }
+    Ok(())
+}
+
+/// 执行一条 cron 任务：跑 agent，返回（正文, 附件路径列表）
+async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (String, Vec<String>) {
+    let session = format!("cron:{}", row.target);
+    let store = match store::Store::open(&cfg.db_path()) {
+        Ok(s) => s,
+        Err(e) => return (format!("出错: 打开数据库失败 {e}"), vec![]),
+    };
+    let reg = match tools::ToolRegistry::discover(&cfg.tools_dir()) {
+        Ok(r) => r,
+        Err(e) => return (format!("出错: 加载工具失败 {e}"), vec![]),
+    };
+    let outbox = std::sync::Mutex::new(Vec::new());
+    let bg_jobs = std::sync::Mutex::new(Vec::new());
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    // 可选脚本：<data_dir>/scripts/<name>（相对名，拒 .. / 绝对路径）。先跑脚本，stdout 拼进 prompt
+    let mut script_out = String::new();
+    if !row.script.trim().is_empty() {
+        let name = row.script.trim();
+        if name.contains("..") || name.starts_with('/') {
+            script_out = "（script 名非法，需为 scripts/ 下相对名，已忽略）".to_string();
+        } else {
+            let path = config::data_dir().join("scripts").join(name);
+            let mut cmd = if name.ends_with(".py") {
+                let mut c = std::process::Command::new("python3");
+                c.arg(&path);
+                c
+            } else {
+                let mut c = std::process::Command::new("bash");
+                c.arg(&path);
+                c
+            };
+            match cmd.output() {
+                Ok(o) => {
+                    let so = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let se = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    script_out = so.chars().take(8000).collect::<String>();
+                    if !o.status.success() {
+                        script_out.push_str(&format!(
+                            "\n（脚本退出码 {}，stderr: {}）",
+                            o.status.code().unwrap_or(-1),
+                            se.chars().take(500).collect::<String>()
+                        ));
+                    }
+                }
+                Err(e) => script_out = format!("（脚本执行失败: {e}）"),
+            }
+        }
+    }
+    let prompt = match (row.prompt.trim().is_empty(), script_out.is_empty()) {
+        (true, true) => "[定时任务触发] （无 prompt 且脚本无输出）".to_string(),
+        (true, false) => format!("[定时任务触发] 下面是定时脚本的输出，请整理后回复用户：\n{script_out}"),
+        (false, true) => format!("[定时任务触发] {}", row.prompt),
+        (false, false) => format!("[定时任务触发] {}\n\n[脚本 {} 输出]\n{script_out}", row.prompt, row.script.trim()),
+    };
+    let reply = match agent.run(&session, &prompt).await {
+        Ok(r) => r,
+        Err(e) => format!("出错: {e}"),
+    };
+    let (text, mut media) = split_media(&reply);
+    media.extend(outbox.into_inner().unwrap());
+    (text, media)
+}
+
+/// QQ 通道的 cron tick：只处理 target 以 qq: 开头的任务
+async fn run_cron_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClient>) -> Result<()> {
+    let store = store::Store::open(&cfg.db_path())?;
+    let mk = cron::minute_key();
+    for row in store.cron_due(mk, "qq:", cron::is_due_now)? {
+        store.cron_mark_run(row.id, mk)?;
+        let target = match channel::qq::Target::parse(&row.target) {
+            Some(t) => t,
+            None => {
+                tracing::warn!("cron [{}] target 无法解析: {}", row.id, row.target);
+                continue;
+            }
+        };
+        tracing::info!("cron [{}] 触发 → {}", row.id, row.target);
+        let cfg2 = cfg.clone();
+        let c = client.clone();
+        tokio::spawn(async move {
+            // 执行失败（agent/模型错误）→ 10s 后重试一次
+            let mut result = exec_cron_job(&cfg2, &row).await;
+            if result.0.starts_with("出错:") {
+                tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                result = exec_cron_job(&cfg2, &row).await;
+            }
+            let (mut text, media) = result;
+            if text.starts_with("出错:") {
+                text = format!("⚠️ 定时任务 [{}] ({}) 执行失败（已自动重试 1 次）\n{}", row.id, row.cron, text);
+            }
+            if !text.is_empty() {
+                let mut ok = false;
+                for attempt in 0..3 {
+                    match c.send(&target, "", &text).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("cron 推送失败 [{}]（第 {} 次）: {e}", row.id, attempt + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(3 * (attempt + 1) as u64)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    tracing::error!("cron [{}] 推送 3 次均失败，结果丢弃", row.id);
+                }
+            }
+            for p in media {
+                if let Err(e) = c.send_media(&target, "", &p).await {
+                    tracing::error!("cron 附件失败 [{}] {p}: {e}", row.id);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// 企微通道的 cron tick：只处理 target 以 wecom: 开头的任务
+async fn run_cron_wecom(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::wecom::WecomClient>,
+) -> Result<()> {
+    let store = store::Store::open(&cfg.db_path())?;
+    let mk = cron::minute_key();
+    for row in store.cron_due(mk, "wecom:", cron::is_due_now)? {
+        store.cron_mark_run(row.id, mk)?;
+        let target = match channel::wecom::Target::parse(&row.target) {
+            Some(t) => t,
+            None => {
+                tracing::warn!("cron [{}] target 无法解析: {}", row.id, row.target);
+                continue;
+            }
+        };
+        tracing::info!("cron [{}] 触发 → {}", row.id, row.target);
+        let cfg2 = cfg.clone();
+        let c = client.clone();
+        tokio::spawn(async move {
+            // 执行失败（agent/模型错误）→ 10s 后重试一次
+            let mut result = exec_cron_job(&cfg2, &row).await;
+            if result.0.starts_with("出错:") {
+                tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                result = exec_cron_job(&cfg2, &row).await;
+            }
+            let (mut text, media) = result;
+            if text.starts_with("出错:") {
+                text = format!("⚠️ 定时任务 [{}] ({}) 执行失败（已自动重试 1 次）\n{}", row.id, row.cron, text);
+            }
+            if !text.is_empty() {
+                let mut ok = false;
+                for attempt in 0..3 {
+                    match c.send_proactive(&target, &text).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("cron 企微推送失败 [{}]（第 {} 次）: {e}", row.id, attempt + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(3 * (attempt + 1) as u64)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    tracing::error!("cron [{}] 企微推送 3 次均失败，结果丢弃", row.id);
+                }
+            }
+            for m in &media {
+                let mut ok = false;
+                for attempt in 0..3 {
+                    match c.send_media_proactive(&target, m).await {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("cron 企微附件推送失败 [{}]（第 {} 次）: {e}", row.id, attempt + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(3 * (attempt + 1) as u64)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    tracing::error!("cron [{}] 企微附件 3 次均失败: {m}", row.id);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// 从回复文本里拆出 `MEDIA:/abs/path` 行（附件），其余为正文
+fn split_media(text: &str) -> (String, Vec<String>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("MEDIA:") {
+            let p = rest.trim();
+            if p.starts_with('/') {
+                paths.push(p.to_string());
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    (kept.join("\n").trim().to_string(), paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_media;
+
+    #[test]
+    fn splits_media_lines() {
+        let (t, m) = split_media("图给你\nMEDIA:/tmp/a.png\nMEDIA:/tmp/b.pdf\n看下");
+        assert_eq!(t, "图给你\n看下");
+        assert_eq!(m, vec!["/tmp/a.png".to_string(), "/tmp/b.pdf".to_string()]);
+        // 相对路径不算
+        let (t2, m2) = split_media("MEDIA:relative.png");
+        assert_eq!(t2, "MEDIA:relative.png");
+        assert!(m2.is_empty());
+    }
+
+    // ---------------- 以下：离线模拟通道层跨消息时序（中途插话 / 子代理完成回推） ----------------
+    // 说明：CLI chat 是一次性进程、QQ/企微循环才有多消息时序，这两段此前只能真机验。
+    // 这里用本地手写 mock SSE server 在单进程内驱动 agent，把两条链路都跑通。
+
+    struct MockSse {
+        port: u16,
+        reqs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    fn sse_body(item: &serde_json::Value) -> Vec<u8> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(tcs) = item["tool_calls"].as_array() {
+            let calls: Vec<serde_json::Value> = tcs
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    serde_json::json!({
+                        "index": i,
+                        "id": c["id"],
+                        "type": "function",
+                        "function": {"name": c["tool"], "arguments": c["arguments"].to_string()}
+                    })
+                })
+                .collect();
+            lines.push(format!(
+                "data: {}",
+                serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": calls}}]})
+            ));
+            lines.push(String::new());
+        } else {
+            let text = item["text"].as_str().unwrap_or("");
+            lines.push(format!(
+                "data: {}",
+                serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}}]})
+            ));
+            lines.push(String::new());
+        }
+        lines.push("data: [DONE]".into());
+        lines.push(String::new());
+        lines.push(String::new());
+        lines.join("\n").into_bytes()
+    }
+
+    async fn start_mock_sse(script: Vec<serde_json::Value>) -> MockSse {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs2 = reqs.clone();
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let item = script
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or(serde_json::json!({"text": "（script 用尽）"}));
+                idx += 1;
+                let reqs3 = reqs2.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    // 读头 + Content-Length 指定体
+                    'outer: loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let clen = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + clen {
+                                let n2 = sock.read(&mut tmp).await.unwrap_or(0);
+                                if n2 == 0 {
+                                    break 'outer;
+                                }
+                                buf.extend_from_slice(&tmp[..n2]);
+                            }
+                            let body = &buf[pos + 4..];
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                reqs3.lock().unwrap().push(v);
+                            }
+                            break;
+                        }
+                    }
+                    let body_bytes = sse_body(&item);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body_bytes).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        MockSse { port, reqs }
+    }
+
+    fn test_cfg(dir: &std::path::Path, port: u16) -> std::sync::Arc<crate::config::Config> {
+        std::sync::Arc::new(crate::config::Config {
+            model: crate::config::ModelCfg {
+                api_base: format!("http://127.0.0.1:{port}/v1"),
+                api_key: "x".into(),
+                model: "mock".into(),
+                reasoning_effort: None,
+                web_tools: false,
+                fallback: vec![],
+            },
+            qq: None,
+            wecom: None,
+            db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
+            tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
+            skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),
+            context_budget: None,
+            context_tokens: None,
+            context_window: None,
+            keep_recent: Some(12),
+            memory_budget: None,
+            user_budget: None,
+            owners: vec![],
+            max_steps: None,
+            mcp_servers: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn steer_injected_while_tool_running() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_steer_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::copy(std::env::var("HOME").unwrap_or_default() + "/.lyzbot/tools/terminal.json", dir.join("tools/terminal.json")).unwrap();
+        let mock = start_mock_sse(vec![
+            serde_json::json!({"tool_calls": [{"tool": "terminal", "arguments": {"command": "sleep 1.5; echo hi"}, "id": "c1"}]}),
+            serde_json::json!({"text": "完成"}),
+        ])
+        .await;
+        let cfg = test_cfg(&dir, mock.port);
+        let store = crate::store::Store::open(&cfg.db_path()).unwrap();
+        let reg = crate::tools::ToolRegistry::discover(&cfg.tools_dir()).unwrap();
+        let outbox = std::sync::Mutex::new(Vec::new());
+        let bg = std::sync::Mutex::new(Vec::new());
+        let agent = crate::agents::Agent {
+            cfg: &cfg,
+            store: &store,
+            tools: &reg,
+            outbox: &outbox,
+            bg_jobs: &bg,
+            approve: None,
+        };
+        let session = format!("test:steer:e2e:{}", std::process::id());
+        let s2 = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            crate::steer::push(&s2, "补充指令XYZ");
+        });
+        let reply = agent.run(&session, "跑个慢命令").await.unwrap();
+        assert_eq!(reply.trim(), "完成");
+        let reqs = mock.reqs.lock().unwrap();
+        assert!(reqs.len() >= 2, "应至少 2 次模型请求，实际 {}", reqs.len());
+        let first = serde_json::to_string(&reqs[0]).unwrap();
+        let last = serde_json::to_string(&reqs[reqs.len() - 1]).unwrap();
+        assert!(!first.contains("补充指令XYZ"), "第一次请求不该含补充");
+        assert!(last.contains("补充指令XYZ"), "中途补充未注入后续上下文");
+        assert!(last.contains("用户中途补充"), "缺少中途补充标注");
+        drop(reqs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_followup_integrates_finished_result() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_followup_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let mock = start_mock_sse(vec![serde_json::json!({"text": "整合：/tmp 有 3 个文件"})]).await;
+        let cfg = test_cfg(&dir, mock.port);
+        let session = format!("test:followup:{}", std::process::id());
+        let id = crate::subagents::register(&session, "统计 /tmp 文件数");
+        crate::subagents::finish(&id, Ok("/tmp 有 3 个文件".into()));
+        let exec = crate::exec::SessionExec::new();
+        let r = crate::run_subagent_followup(&session, &cfg, &exec).await;
+        let text = r.expect("应返回整合回复");
+        assert!(text.contains("整合"), "回复未整合: {text}");
+        let reqs = mock.reqs.lock().unwrap();
+        let body = serde_json::to_string(&reqs[reqs.len() - 1]).unwrap();
+        assert!(body.contains("子代理 sub-"), "请求里缺子代理结果标记");
+        assert!(body.contains("/tmp 有 3 个文件"), "请求里缺子代理结果正文");
+        drop(reqs);
+        // 没有已完成的子代理 → None
+        assert!(crate::run_subagent_followup(&session, &cfg, &exec).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_builtin_tools_safe() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_subbuiltin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("skills/demo.md"), "---\ndescription: 演示技能\n---\n正文内容").unwrap();
+        let cfg = test_cfg(&dir, 1);
+        let store = crate::store::Store::open(&cfg.db_path()).unwrap();
+        let reg = crate::tools::ToolRegistry::discover(&cfg.tools_dir()).unwrap();
+        let outbox = std::sync::Mutex::new(Vec::new());
+        let bg = std::sync::Mutex::new(Vec::new());
+        let ag = crate::agents::Agent {
+            cfg: &cfg,
+            store: &store,
+            tools: &reg,
+            outbox: &outbox,
+            bg_jobs: &bg,
+            approve: None,
+        };
+        let l = ag.builtin_safe("skills_list", "{}").unwrap();
+        assert!(l.contains("demo — 演示技能"), "{l}");
+        let v = ag.builtin_safe("skill_view", r#"{"name":"demo"}"#).unwrap();
+        assert!(v.contains("正文内容"));
+        std::fs::create_dir_all(dir.join("skills/demo/references")).unwrap();
+        std::fs::write(dir.join("skills/demo/references/a.md"), "参考A").unwrap();
+        let f = ag
+            .builtin_safe("skill_view", r#"{"name":"demo","file_path":"references/a.md"}"#)
+            .unwrap();
+        assert!(f.contains("参考A"), "{f}");
+        let r = ag
+            .builtin_safe("remember", r#"{"content":"子代理记住的事","store":"memory"}"#)
+            .unwrap();
+        assert!(r.contains("已记住"), "{r}");
+        store.add_message("s1", "user", "查找暗号：蓝鲸计划").unwrap();
+        let h = ag.builtin_safe("search_history", r#"{"query":"蓝鲸计划"}"#).unwrap();
+        assert!(h.contains("[s1]") && h.contains("蓝鲸计划"), "{h}");
+        // 通道类内置（发消息/提问）对子代理不可用 → None
+        assert!(ag.builtin_safe("send_media", "{}").is_none());
+        assert!(ag.builtin_safe("ask_user", "{}").is_none());
+        assert!(ag.builtin_safe("terminal", "{}").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_manage_list_and_kill() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_bgm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let cfg = test_cfg(&dir, 1);
+        let store = crate::store::Store::open(&cfg.db_path()).unwrap();
+        // 起一个 setsid 的长任务（模拟 terminal background）
+        let child = std::process::Command::new("setsid")
+            .args(["sleep", "30077"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i64;
+        let rc = dir.join("x.rc").to_string_lossy().to_string();
+        let log = dir.join("x.log").to_string_lossy().to_string();
+        let id = store.bg_add("qq:c2c:u1", "sleep 30077", pid, &log, &rc, 1).unwrap();
+        // 别的会话看不到
+        assert!(crate::agents::bg_manage_op(&store, "qq:c2c:u2", r#"{"op":"list"}"#)
+            .contains("没有后台任务"));
+        let l = crate::agents::bg_manage_op(&store, "qq:c2c:u1", r#"{"op":"list"}"#);
+        assert!(l.contains(&format!("[{id}]")) && l.contains("运行中"), "{l}");
+        // 跨会话 kill 拒绝
+        assert!(crate::agents::bg_manage_op(
+            &store,
+            "qq:c2c:u2",
+            &format!(r#"{{"op":"kill","id":{id}}}"#)
+        )
+        .contains("不属于本会话"));
+        // kill 本会话
+        let k = crate::agents::bg_manage_op(
+            &store,
+            "qq:c2c:u1",
+            &format!(r#"{{"op":"kill","id":{id}}}"#),
+        );
+        assert!(k.contains("已终止"), "{k}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let alive = std::process::Command::new("pgrep")
+            .args(["-f", "sleep 30077"])
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false);
+        assert!(!alive, "sleep 30077 应已被杀");
+        assert!(store.bg_get(id).unwrap().is_none());
+        assert_eq!(store.bg_count().unwrap(), 0);
+        // rc 存在 → 状态变已完成
+        let id2 = store.bg_add("qq:c2c:u1", "x", 0, &log, &rc, 1).unwrap();
+        std::fs::write(&rc, "0").unwrap();
+        let l2 = crate::agents::bg_manage_op(&store, "qq:c2c:u1", r#"{"op":"list"}"#);
+        assert!(l2.contains("已完成"), "{l2}");
+        let _ = store.bg_remove(id2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cron_local_output_appends_with_stamp() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_cronlocal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = crate::append_cron_local_output(&dir, 7, "0 8 * * *", "第一次结果").unwrap();
+        assert_eq!(p.file_name().unwrap(), "7.md");
+        crate::append_cron_local_output(&dir, 7, "0 9 * * *", "第二次结果").unwrap();
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert!(body.contains("(0 8 * * *)") && body.contains("第一次结果"), "{body}");
+        assert!(body.contains("(0 9 * * *)") && body.contains("第二次结果"), "{body}");
+        assert_eq!(body.matches("## ").count(), 2, "两次运行应有两个小标题: {body}");
+        // 不同 id 独立成文件
+        let p2 = crate::append_cron_local_output(&dir, 8, "* * * * *", "x").unwrap();
+        assert!(p2.is_file() && p2 != p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,319 @@
+//! 会话级执行调度：
+//! - 同一 session 的任务串行执行（per-session async Mutex），避免连发消息把历史写乱
+//! - 记录每个 session 在跑/排队的任务 AbortHandle，支持「停止」指令中断
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::AbortHandle;
+
+pub struct SessionExec {
+    /// session → [(task_id, abort_handle)]
+    running: Mutex<HashMap<String, Vec<(u64, AbortHandle)>>>,
+    /// session → 串行锁
+    locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    next: AtomicU64,
+}
+
+impl SessionExec {
+    pub fn new() -> Arc<Self> {
+        Arc::new(SessionExec {
+            running: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// 该 session 的串行锁（同一 session 同一把）
+    pub fn lock_for(&self, session: &str) -> Arc<AsyncMutex<()>> {
+        let mut m = self.locks.lock().unwrap();
+        m.entry(session.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    pub fn register(&self, session: &str, id: u64, handle: AbortHandle) {
+        let mut m = self.running.lock().unwrap();
+        m.entry(session.to_string()).or_default().push((id, handle));
+    }
+
+    pub fn unregister(&self, session: &str, id: u64) {
+        let mut m = self.running.lock().unwrap();
+        if let Some(v) = m.get_mut(session) {
+            v.retain(|(tid, _)| *tid != id);
+            if v.is_empty() {
+                m.remove(session);
+            }
+        }
+    }
+
+    /// 中断该 session 所有在跑/排队的任务，返回中断数量
+    pub fn abort_all(&self, session: &str) -> usize {
+        let mut m = self.running.lock().unwrap();
+        match m.remove(session) {
+            Some(v) => {
+                let n = v.len();
+                for (_, h) in v {
+                    h.abort();
+                }
+                n
+            }
+            None => 0,
+        }
+    }
+
+    /// 该 session 在跑/排队的任务数（/agents 用）
+    pub fn count(&self, session: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+}
+
+/// 任务退出（含被 abort）时自动从注册表移除
+pub struct UnregisterGuard {
+    pub exec: Arc<SessionExec>,
+    pub session: String,
+    pub id: u64,
+}
+
+impl Drop for UnregisterGuard {
+    fn drop(&mut self) {
+        self.exec.unregister(&self.session, self.id);
+    }
+}
+
+/// 用户发来的「停止」指令
+pub fn is_stop_command(content: &str) -> bool {
+    matches!(
+        content.trim(),
+        "/stop" | "/cancel" | "停" | "停止" | "停下" | "中断" | "取消"
+    )
+}
+
+/// 内置会话命令：返回 Some(回复文本) 表示已处理、不走模型。
+/// /retry /compress /agents 在 main 通道循环里单独处理（需要异步/执行态）。
+pub fn session_command(
+    content: &str,
+    store: &crate::store::Store,
+    cfg: &crate::config::Config,
+    session: &str,
+) -> Option<String> {
+    let t = content.trim();
+    let lower = t.to_ascii_lowercase();
+    match lower.as_str() {
+        "/new" | "/reset" | "/clear" | "新对话" | "清空对话" | "重新开始" => {
+            Some(match store.clear_session(session) {
+                Ok(n) => format!("✅ 已开启新对话（清空了本会话 {n} 条历史）"),
+                Err(e) => format!("清空会话失败: {e}"),
+            })
+        }
+        "/undo" => Some(match store.pop_last_exchange(session) {
+            Ok(Some(prev)) => {
+                let s: String = prev.chars().take(60).collect();
+                format!("↩️ 已撤销上一轮对话（用户: {s}）")
+            }
+            Ok(None) => "没有可撤销的对话".to_string(),
+            Err(e) => format!("撤销失败: {e}"),
+        }),
+        "/usage" => Some(match store.usage_for_session(session) {
+            Ok((p, c)) => format!("本会话 token 用量: prompt={p} completion={c} 合计={}", p + c),
+            Err(e) => format!("查询失败: {e}"),
+        }),
+        "/status" => {
+            let model = crate::model::effective_model(&cfg.model);
+            let n = store.count_messages(session).unwrap_or(0);
+            let sum = store
+                .summary(session)
+                .ok()
+                .flatten()
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            let has_sum = if sum > 0 {
+                format!("有（{sum} 字）")
+            } else {
+                "无".to_string()
+            };
+            Some(format!(
+                "会话: {session}\n模型: {model}\n消息数: {n}\n历史摘要: {has_sum}"
+            ))
+        }
+        "/skills" => {
+            let names: Vec<String> = crate::skills::index(&cfg.skills_dir())
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            Some(if names.is_empty() {
+                "（还没有技能；可用 skill_manage 创建）".to_string()
+            } else {
+                format!("可用技能 {} 个: {}", names.len(), names.join(", "))
+            })
+        }
+        "/tools" => {
+            let mut names: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(cfg.tools_dir()) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                            if let Some(n) = v["name"].as_str() {
+                                let mut name = n.to_string();
+                                if v["deferred"].as_bool().unwrap_or(false) {
+                                    name.push_str("*");
+                                }
+                                names.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            names.sort();
+            Some(format!(
+                "JSON 工具 {} 个（* = deferred）: {}\n内置: send_media/send_voice/search_history/ask_user/remember/forget_memory/skill_view/skill_manage/cron_manage/delegate_task/tool_search/tool_describe/tool_call",
+                names.len(),
+                names.join(", ")
+            ))
+        }
+        "/help" | "帮助" | "/帮助" => Some(help_text()),
+        _ => None,
+    }
+}
+
+fn help_text() -> String {
+    [
+        "可用指令：",
+        "/new — 清空本会话上下文，开新对话（也认 /reset 新对话）",
+        "/undo — 撤销上一轮对话",
+        "/retry — 重发上一条消息",
+        "/stop — 中断正在执行的任务（也认 停/停止）",
+        "/restart — 重启 lyzbot 服务（也认 /重启）",
+        "/compress — 立即压缩历史为摘要",
+        "/model [名字|reset] — 查看/切换模型",
+        "/usage — 本会话 token 用量",
+        "/status — 会话状态（模型/消息数/摘要）",
+        "/agents — 本会话执行中的任务数",
+        "/skills — 已装技能列表",
+        "/tools — 工具列表",
+        "/help — 显示本帮助",
+        "其他消息直接对话即可；发语音会自动转文字；图片/文件可直接发。",
+    ]
+    .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_commands() {
+        for s in ["/stop", "停", "停止", " 停 ", "中断", "/cancel"] {
+            assert!(is_stop_command(s), "{s}");
+        }
+        for s in ["停一下是什么意思", "hello", ""] {
+            assert!(!is_stop_command(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn lock_per_session() {
+        let ex = SessionExec::new();
+        let a1 = ex.lock_for("s1");
+        let a2 = ex.lock_for("s1");
+        let b = ex.lock_for("s2");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[test]
+    fn register_and_abort() {
+        let ex = SessionExec::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let h = tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await });
+            let id = ex.next_id();
+            ex.register("s1", id, h.abort_handle());
+            assert_eq!(ex.abort_all("s1"), 1);
+            assert_eq!(ex.abort_all("s1"), 0);
+            let _ = h.await; // aborted
+            ex.unregister("s1", id); // no-op
+        });
+    }
+    fn tmp_cfg(tag: &str) -> (crate::config::Config, crate::store::Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lyzbot_exec_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let cfg = crate::config::Config {
+            model: crate::config::ModelCfg {
+                api_base: "http://127.0.0.1:1".into(),
+                api_key: "x".into(),
+                model: "test-model".into(),
+                reasoning_effort: None,
+                web_tools: false,
+                fallback: vec![],
+            },
+            qq: None,
+            wecom: None,
+            db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
+            tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
+            skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),
+            context_budget: None,
+            context_tokens: None,
+            context_window: None,
+            keep_recent: None,
+            memory_budget: None,
+            user_budget: None,
+            owners: vec![],
+            max_steps: None,
+            mcp_servers: vec![],
+        };
+        let st = crate::store::Store::open(&cfg.db_path()).unwrap();
+        (cfg, st, dir)
+    }
+
+    #[test]
+    fn session_commands_slash_set() {
+        let (cfg, st, dir) = tmp_cfg("cmds");
+        let s = "sess-test";
+        // 非命令 → None（交给模型）
+        assert!(session_command("hello", &st, &cfg, s).is_none());
+        // /help 列出全部命令
+        let h = session_command("/help", &st, &cfg, s).unwrap();
+        for k in ["/new", "/undo", "/retry", "/stop", "/compress", "/model", "/usage", "/status", "/agents", "/skills", "/tools"] {
+            assert!(h.contains(k), "help 缺少 {k}");
+        }
+        // 空会话
+        assert!(session_command("/status", &st, &cfg, s).unwrap().contains("test-model"));
+        assert!(session_command("/usage", &st, &cfg, s).unwrap().contains("合计=0"));
+        assert!(session_command("/undo", &st, &cfg, s).unwrap().contains("没有可撤销"));
+        // 两轮对话 → /undo 撤一轮，/usage 统计
+        st.add_message(s, "user", "q1").unwrap();
+        st.add_message(s, "assistant", "a1").unwrap();
+        st.add_message(s, "user", "q2").unwrap();
+        st.add_message(s, "assistant", "a2").unwrap();
+        st.add_usage(s, 10, 5).unwrap();
+        assert!(session_command("/undo", &st, &cfg, s).unwrap().contains("q2"));
+        assert_eq!(st.count_messages(s).unwrap(), 2);
+        let u = session_command("/usage", &st, &cfg, s).unwrap();
+        assert!(u.contains("prompt=10") && u.contains("合计=15"), "usage={u}");
+        // /skills /tools 空目录也有输出
+        assert!(session_command("/skills", &st, &cfg, s).unwrap().contains("skill_manage"));
+        let t = session_command("/tools", &st, &cfg, s).unwrap();
+        assert!(t.contains("JSON 工具") && t.contains("内置"));
+        // 中文别名 + /reset 清空
+        assert!(session_command("/reset", &st, &cfg, s).unwrap().contains("清空"));
+        assert_eq!(st.count_messages(s).unwrap(), 0);
+        assert!(session_command("新对话", &st, &cfg, s).unwrap().contains("清空"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+}

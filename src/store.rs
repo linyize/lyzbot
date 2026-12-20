@@ -1,0 +1,707 @@
+use anyhow::Result;
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS messages (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session    TEXT NOT NULL,
+                role       TEXT NOT NULL,
+                content    TEXT NOT NULL,
+                ts         INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session, id);
+
+            CREATE TABLE IF NOT EXISTS memories (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL,
+                ts      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS summaries (
+                session  TEXT PRIMARY KEY,
+                text     TEXT NOT NULL,
+                upto_id  INTEGER NOT NULL,
+                ts       INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cron (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                cron    TEXT NOT NULL,
+                prompt  TEXT NOT NULL,
+                target  TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                script  TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS approve_allow (
+                tool    TEXT PRIMARY KEY,
+                ts      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_ctx (
+                session TEXT PRIMARY KEY,
+                prompt_tokens INTEGER NOT NULL,
+                ts INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS usage (
+                day        TEXT NOT NULL,
+                session    TEXT NOT NULL,
+                prompt     INTEGER NOT NULL DEFAULT 0,
+                completion INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(day, session)
+            );
+            CREATE TABLE IF NOT EXISTS bg_jobs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session    TEXT NOT NULL,
+                cmd        TEXT NOT NULL,
+                pid        INTEGER NOT NULL DEFAULT 0,
+                log        TEXT NOT NULL,
+                rc         TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            "#,
+        )?;
+        // 旧库迁移：cron 表补 last_run 列（已存在则忽略错误）
+        let _ = conn.execute("ALTER TABLE cron ADD COLUMN last_run INTEGER NOT NULL DEFAULT 0", []);
+        // 旧库迁移：cron 表补 script 列（可选：定时先跑 <data_dir>/scripts/<name>，stdout 拼进 prompt）
+        let _ = conn.execute("ALTER TABLE cron ADD COLUMN script TEXT NOT NULL DEFAULT ''", []);
+        // 旧库迁移：memories 表补 store 列（memory=助手笔记 / user=用户画像；已存在则忽略错误）
+        let _ = conn.execute(
+            "ALTER TABLE memories ADD COLUMN store TEXT NOT NULL DEFAULT 'memory'",
+            [],
+        );
+        Ok(Store { conn: Mutex::new(conn) })
+    }
+
+    pub fn add_message(&self, session: &str, role: &str, content: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO messages(session, role, content, ts) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![session, role, content, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 最近 N 条（按时间正序返回）
+    #[allow(dead_code)]
+    pub fn history(&self, session: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT role, content FROM messages WHERE session=?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(rusqlite::params![session, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows.into_iter().rev().collect())
+    }
+
+    pub fn add_memory(&self, content: &str, store: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO memories(content, ts, store) VALUES (?1, ?2, ?3)",
+            rusqlite::params![content, now(), store],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// 某 store 下的全部记忆内容（按 id）
+    pub fn memories(&self, store: &str) -> Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT content FROM memories WHERE store=?1 ORDER BY id")?;
+        let rows: Vec<String> = stmt
+            .query_map([store], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// 某 store 下的 (id, 内容)
+    pub fn memories_with_ids(&self, store: &str) -> Result<Vec<(i64, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT id, content FROM memories WHERE store=?1 ORDER BY id")?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([store], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// 全部记忆 (id, 内容, store)（CLI 查看用）
+    pub fn memories_all(&self) -> Result<Vec<(i64, String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT id, content, store FROM memories ORDER BY id")?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// 改一条记忆的内容（replace_memory 用）；返回原内容（不存在返回 None）
+    pub fn update_memory_content(&self, id: i64, content: &str) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let old: Option<String> = c
+            .query_row("SELECT content FROM memories WHERE id=?1", [id], |r| r.get(0))
+            .ok();
+        if old.is_some() {
+            c.execute(
+                "UPDATE memories SET content=?1 WHERE id=?2",
+                rusqlite::params![content, id],
+            )?;
+        }
+        Ok(old)
+    }
+
+    /// 挪一条记忆到另一个 store；返回 (原内容, 原store)（不存在返回 None）
+    pub fn move_memory_store(&self, id: i64, store: &str) -> Result<Option<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let old: Option<(String, String)> = c
+            .query_row("SELECT content, store FROM memories WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        if old.is_some() {
+            c.execute(
+                "UPDATE memories SET store=?1 WHERE id=?2",
+                rusqlite::params![store, id],
+            )?;
+        }
+        Ok(old)
+    }
+
+    /// 按 id 删一条记忆，返回被删内容（不存在返回 None）
+    pub fn delete_memory_id(&self, id: i64) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let content: Option<String> = c
+            .query_row("SELECT content FROM memories WHERE id=?1", [id], |r| r.get(0))
+            .ok();
+        if content.is_some() {
+            c.execute("DELETE FROM memories WHERE id=?1", [id])?;
+        }
+        Ok(content)
+    }
+
+    /// 按子串删记忆（content 包含 frag）；store=None 搜全部 store。返回被删的 (id, content)
+    pub fn delete_memories_like(
+        &self,
+        store: Option<&str>,
+        frag: &str,
+    ) -> Result<Vec<(i64, String)>> {
+        let c = self.conn.lock().unwrap();
+        let rows: Vec<(i64, String)> = match store {
+            Some(s) => {
+                let mut stmt = c.prepare(
+                    "SELECT id, content FROM memories WHERE store=?1 AND instr(content, ?2) > 0",
+                )?;
+                let v: Vec<(i64, String)> = stmt
+                    .query_map(rusqlite::params![s, frag], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                v
+            }
+            None => {
+                let mut stmt =
+                    c.prepare("SELECT id, content FROM memories WHERE instr(content, ?1) > 0")?;
+                let v: Vec<(i64, String)> = stmt
+                    .query_map([frag], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                v
+            }
+        };
+        for (id, _) in &rows {
+            c.execute("DELETE FROM memories WHERE id=?1", [id])?;
+        }
+        Ok(rows)
+    }
+
+    // ---------- 上下文压缩支持 ----------
+
+    /// 某 session 在 after_id 之后的消息（含 id），按时间正序
+    pub fn history_since(
+        &self,
+        session: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, role, content FROM messages WHERE session=?1 AND id>?2 \
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(rusqlite::params![session, after_id, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows.into_iter().rev().collect())
+    }
+
+    pub fn summary(&self, session: &str) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT text FROM summaries WHERE session=?1")?;
+        let row = stmt
+            .query_row(rusqlite::params![session], |r| r.get::<_, String>(0))
+            .ok();
+        Ok(row)
+    }
+
+    pub fn summary_upto(&self, session: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT upto_id FROM summaries WHERE session=?1")?;
+        let v: i64 = stmt
+            .query_row(rusqlite::params![session], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(v)
+    }
+
+    pub fn set_summary(&self, session: &str, text: &str, upto_id: i64) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO summaries(session, text, upto_id, ts) VALUES (?1,?2,?3,?4) \
+             ON CONFLICT(session) DO UPDATE SET text=?2, upto_id=?3, ts=?4",
+            rusqlite::params![session, text, upto_id, now()],
+        )?;
+        Ok(())
+    }
+
+    // ---------- 审批「始终允许」白名单 ----------
+
+    pub fn approve_allow_add(&self, tool: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO approve_allow(tool, ts) VALUES (?1, ?2)",
+            rusqlite::params![tool, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn approve_allow_remove(&self, tool: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM approve_allow WHERE tool=?1", [tool])? > 0)
+    }
+
+    pub fn approve_allow_list(&self) -> Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT tool FROM approve_allow ORDER BY tool")?;
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn approve_is_allowed(&self, tool: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM approve_allow WHERE tool=?1",
+                [tool],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(n > 0)
+    }
+
+    // ---------- 定时任务（cron） ----------
+
+    pub fn cron_add(&self, expr: &str, prompt: &str, target: &str, script: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO cron(cron, prompt, target, enabled, last_run, script) VALUES (?1,?2,?3,1,0,?4)",
+            rusqlite::params![expr, prompt, target, script],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn cron_list(&self) -> Result<Vec<CronRow>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt =
+            c.prepare("SELECT id, cron, prompt, target, enabled, last_run, script FROM cron ORDER BY id")?;
+        let rows: Vec<CronRow> = stmt
+            .query_map([], |r| {
+                Ok(CronRow {
+                    id: r.get(0)?,
+                    cron: r.get(1)?,
+                    prompt: r.get(2)?,
+                    target: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    last_run: r.get(5)?,
+                    script: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn cron_remove(&self, id: i64) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM cron WHERE id=?1", [id])? > 0)
+    }
+
+    pub fn cron_set_enabled(&self, id: i64, enabled: bool) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute(
+            "UPDATE cron SET enabled=?2 WHERE id=?1",
+            rusqlite::params![id, enabled as i64],
+        )? > 0)
+    }
+
+    /// 取出该分钟到点、启用中、目标前缀匹配、且本分钟还没跑过的任务
+    pub fn cron_due(
+        &self,
+        minute_key: i64,
+        target_prefix: &str,
+        matcher: impl Fn(&str) -> bool,
+    ) -> Result<Vec<CronRow>> {
+        Ok(self
+            .cron_list()?
+            .into_iter()
+            .filter(|r| {
+                r.enabled
+                    && r.target.starts_with(target_prefix)
+                    && r.last_run != minute_key
+                    && matcher(&r.cron)
+            })
+            .collect())
+    }
+
+    pub fn cron_mark_run(&self, id: i64, minute_key: i64) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE cron SET last_run=?2 WHERE id=?1",
+            rusqlite::params![id, minute_key],
+        )?;
+        Ok(())
+    }
+
+    /// 清空某 session 的对话历史与摘要，返回清掉的 message 条数
+    pub fn clear_session(&self, session: &str) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM messages WHERE session=?1", [session])?;
+        c.execute("DELETE FROM summaries WHERE session=?1", [session])?;
+        Ok(n)
+    }
+
+    /// 搜索历史消息（子串匹配，按时间倒序）。session=None 表示全部会话。
+    pub fn search_messages(
+        &self,
+        session: Option<&str>,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let pattern = format!("%{q}%");
+        let rows: Vec<(String, String, String, i64)> = match session {
+            Some(s) => {
+                let mut stmt = c.prepare(
+                    "SELECT session, role, content, ts FROM messages \
+                     WHERE session=?1 AND content LIKE ?2 ORDER BY id DESC LIMIT ?3",
+                )?;
+                let it = stmt.query_map(rusqlite::params![s, pattern, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                it.collect::<std::result::Result<_, _>>()?
+            }
+            None => {
+                let mut stmt = c.prepare(
+                    "SELECT session, role, content, ts FROM messages \
+                     WHERE content LIKE ?1 ORDER BY id DESC LIMIT ?2",
+                )?;
+                let it = stmt.query_map(rusqlite::params![pattern, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                it.collect::<std::result::Result<_, _>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    // ---------- token 用量统计 ----------
+
+    /// 累计一次模型调用的 usage（按天+会话汇总）
+    pub fn add_usage(&self, session: &str, prompt: u64, completion: u64) -> Result<()> {
+        let day = today();
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO usage(day, session, prompt, completion) VALUES (?1,?2,?3,?4) \
+             ON CONFLICT(day, session) DO UPDATE SET prompt=prompt+?3, completion=completion+?4",
+            rusqlite::params![day, session, prompt as i64, completion as i64],
+        )?;
+        Ok(())
+    }
+
+    /// 记录本会话上一次 API 调用的 prompt_tokens（上下文实际占用量；压缩判定用）
+    pub fn set_prompt_tokens(&self, session: &str, n: usize) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO session_ctx(session, prompt_tokens, ts) VALUES (?1,?2,?3) \
+             ON CONFLICT(session) DO UPDATE SET prompt_tokens=?2, ts=?3",
+            rusqlite::params![session, n as i64, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 上一次 API 调用的 prompt_tokens（没有记录=0）
+    pub fn prompt_tokens(&self, session: &str) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let n: Option<i64> = c
+            .query_row(
+                "SELECT prompt_tokens FROM session_ctx WHERE session=?1",
+                rusqlite::params![session],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(n.unwrap_or(0).max(0) as usize)
+    }
+
+    /// 用量明细（day, session, prompt, completion），按天倒序
+    pub fn usage_rows(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT day, session, prompt, completion FROM usage ORDER BY day DESC, session",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// 会话列表：(session, 消息数, 最后时间)
+    pub fn session_list(&self) -> Result<Vec<(String, i64, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT session, COUNT(*), MAX(ts) FROM messages GROUP BY session ORDER BY MAX(ts) DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// 撤掉最后一轮：最新的 assistant（或孤立 user）连同其前一条 user 一起删。返回被撤的 user 文本
+    pub fn pop_last_exchange(&self, session: &str) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, role, content FROM messages WHERE session=?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut to_del: Vec<i64> = Vec::new();
+        let mut last_user: Option<String> = None;
+        for (id, role, content) in rows {
+            to_del.push(id);
+            if role == "user" {
+                last_user = Some(content);
+                break;
+            }
+        }
+        let Some(prev) = last_user else {
+            return Ok(None);
+        };
+        for id in to_del {
+            c.execute("DELETE FROM messages WHERE id=?1", [id])?;
+        }
+        Ok(Some(prev))
+    }
+
+    /// 某会话消息条数
+    pub fn count_messages(&self, session: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session=?1",
+            [session],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// 某会话累计 token 用量：(prompt, completion)
+    pub fn usage_for_session(&self, session: &str) -> Result<(i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        let (p, k): (i64, i64) = c.query_row(
+            "SELECT COALESCE(SUM(prompt),0), COALESCE(SUM(completion),0) FROM usage WHERE session=?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((p, k))
+    }
+}
+
+/// 今天的日期 YYYY-MM-DD（用 date 命令拿本地时区）
+fn today() -> String {
+    std::process::Command::new("date")
+        .arg("+%Y-%m-%d")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("d{}", now() / 86400))
+}
+
+#[derive(Debug, Clone)]
+pub struct CronRow {
+    pub id: i64,
+    pub cron: String,
+    pub prompt: String,
+    pub target: String,
+    pub enabled: bool,
+    pub last_run: i64,
+    /// 可选：<data_dir>/scripts/ 下的脚本相对名；触发时先跑它，stdout 拼进 prompt
+    pub script: String,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+
+/// 持久化的后台任务登记（terminal background=true；服务重启后可恢复追踪）
+#[derive(Debug, Clone)]
+pub struct BgRow {
+    pub id: i64,
+    pub session: String,
+    pub cmd: String,
+    pub pid: i64,
+    pub log: String,
+    pub rc: String,
+    pub created_at: i64,
+}
+
+impl Store {
+    pub fn bg_add(
+        &self,
+        session: &str,
+        cmd: &str,
+        pid: i64,
+        log: &str,
+        rc: &str,
+        created_at: i64,
+    ) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO bg_jobs (session, cmd, pid, log, rc, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![session, cmd, pid, log, rc, created_at],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    fn bg_rows(q: &str, arg: &str, conn: &rusqlite::Connection) -> Result<Vec<BgRow>> {
+        let mut st = conn.prepare(q)?;
+        let rows = st
+            .query_map(rusqlite::params![arg], |r| {
+                Ok(BgRow {
+                    id: r.get(0)?,
+                    session: r.get(1)?,
+                    cmd: r.get(2)?,
+                    pid: r.get(3)?,
+                    log: r.get(4)?,
+                    rc: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 按 session 前缀列（"qq:" / "wecom:" / "" = 全部）
+    pub fn bg_list_prefix(&self, prefix: &str) -> Result<Vec<BgRow>> {
+        let c = self.conn.lock().unwrap();
+        Self::bg_rows(
+            "SELECT id, session, cmd, pid, log, rc, created_at FROM bg_jobs WHERE session LIKE ?1 || '%' ORDER BY id",
+            prefix,
+            &c,
+        )
+    }
+
+    /// 按 session 精确列（bg_manage list 用）
+    pub fn bg_list_session(&self, session: &str) -> Result<Vec<BgRow>> {
+        let c = self.conn.lock().unwrap();
+        Self::bg_rows(
+            "SELECT id, session, cmd, pid, log, rc, created_at FROM bg_jobs WHERE session = ?1 ORDER BY id",
+            session,
+            &c,
+        )
+    }
+
+    pub fn bg_get(&self, id: i64) -> Result<Option<BgRow>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, session, cmd, pid, log, rc, created_at FROM bg_jobs WHERE id = ?1",
+        )?;
+        let mut it = st.query_map(rusqlite::params![id], |r| {
+            Ok(BgRow {
+                id: r.get(0)?,
+                session: r.get(1)?,
+                cmd: r.get(2)?,
+                pid: r.get(3)?,
+                log: r.get(4)?,
+                rc: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(it.next().transpose()?)
+    }
+
+    pub fn bg_remove(&self, id: i64) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM bg_jobs WHERE id = ?1", rusqlite::params![id])? > 0)
+    }
+
+    #[cfg(test)]
+    pub fn bg_count(&self) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row("SELECT COUNT(*) FROM bg_jobs", [], |r| r.get(0))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let p = std::env::temp_dir().join(format!("lyzbot_store_test_{tag}_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        (Store::open(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn pop_last_exchange_and_usage() {
+        let (st, p) = tmp_store("pop");
+        st.add_message("s1", "user", "问题一").unwrap();
+        st.add_message("s1", "assistant", "答案一").unwrap();
+        st.add_message("s1", "user", "问题二").unwrap();
+        st.add_message("s1", "assistant", "答案二").unwrap();
+        let prev = st.pop_last_exchange("s1").unwrap();
+        assert_eq!(prev.as_deref(), Some("问题二"));
+        assert_eq!(st.count_messages("s1").unwrap(), 2);
+        // 再撤一轮
+        let prev2 = st.pop_last_exchange("s1").unwrap();
+        assert_eq!(prev2.as_deref(), Some("问题一"));
+        assert_eq!(st.count_messages("s1").unwrap(), 0);
+        // 空会话
+        assert_eq!(st.pop_last_exchange("s1").unwrap(), None);
+        // usage
+        st.add_usage("s1", 100, 20).unwrap();
+        st.add_usage("s1", 50, 5).unwrap();
+        st.add_usage("s2", 7, 3).unwrap();
+        assert_eq!(st.usage_for_session("s1").unwrap(), (150, 25));
+        assert_eq!(st.usage_for_session("s2").unwrap(), (7, 3));
+        let _ = std::fs::remove_file(&p);
+    }
+}

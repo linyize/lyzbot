@@ -1,0 +1,23 @@
+# build artifacts
+/target/
+
+# local venvs (browser/ASR tooling, not part of源码)
+/.venv-asr/
+/.venv-browser/
+
+# python
+__pycache__/
+*.pyc
+
+# misc
+*.bak
+*.log
+
+# runtime symlink
+/memories
+
+# internal docs (not public)
+/docs/compare-4-harnesses.html
+/docs/compare-4-harnesses_mobile.png
+/docs/whitepaper-lyzbot.md
+/docs/qq-chunked-ref/

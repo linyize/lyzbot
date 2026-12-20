@@ -1,0 +1,6 @@
+{
+  "name": "echo",
+  "description": "示例工具：回显输入参数",
+  "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
+  "command": ["python3", "/path/to/lyzbot/examples/echo_tool.py"]
+}
