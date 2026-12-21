@@ -105,6 +105,10 @@ impl<'a> Agent<'a> {
         }
 
         let mut schemas = self.tools.schemas();
+        // 服务端已下发 deepseek_web_search / deepseek_read_url 时，本地 web_search 与其同源
+        // （web_search.py 调的也是 DeepSeek /v1/tools/search），不再重复下发，避免模型面对两套搜索工具混淆；
+        // web_fetch 保留（多了直连 HTTP / Playwright 渲染降级，服务端 read_url 做不到）
+        dedupe_web_tools(&mut schemas, self.cfg.model.web_tools);
         schemas.push(builtin_send_media_schema());
         schemas.push(builtin_send_voice_schema());
         schemas.push(builtin_search_history_schema());
@@ -1527,6 +1531,7 @@ impl<'a> Agent<'a> {
             ),
         ];
         let mut schemas = self.tools.schemas_all();
+        dedupe_web_tools(&mut schemas, self.cfg.model.web_tools);
         schemas.push(builtin_skills_list_schema());
         schemas.push(builtin_skill_view_schema());
         schemas.push(builtin_remember_schema());
@@ -2103,6 +2108,19 @@ fn run_hooks_in_ctx(
         }
     }
     out
+}
+
+/// 服务端联网工具（deepseek_web_search/deepseek_read_url）开启时，从 schema 列表移除本地 web_search
+/// （同源工具重复下发会让模型混淆工具清单）；web_fetch 保留。
+fn dedupe_web_tools(schemas: &mut Vec<serde_json::Value>, web_tools: bool) {
+    if web_tools {
+        schemas.retain(|s| {
+            s.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                != Some("web_search")
+        });
+    }
 }
 
 /// 读 <data_dir>/<file> 提示词覆盖文件（非空才生效；供 system_prompt.md / subagent_prompt.md / summary_prompt.md 用）
@@ -2921,6 +2939,25 @@ elif "ALLOWME" in cmd:
         assert_eq!(est_tokens("你好"), 2); // 2*0.75=1.5 → ceil 2
         assert_eq!(est_tokens("hello world 你好"), 5); // 12/4=3 + 1.5 = 4.5 → ceil 5
         assert_eq!(est_tokens(" "), 1); // 非空至少 1
+    }
+
+    #[test]
+    fn dedupe_web_tools_only_when_server_tools_on() {
+        let mk = |names: &[&str]| -> Vec<serde_json::Value> {
+            names
+                .iter()
+                .map(|n| serde_json::json!({"type": "function", "function": {"name": n, "parameters": {}}}))
+                .collect()
+        };
+        // web_tools=true → 去掉本地 web_search，其余保留
+        let mut v = mk(&["web_search", "web_fetch", "terminal"]);
+        dedupe_web_tools(&mut v, true);
+        let names: Vec<&str> = v.iter().map(|s| s["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["web_fetch", "terminal"]);
+        // web_tools=false → 原样保留本地 web_search
+        let mut v2 = mk(&["web_search", "terminal"]);
+        dedupe_web_tools(&mut v2, false);
+        assert_eq!(v2.len(), 2);
     }
 
 }
