@@ -20,7 +20,8 @@ done
 echo "== [4/5] tests/e2e.sh"
 bash tests/e2e.sh
 
-echo "== [5/5] tests/smoke_tools.py"
+echo "== [5/5] tests/smoke_tools.py + tests/verify_cluster_tool.py"
 python3 tests/smoke_tools.py
+python3 tests/verify_cluster_tool.py
 
 echo "✅ ci.sh 全部通过 ($(($(date +%s)-T0))s)"

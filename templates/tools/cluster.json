@@ -1,0 +1,33 @@
+{
+  "name": "cluster",
+  "description": "只读查看 lyzbot 组网（多服务器）：经本机 dashboard 的联机代理操作本机/其它节点（node 为链：空=本机，b=邻居，b:c=经 b 到 c）。action=nodes 列出全网节点树，check 巡检各节点可达性，status/sessions/messages/usage/cron/memory/subagents/logs/skills/tools 查数据，get 按只读路径取原始 JSON。自动读 <data_dir>/dashboard_token 鉴权（只读，不能写）；dashboard 没跑会提示先启动 `lyzbot dashboard`/`lyzbot serve`。加节点请改 <data_dir>/nodes.toml 后重启 dashboard。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["nodes", "check", "status", "sessions", "messages", "usage", "cron", "memory", "subagents", "logs", "skills", "tools", "get"],
+        "description": "动作：nodes=节点树；check=全节点可达性巡检；其余=查某个节点（或本机）的只读数据"
+      },
+      "node": {
+        "type": "string",
+        "description": "节点链：留空/local=本机；b=直连邻居名；b:c=经 b 到 c（最多 3 跳）。节点名在 <data_dir>/nodes.toml 登记"
+      },
+      "session": {
+        "type": "string",
+        "description": "action=messages 必填：会话 key（先 action=sessions 看），如 qq:c2c:XXXX，会自动 URL 编码"
+      },
+      "limit": {"type": "integer", "description": "messages 用：取多少条（默认服务端 100）"},
+      "offset": {"type": "integer", "description": "messages 用：跳过多少条（分页）"},
+      "days": {"type": "integer", "description": "usage 用：最近多少天（默认 30）"},
+      "unit": {"type": "string", "enum": ["qq", "wecom", "weixin"], "description": "logs 用：通道（默认 wecom）"},
+      "lines": {"type": "integer", "description": "logs 用：取最后多少行（默认 120）"},
+      "profile": {"type": "string", "description": "可选：节点上要看的 profile（该节点需开了 --all）"},
+      "path": {"type": "string", "description": "action=get 用：/api/... 只读路径（status|sessions|usage|cron|memory|subagents|profiles|nodes|logs|skills|tools 或 /api/sessions/<key>/messages）"},
+      "url": {"type": "string", "description": "本机 dashboard 地址，默认 http://127.0.0.1:8787（或环境变量 LYZBOT_DASHBOARD_URL）"}
+    },
+    "required": ["action"]
+  },
+  "command": ["{PYTHON}", "{LYZBOT_TOOLS}/cluster.py"],
+  "needs_approval": false
+}

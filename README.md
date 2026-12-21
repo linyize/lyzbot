@@ -33,7 +33,7 @@
 - **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）
 - **hooks** 挂载点：`before_prompt` / `after_tool` / `before_compact` / `before_model` / `approve`
 - **插件包**（`plugins/<name>/{tools,hooks,skills,prompts}`）、**多 profile**（`--profile` / `LYZBOT_PROFILE`，数据按通道隔离）
-- 随包工具模板：terminal / read_file / write_text_file / patch_file / search_files / find_files / execute_code / web_search / web_fetch / vision_analyze / voice_asr / browser(Playwright) / parse_doc(PDF/Office) / ssh_exec(远端命令，机器白名单) / send_media / send_voice
+- 随包工具模板：terminal / read_file / write_text_file / patch_file / search_files / find_files / execute_code / web_search / web_fetch / vision_analyze / voice_asr / browser(Playwright) / parse_doc(PDF/Office) / ssh_exec(远端命令，机器白名单) / cluster(只读组网：多节点 status/sessions/cron/…，多跳 node=b:c，无需审批) / send_media / send_voice
 - 运维：`doctor` 体检（含 macOS/Linux 服务段）、`optimize` 数据库维护、`service`（macOS LaunchAgent / Linux systemd --user install/status/logs/uninstall）、`status`（一览）、`pause`/`resume`（紧急暂停）、`scripts/` 附 `server_check.py`（ssh 只读巡检）与 `backup.py`（打包备份，保留最近 8 份）
 
 ## 快速开始
