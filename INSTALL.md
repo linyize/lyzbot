@@ -142,6 +142,9 @@ chunk_delay_ms = 300                               # 分片发送间隔（0 = �
 chunked_upload_threshold_mb = 5                    # 超过多少 MB 走分片上传（≤直传 base64）
 upload_part_retry_timeout_seconds = 120            # 分片 finish 重试窗口（Hermes FILE_UPLOAD_TIMEOUT 同款）
 reconnect_backoff_seconds = 3                      # WS 断线重连等待
+typing_enabled = true                              # 单聊处理耗时消息时显示「对方正在输入…」（input_notify，仅 C2C）
+typing_seconds = 60                                # 打字提示显示时长秒（到点自动消失）
+typing_debounce_seconds = 50                       # 打字提示重发间隔秒（过期前续上）
 ```
 > 说明：Hermes qqbot 的 `dm_policy`/`group_policy`/`allow_from` 在 lyzbot 由顶层 `owners` 承担；`markdown_support` 不适用（lyzbot 文本回复走 msg_type=0 纯文本，按钮/提问才用 markdown msg_type=2）；`stt`（语音转写）lyzbot 未实现（QQ 服务端 `asr_refer_text` 自带转写文本直接用）。
 

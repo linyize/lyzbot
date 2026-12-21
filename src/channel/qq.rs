@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,6 +56,12 @@ pub struct QqClient {
     http: reqwest::Client,
     token: StdMutex<(String, i64)>,
     seq: AtomicU64,
+    /// 打字提示：C2C openid → 最近一条入站 msg_id（input_notify 是回复型消息，必须带 msg_id）
+    typing_msg: StdMutex<HashMap<String, String>>,
+    /// 打字提示最近发送时刻（debounce，默认 50s 才重发）
+    typing_sent: StdMutex<HashMap<String, std::time::Instant>>,
+    /// 正在处理中的 C2C 用户（后台刷新任务每 debounce 秒续发；回复时移出）
+    typing_active: StdMutex<HashSet<String>>,
 }
 
 impl QqClient {
@@ -64,6 +71,9 @@ impl QqClient {
             http: reqwest::Client::new(),
             token: StdMutex::new((String::new(), 0)),
             seq: AtomicU64::new(1),
+            typing_msg: StdMutex::new(HashMap::new()),
+            typing_sent: StdMutex::new(HashMap::new()),
+            typing_active: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -96,6 +106,7 @@ impl QqClient {
     }
 
     pub async fn send(&self, target: &Target, msg_id: &str, content: &str) -> Result<()> {
+        self.typing_end(target);
         let token = self.access_token().await?;
         let url = match target {
             Target::C2c(openid) => format!("{}/v2/users/{openid}/messages", self.cfg.api_base()),
@@ -133,10 +144,92 @@ impl QqClient {
         Ok(())
     }
 
+    /// 给单聊用户发 QQ「对方正在输入…」提示（msg_type=6 input_notify，仅 C2C，需最近入站 msg_id）。
+    /// input_second=60 秒后自动消失，debounce 50s 内不重复发（Hermes qqbot 同款参数）。
+    pub async fn send_typing(&self, openid: &str) {
+        if !self.cfg.typing_enabled() {
+            return;
+        }
+        let msg_id = match self.typing_msg.lock().unwrap().get(openid).cloned() {
+            Some(m) if !m.is_empty() => m,
+            _ => return,
+        };
+        {
+            let sent = self.typing_sent.lock().unwrap();
+            if let Some(at) = sent.get(openid) {
+                if at.elapsed().as_secs_f64() < self.cfg.typing_debounce_seconds() {
+                    return;
+                }
+            }
+        }
+        let token = match self.access_token().await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::debug!("QQ typing 取 token 失败: {e:#}");
+                return;
+            }
+        };
+        let url = format!("{}/v2/users/{openid}/messages", self.cfg.api_base());
+        let body = json!({
+            "msg_type": 6,
+            "msg_id": msg_id,
+            "input_notify": { "input_type": 1, "input_second": self.cfg.typing_seconds() },
+            "msg_seq": self.seq.fetch_add(1, Ordering::SeqCst),
+        });
+        match self
+            .http
+            .post(&url)
+            .header("Authorization", format!("QQBot {token}"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                self.typing_sent
+                    .lock()
+                    .unwrap()
+                    .insert(openid.to_string(), std::time::Instant::now());
+                tracing::debug!("QQ 已发打字提示: {openid}");
+            }
+            Ok(r) => {
+                let st = r.status();
+                let txt = r.text().await.unwrap_or_default();
+                tracing::debug!("QQ 打字提示失败 {st}: {}", txt.chars().take(200).collect::<String>());
+            }
+            Err(e) => tracing::debug!("QQ 打字提示请求失败: {e:#}"),
+        }
+    }
+
+    /// 某 C2C 用户开始处理：记住入站 msg_id、加入刷新集合、立刻发一次打字提示
+    fn typing_begin(self: &std::sync::Arc<Self>, openid: &str, msg_id: &str) {
+        if !self.cfg.typing_enabled() {
+            return;
+        }
+        {
+            let mut m = self.typing_msg.lock().unwrap();
+            if m.len() > 256 {
+                m.clear();
+            }
+            m.insert(openid.to_string(), msg_id.to_string());
+        }
+        self.typing_active.lock().unwrap().insert(openid.to_string());
+        let this = self.clone();
+        let u = openid.to_string();
+        tokio::spawn(async move { this.send_typing(&u).await; });
+    }
+
+    /// 开始正式回复：移出刷新集合（打字提示会随消息到达自然消失）
+    fn typing_end(&self, target: &Target) {
+        if let Target::C2c(openid) = target {
+            self.typing_active.lock().unwrap().remove(openid);
+        }
+    }
+
     /// 上传并发送富媒体（图片/视频/语音/文件）：≤5MB 直传 base64；>5MB 走分片上传
     /// （upload_prepare → PUT 分片到预签名 URL → upload_part_finish → files{upload_id} 合并）
     /// 拿到 file_info 后 msg_type=7 发送。分片流程照 Hermes qqbot/chunked_upload.py 移植。
     pub async fn send_media(&self, target: &Target, msg_id: &str, path: &str) -> Result<()> {
+        self.typing_end(target);
         use base64::Engine as _;
         let data = std::fs::read(path).with_context(|| format!("读附件 {path}"))?;
         if data.is_empty() {
@@ -559,6 +652,24 @@ impl QqClient {
     }
 
     pub async fn run(self: std::sync::Arc<Self>, tx: Sender<Inbound>) -> Result<()> {
+        // 打字提示续期：QQ input_notify 60s 自动消失，每 debounce（默认 50s）给仍在处理的用户重发
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let wait = this.cfg.typing_debounce_seconds().max(1.0);
+                    tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                    let users: Vec<String> =
+                        this.typing_active.lock().unwrap().iter().cloned().collect();
+                    for u in users {
+                        if !this.typing_active.lock().unwrap().contains(&u) {
+                            continue; // 期间已回复完毕
+                        }
+                        this.send_typing(&u).await;
+                    }
+                }
+            });
+        }
         loop {
             if let Err(e) = self.run_once(tx.clone()).await {
                 tracing::error!("QQ ws 断开: {e:#}");
@@ -567,7 +678,7 @@ impl QqClient {
         }
     }
 
-    async fn run_once(&self, tx: Sender<Inbound>) -> Result<()> {
+    async fn run_once(self: &std::sync::Arc<Self>, tx: Sender<Inbound>) -> Result<()> {
         let token = self.access_token().await?;
         let url = match self.cfg.gateway_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => u.to_string(),
@@ -653,6 +764,7 @@ impl QqClient {
                                         content.push_str(&media.join("\n"));
                                     }
                                     if !openid.is_empty() && !content.is_empty() {
+                                        self.typing_begin(&openid, &msg_id);
                                         let _ = tx.send(Inbound { target: Target::C2c(openid.clone()), msg_id, content, sender: openid, click: None }).await;
                                     }
                                 }

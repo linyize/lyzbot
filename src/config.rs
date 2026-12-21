@@ -103,6 +103,15 @@ pub struct QqCfg {
     /// WS 断线重连等待秒（默认 3；Hermes RECONNECT_BACKOFF 起步 2s）
     #[serde(default)]
     pub reconnect_backoff_seconds: Option<u64>,
+    /// 处理耗时消息时给单聊用户显示「对方正在输入…」（QQ input_notify，仅 C2C；默认 true）
+    #[serde(default)]
+    pub typing_enabled: Option<bool>,
+    /// 打字提示显示时长秒（input_second，默认 60；到点自动消失）
+    #[serde(default)]
+    pub typing_seconds: Option<u64>,
+    /// 打字提示重发间隔秒（默认 50；在 60s 过期前续上，Hermes 同款 debounce 50s）
+    #[serde(default)]
+    pub typing_debounce_seconds: Option<u64>,
 }
 
 pub const QQ_DEFAULT_API_BASE: &str = "https://api.sgroup.qq.com";
@@ -138,6 +147,15 @@ impl QqCfg {
     }
     pub fn reconnect_backoff_seconds(&self) -> u64 {
         self.reconnect_backoff_seconds.unwrap_or(3)
+    }
+    pub fn typing_enabled(&self) -> bool {
+        self.typing_enabled.unwrap_or(true)
+    }
+    pub fn typing_seconds(&self) -> u64 {
+        self.typing_seconds.unwrap_or(60).clamp(5, 600)
+    }
+    pub fn typing_debounce_seconds(&self) -> f64 {
+        self.typing_debounce_seconds.unwrap_or(50).clamp(5, 600) as f64
     }
 }
 
@@ -554,6 +572,9 @@ progress_text = "处理中…"
         assert_eq!(c.chunked_upload_threshold_bytes(), 5 * 1024 * 1024);
         assert_eq!(c.part_retry_timeout_seconds(), 120);
         assert_eq!(c.reconnect_backoff_seconds(), 3);
+        assert!(c.typing_enabled());
+        assert_eq!(c.typing_seconds(), 60);
+        assert_eq!(c.typing_debounce_seconds(), 50.0);
         assert!(c.gateway_url.is_none());
         let c2: QqCfg = toml::from_str(
             r#"
@@ -578,6 +599,14 @@ reconnect_backoff_seconds = 0
         assert_eq!(c2.chunked_upload_threshold_bytes(), (2.5 * 1024.0 * 1024.0) as usize);
         assert_eq!(c2.part_retry_timeout_seconds(), 60);
         assert_eq!(c2.reconnect_backoff_seconds(), 0);
+        let c3: QqCfg = toml::from_str(
+            "app_id = \"a\"\nclient_secret = \"s\"\ntyping_enabled = false\ntyping_seconds = 30\ntyping_debounce_seconds = 20\n",
+        )
+        .unwrap();
+        assert!(!c3.typing_enabled());
+        assert_eq!(c3.typing_seconds(), 30);
+        assert_eq!(c3.typing_debounce_seconds(), 20.0);
+        assert_eq!(c3.typing_seconds(), 30);
     }
 
     #[test]
