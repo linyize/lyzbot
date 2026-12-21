@@ -6,7 +6,7 @@ BIN="$ROOT/target/release/lyzbot"
 [ -x "$BIN" ] || { echo "先 cargo build --release"; exit 1; }
 
 RH="$HOME"   # 真实 HOME（下面会 export HOME=$TMP 隔离）
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d /tmp/lyzbot-e2e.XXXXXX)"
 trap 'kill "$MOCK_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
 export HOME="$TMP"
 mkdir -p "$TMP/.lyzbot/tools"

@@ -15,6 +15,49 @@ struct SubTask {
     output_schema: Option<serde_json::Value>,
 }
 
+/// 起一个后台子代理任务：跑完把状态写回子代理注册表 + 持久化行（done/failed）。
+/// 持久化行由调用方预先 sub_add（通道会话才有）；重启后未完成的 run 会被重新 spawn。
+pub fn spawn_subagent_task(
+    cfg: Config,
+    id: String,
+    goal: String,
+    ctx: String,
+    schema: Option<serde_json::Value>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let sid = id;
+        let res: Result<String, String> = async {
+            let store_c = crate::store::Store::open(&cfg.db_path())
+                .map_err(|e| format!("store: {e}"))?;
+            let reg_c = crate::tools::ToolRegistry::discover(&cfg.tools_dir())
+                .map_err(|e| format!("tools: {e}"))?;
+            let outbox_c = std::sync::Mutex::new(Vec::new());
+            let bg_c = std::sync::Mutex::new(Vec::new());
+            let ag = Agent {
+                cfg: &cfg,
+                store: &store_c,
+                tools: &reg_c,
+                outbox: &outbox_c,
+                bg_jobs: &bg_c,
+                approve: None,
+            };
+            ag.run_subagent(Some(&sid), &goal, &ctx, schema.as_ref())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        // 持久化终态（无登记行时 UPDATE 0 行，无害）
+        if let Ok(st) = crate::store::Store::open(&cfg.db_path()) {
+            let (state, text) = match &res {
+                Ok(t) => ("done", t.clone()),
+                Err(e) => ("failed", e.clone()),
+            };
+            let _ = st.sub_finish(&sid, state, &text);
+        }
+        crate::subagents::finish(&sid, res);
+    })
+}
+
 /// 后台 terminal 任务完成通知：通道层在 agent.run 返回后对每个 job 起 watcher，退出码文件出现就推送结果
 #[derive(Debug, Clone)]
 pub struct BgJob {
@@ -404,44 +447,39 @@ impl<'a> Agent<'a> {
                                         .to_string()
                                 } else {
                                     // 每个子任务起一个独立 tokio 任务（自带独立 Store/工具表），登记进子代理注册表
+                                    // 通道会话（qq:/wecom:/weixin:）额外写 subagents 持久化行：重启后可续跑 / 补送结果
+                                    let background = args["background"].as_bool().unwrap_or(false);
+                                    let channel_session = session.starts_with("qq:")
+                                        || session.starts_with("wecom:")
+                                        || session.starts_with("weixin:");
                                     let mut handles: Vec<(String, SubTask, tokio::task::JoinHandle<()>)> =
                                         Vec::new();
                                     for t in tasks.into_iter() {
                                         let id = crate::subagents::register(session, &t.goal);
-                                        let sid = id.clone();
-                                        let cfg_c = self.cfg.clone();
-                                        let goal = t.goal.clone();
-                                        let ctx = t.context.clone();
-                                        let schema = t.output_schema.clone();
-                                        let h = tokio::spawn(async move {
-                                            let res: Result<String, String> = async {
-                                                let store_c = crate::store::Store::open(&cfg_c.db_path())
-                                                    .map_err(|e| format!("store: {e}"))?;
-                                                let reg_c = crate::tools::ToolRegistry::discover(
-                                                    &cfg_c.tools_dir(),
-                                                )
-                                                .map_err(|e| format!("tools: {e}"))?;
-                                                let outbox_c = std::sync::Mutex::new(Vec::new());
-                                                let bg_c = std::sync::Mutex::new(Vec::new());
-                                                let ag = Agent {
-                                                    cfg: &cfg_c,
-                                                    store: &store_c,
-                                                    tools: &reg_c,
-                                                    outbox: &outbox_c,
-                                                    bg_jobs: &bg_c,
-                                                    approve: None,
-                                                };
-                                                ag.run_subagent(Some(&sid), &goal, &ctx, schema.as_ref())
-                                                    .await
-                                                    .map_err(|e| e.to_string())
-                                            }
-                                            .await;
-                                            crate::subagents::finish(&sid, res);
-                                        });
+                                        if channel_session {
+                                            let schema_s = t
+                                                .output_schema
+                                                .as_ref()
+                                                .map(|v| v.to_string())
+                                                .unwrap_or_default();
+                                            let _ = self.store.sub_add(
+                                                &id,
+                                                session,
+                                                &t.goal,
+                                                &t.context,
+                                                &schema_s,
+                                            );
+                                        }
+                                        let h = spawn_subagent_task(
+                                            self.cfg.clone(),
+                                            id.clone(),
+                                            t.goal.clone(),
+                                            t.context.clone(),
+                                            t.output_schema.clone(),
+                                        );
                                         crate::subagents::set_abort(&id, h.abort_handle());
                                         handles.push((id, t, h));
                                     }
-                                    let background = args["background"].as_bool().unwrap_or(false);
                                     tracing::info!(
                                         "delegate_task: {} 个子代理（background={background}）",
                                         handles.len()
@@ -500,6 +538,8 @@ impl<'a> Agent<'a> {
                                                     "### 子任务「{head}」结果\n（结果未取到）"
                                                 )),
                                             }
+                                            // 结果已回灌给父模型 → 删持久化行（防止重启后重复补送）
+                                            let _ = self.store.sub_remove(id);
                                         }
                                         let mut joined = parts.join("\n\n");
                                         joined.push_str(&forwarded);

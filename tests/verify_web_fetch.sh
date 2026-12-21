@@ -26,17 +26,17 @@ sleep 1
 BASE=http://127.0.0.1:18767
 call(){ echo "$1" | timeout 120 python3 $R/tools/web_fetch.py; }
 
-R=$(call "{\"args\":{\"url\":\"$BASE/plain.html\"}}")
-echo "$R" | grep -q '"ok": true' && echo "$R" | grep -q '方式: 直连 HTTP' && echo "$R" | grep -q '第 0 段' \
-  && echo "✅ 普通页走 直连 HTTP 降级" || echo "❌ plain 异常: $R" | head -c 400
+OUT=$(call "{\"args\":{\"url\":\"$BASE/plain.html\"}}")
+echo "$OUT" | grep -q '"ok": true' && echo "$OUT" | grep -q '方式: 直连 HTTP' && echo "$OUT" | grep -q '第 0 段' \
+  && echo "✅ 普通页走 直连 HTTP 降级" || echo "❌ plain 异常: $OUT" | head -c 400
 
-R=$(call "{\"args\":{\"url\":\"$BASE/js.html\"}}")
-echo "$R" | grep -q '"ok": true' && echo "$R" | grep -q '方式: playwright 渲染' && echo "$R" | grep -q 'JS 渲染完成' \
-  && echo "✅ JS 页降级到 Playwright 渲染" || echo "❌ js 异常: $R" | head -c 400
+OUT=$(call "{\"args\":{\"url\":\"$BASE/js.html\"}}")
+echo "$OUT" | grep -q '"ok": true' && echo "$OUT" | grep -q '方式: playwright 渲染' && echo "$OUT" | grep -q 'JS 渲染完成' \
+  && echo "✅ JS 页降级到 Playwright 渲染" || echo "❌ js 异常: $OUT" | head -c 400
 
-R=$(call "{\"args\":{\"url\":\"$BASE/plain.html\",\"render\":true}}")
-echo "$R" | grep -q '方式: playwright 渲染' && echo "$R" | grep -q '第 0 段' \
-  && echo "✅ render=true 直接走浏览器渲染" || echo "❌ render 异常: $R" | head -c 400
+OUT=$(call "{\"args\":{\"url\":\"$BASE/plain.html\",\"render\":true}}")
+echo "$OUT" | grep -q '方式: playwright 渲染' && echo "$OUT" | grep -q '第 0 段' \
+  && echo "✅ render=true 直接走浏览器渲染" || echo "❌ render 异常: $OUT" | head -c 400
 
-R=$(call '{"args":{"url":"ftp://x"}}')
-echo "$R" | grep -q '"ok": false' && echo "✅ 非法 URL 报错" || echo "❌ 非法URL 异常: $R"
+OUT=$(call '{"args":{"url":"ftp://x"}}')
+echo "$OUT" | grep -q '"ok": false' && echo "✅ 非法 URL 报错" || echo "❌ 非法URL 异常: $OUT"

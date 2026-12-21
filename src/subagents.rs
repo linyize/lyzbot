@@ -42,24 +42,49 @@ fn map() -> &'static Mutex<HashMap<String, Sub>> {
 
 fn next_id() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
-    format!("sub-{}", N.fetch_add(1, Ordering::SeqCst) + 1)
+    // 跳过内存表里已存在的 id（重启后恢复的 sub-N 不能被新登记的撞掉）
+    loop {
+        let id = format!("sub-{}", N.fetch_add(1, Ordering::SeqCst) + 1);
+        if !map().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+fn insert_sub(id: &str, session: &str, goal: &str, state: State) {
+    map().lock().unwrap().insert(
+        id.to_string(),
+        Sub {
+            id: id.to_string(),
+            session: session.to_string(),
+            goal: goal.chars().take(80).collect(),
+            state,
+            steer: Vec::new(),
+            abort: None,
+        },
+    );
 }
 
 /// 登记一个运行中的子代理，返回 id
 pub fn register(session: &str, goal: &str) -> String {
     let id = next_id();
-    map().lock().unwrap().insert(
-        id.clone(),
-        Sub {
-            id: id.clone(),
-            session: session.to_string(),
-            goal: goal.chars().take(80).collect(),
-            state: State::Running,
-            steer: Vec::new(),
-            abort: None,
-        },
-    );
+    insert_sub(&id, session, goal, State::Running);
     id
+}
+
+/// 按持久化记录恢复一个仍在运行的子代理（重启续跑，沿用原 id）
+pub fn register_with_id(id: &str, session: &str, goal: &str) {
+    insert_sub(id, session, goal, State::Running);
+}
+
+/// 重启恢复：把持久化记录里已结束的子代理回填成终态（等 followup 取走送达用户）
+pub fn restore_finished(id: &str, session: &str, goal: &str, state: &str, result: &str) {
+    let st = match state {
+        "done" => State::Done(result.to_string()),
+        "stopped" => State::Stopped,
+        _ => State::Failed(result.to_string()),
+    };
+    insert_sub(id, session, goal, st);
 }
 
 pub fn set_abort(id: &str, handle: tokio::task::AbortHandle) {
@@ -230,5 +255,29 @@ mod tests {
         assert_eq!(running(&ses), 0);
         assert_eq!(take_finished(&ses).len(), 2);
         let _ = id4;
+    }
+
+    #[test]
+    fn restore_paths_keep_ids() {
+        let ses = format!("test:subrestore:{}", std::process::id());
+        // 恢复运行中的（沿用原 id）
+        register_with_id("sub-900", &ses, "续跑任务");
+        assert_eq!(running(&ses), 1);
+        let l = list(&ses);
+        assert!(l[0].contains("sub-900") && l[0].contains("运行中"), "{:?}", l);
+        finish("sub-900", Ok("续跑结果".into()));
+        assert_eq!(take_finished(&ses).len(), 1);
+        // 恢复已结束的（直接终态，等 followup 取走）
+        restore_finished("sub-901", &ses, "已完成的", "done", "上次的结果");
+        restore_finished("sub-902", &ses, "已取消的", "stopped", "");
+        assert_eq!(running(&ses), 0);
+        let fin = take_finished(&ses);
+        assert_eq!(fin.len(), 2);
+        assert!(fin.iter().any(|(id, _, t)| id == "sub-901" && t.contains("上次的结果")));
+        assert!(fin.iter().any(|(id, _, t)| id == "sub-902" && t.contains("已取消")));
+        // 新登记不会撞上恢复的 id
+        register_with_id("sub-991", &ses, "占位");
+        let newid = register(&ses, "新任务");
+        assert_ne!(newid, "sub-991");
     }
 }

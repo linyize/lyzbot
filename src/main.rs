@@ -123,6 +123,10 @@ enum Cmd {
     Usage,
     /// 列出历史会话（消息数/最后时间）
     Sessions,
+    /// 体检：配置 / 数据库完整性与 schema 版本 / 空闲页 / 工具 JSON / 技能 / 插件 一览
+    Doctor,
+    /// 维护数据库：integrity_check + VACUUM 回收已释放页（建议先停 lyzbot 服务再跑）
+    Optimize,
     /// 定时任务管理（cron 表）
     Cron {
         #[command(subcommand)]
@@ -329,6 +333,187 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 println!("{sess} | {n} 条 | 最后活动 {last}");
             }
         }
+        Cmd::Optimize => {
+            let cfg = config::Config::load()?;
+            let dbp = cfg.db_path();
+            if !dbp.exists() {
+                anyhow::bail!("数据库不存在: {}", dbp.display());
+            }
+            let before = std::fs::metadata(&dbp).map(|m| m.len()).unwrap_or(0);
+            println!("数据库: {}（{:.1} MB）", dbp.display(), before as f64 / 1e6);
+            let st = store::Store::open(&dbp)?;
+            let ic = st.integrity_check()?;
+            if ic == "ok" {
+                println!("✅ integrity_check: ok");
+            } else {
+                println!("⚠️ integrity_check 非 ok: {ic}");
+            }
+            match st.vacuum() {
+                Ok(_) => {
+                    let after = std::fs::metadata(&dbp).map(|m| m.len()).unwrap_or(0);
+                    println!(
+                        "✅ VACUUM 完成: {:.1} MB → {:.1} MB（回收 {:.1} MB）",
+                        before as f64 / 1e6,
+                        after as f64 / 1e6,
+                        before.saturating_sub(after) as f64 / 1e6
+                    );
+                }
+                Err(e) => {
+                    println!("❌ VACUUM 失败: {e}");
+                    println!("（VACUUM 需要独占；服务在跑时先停：systemctl --user stop lyzbot lyzbot-wecom lyzbot-weixin，跑完再 start）");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Doctor => {
+            let mut problems = 0u32;
+            let dir = config::data_dir();
+            let prof = if config::profile().is_empty() { "default".to_string() } else { config::profile() };
+            println!("数据目录: {}（profile={prof}）", dir.display());
+            if !dir.exists() {
+                problems += 1;
+                println!("❌ 数据目录不存在（先跑 lyzbot init，或检查 --profile）");
+            }
+            match config::Config::load() {
+                Ok(cfg) => {
+                    println!(
+                        "✅ 配置可读: {}（api_base={} model={}）",
+                        config::Config::path().display(),
+                        cfg.model.api_base,
+                        cfg.model.model
+                    );
+                    let dbp = cfg.db_path();
+                    if dbp.exists() {
+                        match store::Store::open(&dbp) {
+                            Ok(st) => {
+                                let sz = std::fs::metadata(&dbp).map(|m| m.len()).unwrap_or(0);
+                                match st.integrity_check() {
+                                    Ok(v) if v == "ok" => println!(
+                                        "✅ 数据库完整性 ok（{:.1} MB） {}",
+                                        sz as f64 / 1e6,
+                                        dbp.display()
+                                    ),
+                                    Ok(v) => {
+                                        problems += 1;
+                                        println!("❌ 数据库完整性异常: {v}");
+                                    }
+                                    Err(e) => {
+                                        problems += 1;
+                                        println!("❌ integrity_check 失败: {e}");
+                                    }
+                                }
+                                match st.user_version() {
+                                    Ok(v) if v == store::SCHEMA_VERSION => {
+                                        println!("✅ schema 版本 {v}（最新）")
+                                    }
+                                    Ok(v) if v < store::SCHEMA_VERSION => println!(
+                                        "⚠️ schema 版本 {v} < 期望 {}（本次打开已自动迁移并盖章）",
+                                        store::SCHEMA_VERSION
+                                    ),
+                                    Ok(v) => {
+                                        problems += 1;
+                                        println!(
+                                            "❌ schema 版本 {v} > 本程序支持的 {}（程序旧了，请升级 lyzbot）",
+                                            store::SCHEMA_VERSION
+                                        );
+                                    }
+                                    Err(e) => println!("⚠️ 读 user_version 失败: {e}"),
+                                }
+                                if let Ok((pc, ps, fl)) = st.page_stats() {
+                                    let free_mb = (fl as f64) * (ps as f64) / 1e6;
+                                    let total_mb = (pc as f64) * (ps as f64) / 1e6;
+                                    if total_mb > 10.0 && free_mb > total_mb * 0.25 {
+                                        println!(
+                                            "⚠️ 空闲页 {free_mb:.1} MB / {total_mb:.1} MB（>25%）——可跑 `lyzbot optimize` 回收"
+                                        );
+                                    }
+                                }
+                                if let Ok(ss) = st.session_list() {
+                                    println!("ℹ️ 会话 {} 个", ss.len());
+                                }
+                                if let Ok(rows) = st.sub_rows_prefix("") {
+                                    if !rows.is_empty() {
+                                        println!("ℹ️ 持久化子代理 {} 条（重启恢复用）", rows.len());
+                                    }
+                                }
+                                if let Ok(bg) = st.bg_list_prefix("") {
+                                    if !bg.is_empty() {
+                                        println!("ℹ️ 未完成后台任务 {} 个", bg.len());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                problems += 1;
+                                println!("❌ 打开数据库失败: {e}");
+                            }
+                        }
+                    } else {
+                        println!("ℹ️ 数据库还没创建（首次运行后生成）");
+                    }
+                    // 工具 JSON
+                    let tdir = cfg.tools_dir();
+                    let (mut ok_n, mut bad) = (0u32, Vec::new());
+                    if let Ok(rd) = std::fs::read_dir(&tdir) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                                let valid = std::fs::read_to_string(&p)
+                                    .ok()
+                                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                                    .map(|v| {
+                                        v["name"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
+                                            && v["command"].is_array()
+                                    })
+                                    .unwrap_or(false);
+                                if valid {
+                                    ok_n += 1;
+                                } else {
+                                    bad.push(
+                                        p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if bad.is_empty() {
+                        println!("✅ 工具 JSON {ok_n} 个全部合法（{}）", tdir.display());
+                    } else {
+                        problems += 1;
+                        println!("❌ 工具 JSON {ok_n} 合法，{} 个非法: {}", bad.len(), bad.join(", "));
+                    }
+                    // 技能 / 插件 / 钩子
+                    let nskills = skills::index(&cfg.skills_dir()).len();
+                    println!("ℹ️ 技能 {nskills} 个（{}）", cfg.skills_dir().display());
+                    let pl = plugins::scan(&dir);
+                    let npl = pl.iter().filter(|(_, _, en)| *en).count();
+                    println!("ℹ️ 插件包 {} 个（启用 {npl}）", pl.len());
+                    let hooks_dir = dir.join("hooks");
+                    if let Ok(rd) = std::fs::read_dir(&hooks_dir) {
+                        let mut parts: Vec<String> = Vec::new();
+                        for e in rd.flatten().filter(|e| e.path().is_dir()) {
+                            let n = std::fs::read_dir(e.path()).map(|r| r.flatten().count()).unwrap_or(0);
+                            if n > 0 {
+                                parts.push(format!("{}:{n}", e.file_name().to_string_lossy()));
+                            }
+                        }
+                        if !parts.is_empty() {
+                            parts.sort();
+                            println!("ℹ️ 钩子 {}", parts.join(" "));
+                        }
+                    }
+                }
+                Err(e) => {
+                    problems += 1;
+                    println!("❌ 配置加载失败: {e}");
+                }
+            }
+            if problems == 0 {
+                println!("✅ 体检完成：没有发现问题");
+            } else {
+                println!("❌ 体检完成：{problems} 个问题（见上）");
+                std::process::exit(1);
+            }
+        }
         Cmd::Chat { prompt } => {
             let cfg = config::Config::load()?;
             let store = store::Store::open(&cfg.db_path())?;
@@ -458,6 +643,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             // 审批：本进程内各会话的待确认答复通道（session → oneshot）
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_subagents_qq(&cfg, &client, &exec_rx);
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -780,6 +966,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             // 审批通道（同 QQ）
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_subagents_wecom(&cfg, &client, &exec_rx);
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1099,6 +1286,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
 
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_subagents_weixin(&cfg, &client, &exec_rx);
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1412,6 +1600,99 @@ fn model_command(content: &str, cfg: &config::Config) -> Option<String> {
     })
 }
 
+/// 重启恢复：把持久化子代理（本通道前缀）恢复进注册表——
+/// state=running → 重新 spawn 续跑（沿用原 id）；已结束（done/failed/stopped）→ 回填终态，等 followup 送达。
+/// 返回涉及的 session（去重），调用方为每个 session 起一个 followup watcher。
+fn restore_subagents(cfg: &Arc<config::Config>, prefix: &str) -> Vec<String> {
+    let mut sessions: Vec<String> = Vec::new();
+    let Ok(st) = store::Store::open(&cfg.db_path()) else {
+        return sessions;
+    };
+    let Ok(rows) = st.sub_rows_prefix(prefix) else {
+        return sessions;
+    };
+    for r in rows {
+        let schema: Option<serde_json::Value> = if r.schema.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str(&r.schema).ok()
+        };
+        if r.state == "running" {
+            subagents::register_with_id(&r.id, &r.session, &r.goal);
+            let h = agents::spawn_subagent_task(
+                (**cfg).clone(),
+                r.id.clone(),
+                r.goal.clone(),
+                r.context.clone(),
+                schema,
+            );
+            subagents::set_abort(&r.id, h.abort_handle());
+            tracing::info!("重启恢复：子代理 {} 续跑「{}」", r.id, r.goal);
+        } else {
+            subagents::restore_finished(&r.id, &r.session, &r.goal, &r.state, &r.result);
+            tracing::info!("重启恢复：子代理 {} 结果待补送（{}）", r.id, r.state);
+        }
+        if !sessions.contains(&r.session) {
+            sessions.push(r.session);
+        }
+    }
+    if !sessions.is_empty() {
+        tracing::info!("重启恢复：{} 个会话有持久化子代理", sessions.len());
+    }
+    sessions
+}
+
+fn respawn_subagents_qq(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::qq::QqClient>,
+    exec: &Arc<exec::SessionExec>,
+) {
+    for session in restore_subagents(cfg, "qq:") {
+        let Some(target) = channel::qq::Target::parse(&session) else {
+            continue;
+        };
+        let c = client.clone();
+        let cfg2 = cfg.clone();
+        let ex = exec.clone();
+        let s = session.clone();
+        tokio::spawn(async move { watch_subagents_qq(&c, &target, &s, &cfg2, &ex).await });
+    }
+}
+
+fn respawn_subagents_wecom(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::wecom::WecomClient>,
+    exec: &Arc<exec::SessionExec>,
+) {
+    for session in restore_subagents(cfg, "wecom:") {
+        let Some(target) = channel::wecom::Target::parse(&session) else {
+            continue;
+        };
+        let c = client.clone();
+        let cfg2 = cfg.clone();
+        let ex = exec.clone();
+        let s = session.clone();
+        tokio::spawn(async move { watch_subagents_wecom(&c, &target, &s, &cfg2, &ex).await });
+    }
+}
+
+fn respawn_subagents_weixin(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::weixin::WeixinClient>,
+    exec: &Arc<exec::SessionExec>,
+) {
+    for session in restore_subagents(cfg, "weixin:") {
+        let Some(target) = channel::weixin::Target::parse(&session) else {
+            continue;
+        };
+        let c = client.clone();
+        let cfg2 = cfg.clone();
+        let ex = exec.clone();
+        let s = session.clone();
+        tokio::spawn(async move { watch_subagents_weixin(&c, &target, &s, &cfg2, &ex).await });
+    }
+}
+
 /// 轮询后台任务退出码文件，出现后把结果推送到 QQ 会话（最长约 4 小时）
 /// 重启恢复：把上轮未完成的后台任务重新挂上 watcher（rc 已存在则立刻补发通知）
 fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClient>) {
@@ -1662,7 +1943,13 @@ async fn run_subagent_followup(
     let bg_jobs = std::sync::Mutex::new(Vec::new());
     let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
     match agent.run(session, &prompt).await {
-        Ok(r) => Some(r),
+        Ok(r) => {
+            // 结果已整合送达 → 删持久化子代理行（防止重启后重复补送）
+            for (id, _, _) in &finished {
+                let _ = store.sub_remove(id);
+            }
+            Some(r)
+        }
         Err(e) => Some(format!("后台子代理完成，但整合回复出错: {e}\n{txt}")),
     }
 }
@@ -2423,6 +2710,49 @@ mod tests {
         drop(reqs);
         // 没有已完成的子代理 → None
         assert!(crate::run_subagent_followup(&session, &cfg, &exec).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_resume_from_db() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_resume_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let mock = start_mock_sse(vec![serde_json::json!({"text": "续跑完成的结果"})]).await;
+        let cfg = test_cfg(&dir, mock.port);
+        let store = crate::store::Store::open(&cfg.db_path()).unwrap();
+        let s_running = format!("test:resume:run:{}", std::process::id());
+        let s_done = format!("test:resume:done:{}", std::process::id());
+        store.sub_add("sub-777", &s_running, "续跑任务", "", "").unwrap();
+        store.sub_add("sub-778", &s_done, "上次完成", "", "").unwrap();
+        store.sub_finish("sub-778", "done", "上次的结果").unwrap();
+        let sessions = crate::restore_subagents(&cfg, "test:resume:");
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        // 等续跑任务结束
+        for _ in 0..200 {
+            if crate::subagents::running(&s_running) == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(crate::subagents::running(&s_running), 0, "续跑任务应已结束");
+        let fin_run = crate::subagents::take_finished(&s_running);
+        assert!(
+            fin_run.iter().any(|(id, _, t)| id == "sub-777" && t.contains("续跑完成的结果")),
+            "{fin_run:?}"
+        );
+        // done 行 → 直接回填终态可取走
+        let fin_done = crate::subagents::take_finished(&s_done);
+        assert!(
+            fin_done.iter().any(|(id, _, t)| id == "sub-778" && t.contains("上次的结果")),
+            "{fin_done:?}"
+        );
+        // 持久化行已更新为终态
+        let rows = crate::store::Store::open(&cfg.db_path()).unwrap().sub_rows_prefix("test:resume:").unwrap();
+        assert!(
+            rows.iter().any(|r| r.id == "sub-777" && r.state == "done" && r.result.contains("续跑完成")),
+            "{rows:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,6 +3,9 @@ use rusqlite::Connection;
 use std::path::Path;
 use std::sync::Mutex;
 
+/// 当前 schema 版本（写进 SQLite PRAGMA user_version；doctor 用来判定库是否落后/超前）
+pub const SCHEMA_VERSION: i64 = 2;
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -73,6 +76,17 @@ impl Store {
                 rc         TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS subagents (
+                id         TEXT PRIMARY KEY,
+                session    TEXT NOT NULL,
+                goal       TEXT NOT NULL,
+                context    TEXT NOT NULL DEFAULT '',
+                schema     TEXT NOT NULL DEFAULT '',
+                state      TEXT NOT NULL DEFAULT 'running',  -- running|done|failed|stopped
+                result     TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
         // 旧库迁移：cron 表补 last_run 列（已存在则忽略错误）
@@ -84,7 +98,43 @@ impl Store {
             "ALTER TABLE memories ADD COLUMN store TEXT NOT NULL DEFAULT 'memory'",
             [],
         );
+        // busy_timeout：多进程（网关 + CLI）短暂争用时等一等而不是立刻 database is locked
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+        // schema 版本戳（幂等迁移全部跑完后盖上当前版本）
+        let _ = conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
         Ok(Store { conn: Mutex::new(conn) })
+    }
+
+    /// 库头里的 schema 版本（PRAGMA user_version）
+    pub fn user_version(&self) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// PRAGMA integrity_check（正常返回 "ok"）
+    pub fn integrity_check(&self) -> Result<String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("PRAGMA integrity_check")?;
+        let rows: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows.join("; "))
+    }
+
+    /// VACUUM：回收已释放页还给文件系统（独占，需无其它写者）
+    pub fn vacuum(&self) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
+    /// (page_count, page_size, freelist_count) 字节信息，用于体检 bloat
+    pub fn page_stats(&self) -> Result<(i64, i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        let pc: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let fl: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        Ok((pc, ps, fl))
     }
 
     pub fn add_message(&self, session: &str, role: &str, content: &str) -> Result<()> {
@@ -668,6 +718,77 @@ impl Store {
         let c = self.conn.lock().unwrap();
         Ok(c.query_row("SELECT COUNT(*) FROM bg_jobs", [], |r| r.get(0))?)
     }
+
+    // ---------------- 子代理持久化（重启续跑 / 结果补送） ----------------
+
+    /// 登记一个后台子代理（state=running）
+    pub fn sub_add(
+        &self,
+        id: &str,
+        session: &str,
+        goal: &str,
+        context: &str,
+        schema: &str,
+    ) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO subagents(id, session, goal, context, schema, state, result, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,'running','',?6,?6)",
+            rusqlite::params![id, session, goal, context, schema, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 子代理结束：写状态（done/failed/stopped）与结果文本
+    pub fn sub_finish(&self, id: &str, state: &str, result: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE subagents SET state=?2, result=?3, updated_at=?4 WHERE id=?1",
+            rusqlite::params![id, state, result, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 按 session 前缀列子代理记录（重启恢复用）
+    pub fn sub_rows_prefix(&self, prefix: &str) -> Result<Vec<SubRow>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, session, goal, context, schema, state, result FROM subagents
+             WHERE session LIKE ?1 || '%' ORDER BY created_at, id",
+        )?;
+        let rows = st
+            .query_map(rusqlite::params![prefix], |r| {
+                Ok(SubRow {
+                    id: r.get(0)?,
+                    session: r.get(1)?,
+                    goal: r.get(2)?,
+                    context: r.get(3)?,
+                    schema: r.get(4)?,
+                    state: r.get(5)?,
+                    result: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 结果已送达用户 → 删登记
+    pub fn sub_remove(&self, id: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM subagents WHERE id = ?1", rusqlite::params![id])? > 0)
+    }
+}
+
+/// 持久化的子代理登记行
+#[derive(Debug, Clone)]
+pub struct SubRow {
+    pub id: String,
+    pub session: String,
+    pub goal: String,
+    pub context: String,
+    pub schema: String,
+    pub state: String,
+    pub result: String,
 }
 
 #[cfg(test)]
@@ -702,6 +823,46 @@ mod tests {
         st.add_usage("s2", 7, 3).unwrap();
         assert_eq!(st.usage_for_session("s1").unwrap(), (150, 25));
         assert_eq!(st.usage_for_session("s2").unwrap(), (7, 3));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn schema_version_and_health_helpers() {
+        let (st, p) = tmp_store("ver");
+        // 建库即盖当前 schema 版本戳
+        assert_eq!(st.user_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(st.integrity_check().unwrap(), "ok");
+        let (pc, ps, fl) = st.page_stats().unwrap();
+        assert!(pc > 0 && ps >= 512 && fl >= 0);
+        // 打开旧库（user_version=0）会被重新盖章
+        {
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch("PRAGMA user_version = 0;").unwrap();
+        }
+        let st2 = Store::open(&p).unwrap();
+        assert_eq!(st2.user_version().unwrap(), SCHEMA_VERSION);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn subagent_rows_lifecycle() {
+        let (st, p) = tmp_store("sub");
+        st.sub_add("sub-1", "qq:c2c:u1", "统计文件数", "只看 /tmp", r#"{"type":"object"}"#)
+            .unwrap();
+        st.sub_add("sub-2", "wecom:single:u2", "另一任务", "", "").unwrap();
+        let rows = st.sub_rows_prefix("qq:").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "sub-1");
+        assert_eq!(rows[0].state, "running");
+        assert_eq!(rows[0].context, "只看 /tmp");
+        assert_eq!(rows[0].schema, r#"{"type":"object"}"#);
+        st.sub_finish("sub-1", "done", "共 3 个文件").unwrap();
+        let rows = st.sub_rows_prefix("qq:").unwrap();
+        assert_eq!(rows[0].state, "done");
+        assert_eq!(rows[0].result, "共 3 个文件");
+        assert!(st.sub_remove("sub-1").unwrap());
+        assert!(st.sub_rows_prefix("qq:").unwrap().is_empty());
+        assert_eq!(st.sub_rows_prefix("").unwrap().len(), 1);
         let _ = std::fs::remove_file(&p);
     }
 }
