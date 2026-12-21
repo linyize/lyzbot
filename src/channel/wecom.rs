@@ -285,7 +285,7 @@ impl WecomClient {
         buttons: &[(&str, &str, i32)],
     ) -> Result<()> {
         let t = title.chars().take(60).collect::<String>();
-        let d = desc.chars().take(200).collect::<String>();
+        let d = desc.chars().take(500).collect::<String>();
         let bl: Vec<Value> = buttons
             .iter()
             .take(6)
@@ -326,7 +326,8 @@ impl WecomClient {
         .await
     }
 
-    /// ask_user 选择题卡：问题 + 最多 6 个选项按钮
+    /// ask_user 选择题卡：主标题问题 + 描述里按编号列全选项 + 编号按钮（最多 6 个）。
+    /// 按钮 text 只放数字（企微卡片按钮同样限宽，放长选项会被截断），完整选项在 desc 里可读。
     pub async fn send_ask_card(
         &self,
         req_id: &str,
@@ -334,17 +335,19 @@ impl WecomClient {
         options: &[String],
         task_id: &str,
     ) -> Result<()> {
+        let q: String = question.chars().take(150).collect();
+        let desc = ask_desc(&q, options);
         let buttons: Vec<(String, String, i32)> = options
             .iter()
-            .enumerate()
             .take(6)
-            .map(|(i, o)| (o.clone(), format!("ask:{i}"), 1))
+            .enumerate()
+            .map(|(i, _)| (format!("{}", i + 1), format!("ask:{i}"), 1))
             .collect();
         let refs: Vec<(&str, &str, i32)> = buttons
             .iter()
             .map(|(l, d, s)| (l.as_str(), d.as_str(), *s))
             .collect();
-        self.send_card_buttons(req_id, "请选择", question, task_id, &refs).await
+        self.send_card_buttons(req_id, "请选择", &desc, task_id, &refs).await
     }
 
     /// 主动推送（无回调触发，cron 用）：aibot_send_msg，前提是用户先跟机器人说过话
@@ -716,9 +719,34 @@ fn chunk_str(s: &str, n: usize) -> Vec<String> {
     out
 }
 
+/// ask_user 卡片描述：问题 + 编号列出完整选项（按钮只显示数字，防卡片按钮限宽截断）
+fn ask_desc(question: &str, options: &[String]) -> String {
+    let mut desc = question.to_string();
+    for (i, o) in options.iter().take(6).enumerate() {
+        let o: String = o.chars().take(60).collect();
+        desc.push_str(&format!("\n{}. {o}", i + 1));
+    }
+    desc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_desc_lists_options_by_number() {
+        let opts = vec![
+            "先只加一个每日任务跑着看，后面再补".to_string(),
+            "不动 binlog，用 comet 日志做".to_string(),
+        ];
+        let d = ask_desc("每日任务怎么做？", &opts);
+        assert!(d.starts_with("每日任务怎么做？"));
+        assert!(d.contains("\n1. 先只加一个每日任务跑着看，后面再补"), "{d}");
+        assert!(d.contains("\n2. 不动 binlog，用 comet 日志做"), "{d}");
+        let many: Vec<String> = (1..=8).map(|i| format!("选项{i}")).collect();
+        let d2 = ask_desc("q", &many);
+        assert!(d2.contains("6. 选项6") && !d2.contains("7. 选项7"), "{d2}");
+    }
 
     #[test]
     fn strips_group_mention() {

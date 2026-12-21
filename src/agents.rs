@@ -2296,7 +2296,7 @@ pub fn builtin_ask_user_schema() -> serde_json::Value {
                                 "options": {
                                     "type": "array",
                                     "items": { "type": "string" },
-                                    "description": "选项列表，2-6 个，每个尽量短"
+                                    "description": "选项列表，2-6 个，每个尽量短（一句话 ≤20 字，按钮显示编号、正文列全文）；较长解释放 question 里"
                                 },
                                 "multi_select": { "type": "boolean", "description": "true=多选（按钮不支持多选，改为纯文本编号列表，用户回复编号如「1 3」或直接打文字作答）" }
                             },

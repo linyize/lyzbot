@@ -270,7 +270,9 @@ impl QqClient {
         .await
     }
 
-    /// ask_user 选择题：问题正文 + 选项按钮（2-6 个）
+    /// ask_user 选择题：正文编号列全选项 + 编号按钮（2-6 个）。
+    /// 按钮 label 只放数字（QQ 内联按钮宽度很窄，放完整选项会被截断成「先只加一个每…」）；
+    /// 点击仍回 ask:{i}，完整选项文本在正文里可读。
     pub async fn send_ask(
         &self,
         target: &Target,
@@ -278,15 +280,12 @@ impl QqClient {
         question: &str,
         options: &[String],
     ) -> Result<()> {
-        let mut content = format!("❓ {question}");
-        if content.chars().count() > 400 {
-            content = content.chars().take(400).collect();
-        }
-        let data: Vec<(String, String, i32)> = options
+        let content = ask_content(question, options);
+        let shown: Vec<&String> = options.iter().take(6).collect();
+        let data: Vec<(String, String, i32)> = shown
             .iter()
             .enumerate()
-            .take(6)
-            .map(|(i, o)| (o.clone(), format!("ask:{i}"), 1))
+            .map(|(i, _)| (format!("{}", i + 1), format!("ask:{i}"), 1))
             .collect();
         let refs: Vec<(&str, &str, i32)> = data
             .iter()
@@ -724,6 +723,17 @@ impl QqClient {
     }
 }
 
+/// ask_user 正文：❓问题 + 编号列出完整选项（按钮只显示数字，正文承载全文防窄按钮截断）
+fn ask_content(question: &str, options: &[String]) -> String {
+    let q: String = question.chars().take(300).collect();
+    let mut content = format!("❓ {q}");
+    for (i, o) in options.iter().take(6).enumerate() {
+        let o: String = o.chars().take(80).collect();
+        content.push_str(&format!("\n{}. {o}", i + 1));
+    }
+    content
+}
+
 fn clean_content(s: &str) -> String {
     s.trim().trim_start_matches(|c: char| c == ' ' || c == '\u{a0}').to_string()
 }
@@ -809,6 +819,26 @@ mod tests {
     #[test]
     fn cleans_content() {
         assert_eq!(clean_content("  hi \u{a0}"), "hi");
+    }
+
+    #[test]
+    fn ask_content_lists_full_options_by_number() {
+        let opts = vec![
+            "先只加一个每日任务跑着看，后面再补".to_string(),
+            "不动 binlog，用 comet 日志做".to_string(),
+        ];
+        let c = ask_content("每日任务怎么做？", &opts);
+        assert!(c.starts_with("❓ 每日任务怎么做？"));
+        assert!(c.contains("\n1. 先只加一个每日任务跑着看，后面再补"), "{c}");
+        assert!(c.contains("\n2. 不动 binlog，用 comet 日志做"), "{c}");
+        // 选项超 6 个只列前 6
+        let many: Vec<String> = (1..=8).map(|i| format!("选项{i}")).collect();
+        let c2 = ask_content("q", &many);
+        assert!(c2.contains("6. 选项6") && !c2.contains("7. 选项7"), "{c2}");
+        // 超长选项被截到 80 字
+        let long = vec!["啊".repeat(200)];
+        let c3 = ask_content("q", &long);
+        assert!(c3.contains(&"啊".repeat(80)) && !c3.contains(&"啊".repeat(81)));
     }
 }
 
