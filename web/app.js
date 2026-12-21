@@ -10,14 +10,20 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
-  // 运行时状态：当前 profile（--all 时可切）、是否允许写
+  // 运行时状态：当前 profile（--all 时可切）、当前节点（联机只读）、是否允许写
   let CUR_PROFILE = "";
+  let CUR_NODE = "";
   let WRITE = false;
   let ALL = false;
 
   function withProfile(path) {
-    if (!CUR_PROFILE) return path;
-    return path + (path.includes("?") ? "&" : "?") + "profile=" + encodeURIComponent(CUR_PROFILE);
+    let out = path;
+    const add = (k, v) => {
+      out += (out.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
+    };
+    if (CUR_PROFILE) add("profile", CUR_PROFILE);
+    if (CUR_NODE) add("node", CUR_NODE);
+    return out;
   }
 
   async function api(path) {
@@ -98,8 +104,8 @@
     pp.textContent = d.paused ? "⏸ 已暂停" : "▶️ 运行中";
     pp.className = "pill " + (d.paused ? "warn" : "ok");
 
-    // 写模式：暂停/恢复按钮
-    WRITE = !!d.write;
+    // 写模式：暂停/恢复按钮（远端节点只读，不给写按钮）
+    WRITE = !!d.write && !CUR_NODE;
     const wa = $("write-actions");
     if (WRITE) {
       wa.classList.remove("hidden");
@@ -109,9 +115,11 @@
     } else {
       wa.classList.add("hidden");
     }
+    // 联机节点选择器（nodes.toml 有远端节点才显示）
+    initNodes().catch(() => {});
     // 多 profile 选择器
     ALL = !!d.all;
-    if (ALL) initProfiles(d.profile || "default").catch(() => {});
+    if (ALL && !CUR_NODE) initProfiles(d.profile || "default").catch(() => {});
     if (!CUR_PROFILE && d.profile && d.profile !== "default") CUR_PROFILE = d.profile;
 
     const cards = [
@@ -345,6 +353,38 @@
     $("log-out").textContent = typeof txt === "string" ? txt : JSON.stringify(txt, null, 2);
   }
 
+  // ---------------- 节点切换（联机只读） ----------------
+  let nodesInit = false;
+  async function initNodes() {
+    if (nodesInit) return;
+    nodesInit = true;
+    let d;
+    try {
+      d = await api("/api/nodes");
+    } catch (e) {
+      return;
+    }
+    const list = d.nodes || [];
+    if (list.length <= 1) return; // 没配远端节点不显示选择器
+    const sel = $("node-sel");
+    sel.innerHTML = list
+      .map((n) => `<option value="${esc(n.name)}"${n.local ? " selected" : ""}>${esc(n.local ? "本机" : n.name)}</option>`)
+      .join("");
+    sel.classList.remove("hidden");
+    sel.addEventListener("change", () => {
+      CUR_NODE = sel.value === "local" ? "" : sel.value;
+      CUR_PROFILE = "";
+      $("profile-sel").classList.add("hidden");
+      loadedTabs = {}; // 换节点后所有标签重新拉
+      curSession = null;
+      $("sess-view").classList.add("hidden");
+      $("sess-list").classList.remove("hidden");
+      showTab(curTab);
+      loadStatus().catch(() => {});
+      restartSSE();
+    });
+  }
+
   // ---------------- profile 切换（--all） ----------------
   let profInit = false;
   async function initProfiles(cur) {
@@ -464,11 +504,17 @@
     };
   }
 
-  // 切 profile 后重连 SSE（快照跟着 profile 走）
+  // 切 profile/节点后重连 SSE（快照跟着走；远端节点不做 SSE）
   function restartSSE() {
     if (es) {
       es.close();
       es = null;
+    }
+    if (CUR_NODE) {
+      const p = $("pill-live");
+      p.textContent = "live: 远端只读";
+      p.className = "pill warn";
+      return;
     }
     startSSE();
   }

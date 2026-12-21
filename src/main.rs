@@ -157,6 +157,7 @@ enum Cmd {
     /// Web 控制台：概览/会话/用量/Cron/记忆/日志/子代理；默认只读（P0）
     /// --allow-write 开 pause/resume、cron 启停、记忆编辑（P1，POST 需 X-Requested-With 头防 CSRF）
     /// --all 可查看其他 profile（P2，?profile= 参数）
+    /// --nodes 联机只读看其它服务器（P3，nodes.toml 登记远端 dashboard，?node= 代理）
     Dashboard {
         /// 监听地址（默认仅本机 127.0.0.1:8787）
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -167,6 +168,9 @@ enum Cmd {
         /// 列出并可查看全部 profile（默认只看当前）
         #[arg(long)]
         all: bool,
+        /// 联机节点注册表（默认读 <data_dir>/nodes.toml；给了路径必须存在且合法）
+        #[arg(long, default_value = "")]
+        nodes: String,
     },
 }
 
@@ -678,8 +682,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
-        Cmd::Dashboard { bind, allow_write, all } => {
-            dashboard::run(&bind, allow_write, all).await?;
+        Cmd::Dashboard { bind, allow_write, all, nodes } => {
+            dashboard::run(&bind, allow_write, all, if nodes.is_empty() { None } else { Some(nodes.as_str()) }).await?;
         }
         Cmd::Pause { reason } => {
             let p = config::pause(&reason)?;

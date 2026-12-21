@@ -31,6 +31,17 @@ pub const LOG_UNITS: &[&str] = &["qq", "wecom", "weixin"];
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 const CSRF_HEADER_VALUE: &str = "lyzbot-dashboard";
+/// 联机节点注册表文件名（<data_dir>/nodes.toml）
+pub const NODES_FILE: &str = "nodes.toml";
+
+/// 联机只读节点（nodes.toml 的 [[nodes]]：name/url/token 或 token_file）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub name: String,
+    /// 远端 dashboard 的 base url，形如 http://127.0.0.1:8788（经 SSH 隧道/chisel 暴露，不支持 https）
+    pub url: String,
+    pub token: String,
+}
 
 pub struct Ctx {
     /// <LYZBOT_HOME 或 ~/.lyzbot>
@@ -42,6 +53,8 @@ pub struct Ctx {
     pub write: bool,
     /// 是否允许看其他 profile
     pub all: bool,
+    /// 联机只读节点（空 = 不联机）
+    pub nodes: Vec<Node>,
 }
 
 /// 读/建 dashboard token：<data_dir>/dashboard_token（0600），32 位 hex
@@ -70,23 +83,44 @@ fn load_or_create_token(data_dir: &Path) -> Result<String> {
 }
 
 /// `lyzbot dashboard` 入口
-pub async fn run(bind: &str, write: bool, all: bool) -> Result<()> {
+pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>) -> Result<()> {
     let data_dir = crate::config::data_dir();
     let token = load_or_create_token(&data_dir)?;
     let base = crate::config::home_dir_default();
+    let nodes = match nodes_path.filter(|p| !p.is_empty()) {
+        Some(p) => load_nodes(Path::new(p)).map_err(|e| anyhow::anyhow!(e))?,
+        None => {
+            let def = data_dir.join(NODES_FILE);
+            if def.exists() {
+                load_nodes(&def).map_err(|e| anyhow::anyhow!(e))?
+            } else {
+                Vec::new()
+            }
+        }
+    };
     let ctx = Arc::new(Ctx {
         base,
         current: crate::config::profile(),
         token,
         write,
         all,
+        nodes,
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
     println!("dashboard: http://{bind}/?t={}", ctx.token);
     println!(
-        "（{}；{}；token 在 <data_dir>/dashboard_token）",
+        "（{}；{}；{}；token 在 <data_dir>/dashboard_token）",
         if write { "读写模式 --allow-write" } else { "只读模式（加 --allow-write 开 pause/resume/cron/memory 写操作）" },
-        if all { "多 profile --all" } else { "仅当前 profile" }
+        if all { "多 profile --all" } else { "仅当前 profile" },
+        if ctx.nodes.is_empty() {
+            "单机（no nodes.toml）".to_string()
+        } else {
+            format!(
+                "联机只读节点 {} 个: {}",
+                ctx.nodes.len(),
+                ctx.nodes.iter().map(|n| format!("{}={}", n.name, n.url)).collect::<Vec<_>>().join(", ")
+            )
+        }
     );
     if !is_loopback(bind) {
         println!("⚠️ 绑定的是非回环地址：请自行加防火墙/反代 TLS，token 会经明文传输");
@@ -152,6 +186,161 @@ fn prof_reject(prof: &str) -> Resp {
         Resp::err(400, "profile 名非法")
     } else {
         Resp::err(403, "未开启 --all：只能访问当前 profile")
+    }
+}
+
+// ---------------- 联机只读节点（nodes.toml + GET 代理） ----------------
+
+fn valid_node_name(n: &str) -> bool {
+    !n.is_empty()
+        && n != "local"
+        && n.len() <= 32
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// "http://host[:port][/prefix]" → (host, port, prefix)
+fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (hp, prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, String::new()),
+    };
+    if hp.is_empty() {
+        return None;
+    }
+    let (host, port) = match hp.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+        None => (hp.to_string(), 80),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, prefix))
+}
+
+/// 解析 nodes.toml 内容：[[nodes]] name/url/token（或 token_file，相对 nodes.toml 所在目录）
+fn parse_nodes(text: &str, dir: &Path) -> Result<Vec<Node>, String> {
+    let v: toml::Value = toml::from_str(text).map_err(|e| format!("nodes.toml 解析失败: {e}"))?;
+    let arr = v.get("nodes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut out: Vec<Node> = Vec::new();
+    for (i, it) in arr.iter().enumerate() {
+        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if !valid_node_name(&name) {
+            return Err(format!("第 {} 个节点 name 非法（需 [A-Za-z0-9_-]{{1,32}} 且不能是 local）: {name:?}", i + 1));
+        }
+        if out.iter().any(|n| n.name == name) {
+            return Err(format!("节点名重复: {name}"));
+        }
+        let url = it
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if parse_http_url(&url).is_none() {
+            return Err(format!("节点 {name} 的 url 必须是 http://host[:port]（经本机隧道/回环，不支持 https）: {url:?}"));
+        }
+        let mut token = it.get("token").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if token.is_empty() {
+            if let Some(p) = it.get("token_file").and_then(|x| x.as_str()) {
+                let p = if Path::new(p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
+                token = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("节点 {name} 读 token_file 失败 ({}): {e}", p.display()))?
+                    .trim()
+                    .to_string();
+            }
+        }
+        if token.len() < 16 {
+            return Err(format!("节点 {name} 缺少 token（>=16 字符）或 token_file"));
+        }
+        out.push(Node { name, url, token });
+    }
+    Ok(out)
+}
+
+fn load_nodes(path: &Path) -> Result<Vec<Node>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+    parse_nodes(&text, path.parent().unwrap_or(Path::new(".")))
+}
+
+fn q_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str) -> Result<(u16, String, String), String> {
+    let fut = async {
+        let mut s = TcpStream::connect((host, port)).await.map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.map_err(|e| format!("发送失败: {e}"))?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.map_err(|e| format!("读取失败: {e}"))?;
+        let txt = String::from_utf8_lossy(&buf).to_string();
+        let (head, body) = txt.split_once("\r\n\r\n").ok_or_else(|| "响应格式异常".to_string())?;
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let ctype = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-type") { Some(v.trim().to_string()) } else { None }
+            })
+            .unwrap_or_else(|| "application/json; charset=utf-8".to_string());
+        Ok((code, ctype, body.to_string()))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+        Ok(r) => r,
+        Err(_) => Err("超时（5s）".to_string()),
+    }
+}
+
+/// 联机只读代理：只放行固定只读 GET 端点（白名单），参数透传（去掉 t/node），远端 token 由服务端带上
+async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, name: &str) -> Resp {
+    let Some(node) = ctx.nodes.iter().find(|n| n.name == name) else {
+        return Resp::err(404, &format!("未知节点: {name}（请在 nodes.toml 里登记）"));
+    };
+    let allowed = matches!(
+        path,
+        "/api/status"
+            | "/api/sessions"
+            | "/api/usage"
+            | "/api/cron"
+            | "/api/memory"
+            | "/api/subagents"
+            | "/api/profiles"
+            | "/api/logs"
+            | "/api/skills"
+            | "/api/tools"
+    ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"));
+    if !allowed {
+        return Resp::err(400, &format!("节点代理不支持该端点: {path}"));
+    }
+    let Some((host, port, prefix)) = parse_http_url(&node.url) else {
+        return Resp::err(500, &format!("节点 {} 的 url 非法", node.name));
+    };
+    let qs: String = q
+        .iter()
+        .filter(|(k, _)| k != "t" && k != "node")
+        .map(|(k, v)| format!("{}={}", q_encode(k), q_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let target = format!("{prefix}{path}{}", if qs.is_empty() { String::new() } else { format!("?{qs}") });
+    match node_get(&host, port, &target, &node.token).await {
+        Ok((code, ctype, body)) => Resp::text(code, &ctype, body),
+        Err(e) => Resp::err(502, &format!("节点 {} 不可达: {e}", node.name)),
     }
 }
 
@@ -384,7 +573,9 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
 
     let mut resp = if method == "POST" {
-        if !ctx.write {
+        if query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false) {
+            Resp::err(403, "只读联机：远端节点暂不支持写操作")
+        } else if !ctx.write {
             Resp::err(403, "只读模式：启动时加 --allow-write 才能写操作")
         } else if hget("x-requested-with") != CSRF_HEADER_VALUE {
             Resp::err(403, "缺少 X-Requested-With: lyzbot-dashboard（CSRF 保护）")
@@ -396,6 +587,13 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
             }
         }
     } else if path == "/api/events" {
+        if let Some(n) = query_get(&q, "node") {
+            if !n.is_empty() && n != "local" {
+                let r = Resp::err(400, "SSE 只支持本地节点（远端是只读拉取，不做长连接）");
+                let _ = write_resp(&mut sock, &r, head_only).await;
+                return;
+            }
+        }
         let prof = prof_param(&ctx, &q);
         if prof_dir(&ctx, &prof).is_none() {
             let r = prof_reject(&prof);
@@ -404,6 +602,8 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         }
         handle_sse(sock, ctx, prof).await;
         return;
+    } else if let Some(n) = query_get(&q, "node").filter(|n| !n.is_empty() && *n != "local") {
+        proxy_node(&path, &q, &ctx, n).await
     } else {
         route(&path, &q, &ctx)
     };
@@ -430,6 +630,7 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/memory" => api_memory(ctx, q),
         "/api/subagents" => api_subagents(ctx, q),
         "/api/profiles" => api_profiles(ctx),
+        "/api/nodes" => api_nodes(ctx),
         "/api/logs" => api_logs(q),
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
@@ -570,6 +771,14 @@ fn api_profiles(ctx: &Ctx) -> Resp {
         "profiles": out,
         "current": if ctx.current.is_empty() { "default".to_string() } else { ctx.current.clone() }
     }))
+}
+
+fn api_nodes(ctx: &Ctx) -> Resp {
+    let mut nodes = vec![json!({"name": "local", "local": true, "url": ""})];
+    for n in &ctx.nodes {
+        nodes.push(json!({"name": n.name, "local": false, "url": n.url}));
+    }
+    Resp::json(&json!({"nodes": nodes}))
 }
 
 fn api_sessions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
@@ -822,6 +1031,11 @@ fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 // ---------------- POST 写操作（仅 --allow-write；调用方已验 token + CSRF 头） ----------------
 
 fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Resp {
+    if let Some(n) = query_get(q, "node") {
+        if !n.is_empty() && n != "local" {
+            return Resp::err(403, "只读联机：远端节点暂不支持写操作");
+        }
+    }
     let prof = prof_param(ctx, q);
     let Some(dir) = prof_dir(ctx, &prof) else {
         return prof_reject(&prof);
@@ -963,11 +1177,11 @@ mod tests {
     use super::*;
 
     fn mk_ctx(base: PathBuf, token: &str, write: bool, all: bool) -> Ctx {
-        Ctx { base, current: String::new(), token: token.to_string(), write, all }
+        Ctx { base, current: String::new(), token: token.to_string(), write, all, nodes: Vec::new() }
     }
 
     fn mk_ctx_cur(base: PathBuf, token: &str, write: bool, all: bool, current: &str) -> Ctx {
-        Ctx { base, current: current.to_string(), token: token.to_string(), write, all }
+        Ctx { base, current: current.to_string(), token: token.to_string(), write, all, nodes: Vec::new() }
     }
 
     #[test]
@@ -1644,5 +1858,208 @@ mod tests {
         assert_eq!(snap["messages"], 2);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---------------- 联机只读节点（nodes.toml + ?node= 代理） ----------------
+
+    #[test]
+    fn nodes_toml_parsing_and_url() {
+        let dir = std::env::temp_dir().join(format!("lyzbot-dash-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tok.txt"), "0123456789abcdef\n").unwrap();
+        let text = r#"
+[[nodes]]
+name = "strix"
+url = "http://127.0.0.1:8788/"
+token = "abcdef0123456789"
+
+[[nodes]]
+name = "spark"
+url = "http://127.0.0.1:8789"
+token_file = "tok.txt"
+"#;
+        let nodes = parse_nodes(text, &dir).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "strix");
+        assert_eq!(nodes[0].url, "http://127.0.0.1:8788"); // 去尾 /
+        assert_eq!(nodes[0].token, "abcdef0123456789");
+        assert_eq!(nodes[1].token, "0123456789abcdef"); // token_file 相对 nodes.toml 目录
+        // 各种非法配置
+        let bad = |t: &str| parse_nodes(t, &dir).is_err();
+        assert!(bad("[[nodes]]\nname='local'\nurl='http://x:1'\ntoken='0123456789abcdef'"));
+        assert!(bad("[[nodes]]\nname='a b'\nurl='http://x:1'\ntoken='0123456789abcdef'"));
+        assert!(bad("[[nodes]]\nname='a'\nurl='https://x:1'\ntoken='0123456789abcdef'"));
+        assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken='short'"));
+        assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken='0123456789abcdef'\n[[nodes]]\nname='a'\nurl='http://y:1'\ntoken='0123456789abcdef'"));
+        assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken_file='nope.txt'"));
+        assert!(parse_nodes("", &dir).unwrap().is_empty());
+        // url 解析
+        assert_eq!(parse_http_url("http://127.0.0.1:8788").unwrap(), ("127.0.0.1".to_string(), 8788, String::new()));
+        assert_eq!(parse_http_url("http://10.0.0.2").unwrap(), ("10.0.0.2".to_string(), 80, String::new()));
+        assert_eq!(parse_http_url("http://h:1/pre").unwrap(), ("h".to_string(), 1, "/pre".to_string()));
+        assert!(parse_http_url("https://x:1").is_none());
+        assert!(parse_http_url("http://:1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nodes_readonly_proxy() {
+        // 远端节点：独立 data dir + token；就算远端开了 --allow-write，经中心也只读
+        let rbase = mk_base("node-remote");
+        {
+            let c = rusqlite::Connection::open(rbase.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','远端巡检','local',1,'')", [])
+                .unwrap();
+            c.execute("INSERT INTO memories(content,ts,store) VALUES('远端记忆',1,'memory')", []).unwrap();
+        }
+        let raddr = start_server(mk_ctx(rbase.clone(), "tok-remote-123456", true, true)).await;
+
+        let base = mk_base("node-central");
+        let mut ctx = mk_ctx(base.clone(), "tok-c-123456", true, true);
+        ctx.nodes = vec![Node {
+            name: "strix".to_string(),
+            url: format!("http://{raddr}"),
+            token: "tok-remote-123456".to_string(),
+        }];
+        let addr = start_server(ctx).await;
+        let tok = "t=tok-c-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // /api/nodes：local 在前，远端在后，不泄漏远端 token
+        let (c, b) = http_req(addr, "GET", &format!("/api/nodes?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["nodes"][0]["name"], "local");
+        assert_eq!(v["nodes"][0]["local"], true);
+        assert_eq!(v["nodes"][1]["name"], "strix");
+        assert_eq!(v["nodes"][1]["local"], false);
+        assert!(!b.contains("tok-remote"), "不得泄漏远端 token: {b}");
+
+        // 各只读端点经代理打到远端
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["model"], "m1");
+        assert_eq!(v["messages"], 2);
+        assert_eq!(v["cron"], 1);
+
+        let (c, b) = http_req(addr, "GET", &format!("/api/sessions?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["sessions"][0]["session"], "qq:c2c:test");
+
+        let (c, b) = http_req(
+            addr,
+            "GET",
+            &format!("/api/sessions/qq%3Ac2c%3Atest/messages?{tok}&node=strix&limit=1"),
+            "",
+            "",
+        )
+        .await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["id"], 2);
+
+        let (c, b) = http_req(addr, "GET", &format!("/api/cron?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["cron"][0]["prompt"], "远端巡检");
+
+        let (c, b) = http_req(addr, "GET", &format!("/api/memory?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["memories"][0]["content"], "远端记忆");
+
+        // node=local 等价于本机
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&node=local"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["messages"], 2);
+
+        // 未知节点 404；非白名单端点不代理 400
+        let (c, _) = http_req(addr, "GET", &format!("/api/status?{tok}&node=nope"), "", "").await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "GET", &format!("/api/nodes?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "GET", &format!("/?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 400);
+
+        // SSE 不支持远端节点
+        let txt = raw_req(addr, &format!("GET /api/events?{tok}&node=strix HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+        assert!(txt.starts_with("HTTP/1.1 400"), "{txt}");
+
+        // POST 到远端 → 403，且远端未落盘/库未变（即使远端自己开了 --allow-write）
+        let (c, b) = http_req(addr, "POST", &format!("/api/pause?{tok}&node=strix"), csrf, "{}").await;
+        assert_eq!(c, 403, "body={b}");
+        assert!(b.contains("远端"), "body={b}");
+        assert!(!rbase.join("PAUSED").exists());
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/cron/1/toggle?{tok}&node=strix"),
+            csrf,
+            r#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(c, 403);
+        let rc = rusqlite::Connection::open(rbase.join("lyzbot.db")).unwrap();
+        assert_eq!(rc.query_row::<i64, _, _>("SELECT enabled FROM cron WHERE id=1", [], |r| r.get(0)).unwrap(), 1);
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/memory/1?{tok}&node=strix"),
+            csrf,
+            r#"{"content":"x"}"#,
+        )
+        .await;
+        assert_eq!(c, 403);
+        assert_eq!(
+            rc.query_row::<String, _, _>("SELECT content FROM memories WHERE id=1", [], |r| r.get(0)).unwrap(),
+            "远端记忆"
+        );
+
+        // 远端只读模式（write=false）同样可被代理读
+        let rbase2 = mk_base("node-ro");
+        let raddr2 = start_server(mk_ctx(rbase2.clone(), "tok-remote2-123456", false, false)).await;
+        let base2 = mk_base("node-central2");
+        let mut ctx2 = mk_ctx(base2.clone(), "tok-c2-123456", false, false);
+        ctx2.nodes = vec![Node {
+            name: "ro".to_string(),
+            url: format!("http://{raddr2}"),
+            token: "tok-remote2-123456".to_string(),
+        }];
+        let addr2 = start_server(ctx2).await;
+        let (c, b) = http_req(addr2, "GET", "/api/status?t=tok-c2-123456&node=ro", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["messages"], 2);
+
+        // 节点不可达 → 502
+        let mut down = mk_ctx(base.clone(), "tok-c-123456", false, false);
+        down.nodes = vec![Node {
+            name: "dead".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
+            token: "0123456789abcdef".to_string(),
+        }];
+        let daddr = start_server(down).await;
+        let (c, b) = http_req(daddr, "GET", &format!("/api/status?{tok}&node=dead"), "", "").await;
+        assert_eq!(c, 502, "body={b}");
+
+        // 远端 token 错 → 透传 401（中心不乱改状态码）
+        let mut wrong = mk_ctx(base.clone(), "tok-c-123456", false, false);
+        wrong.nodes = vec![Node {
+            name: "strix".to_string(),
+            url: format!("http://{raddr}"),
+            token: "wrong-token-000000".to_string(),
+        }];
+        let waddr = start_server(wrong).await;
+        let (c, _) = http_req(waddr, "GET", &format!("/api/status?{tok}&node=strix"), "", "").await;
+        assert_eq!(c, 401);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+        let _ = std::fs::remove_dir_all(&rbase);
+        let _ = std::fs::remove_dir_all(&rbase2);
     }
 }

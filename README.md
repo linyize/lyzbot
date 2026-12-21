@@ -71,7 +71,21 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
 | `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
-| `dashboard [--bind 127.0.0.1:8787] [--allow-write] [--all]` | Web 控制台（零依赖内嵌 HTTP+SSE）：概览/会话/用量/Cron/记忆/子代理/日志；默认只读；`--allow-write` 开 pause/resume、cron 启停、记忆编辑（POST 需 `X-Requested-With: lyzbot-dashboard` 防 CSRF）；`--all` 才可切其他 profile（未开时跨 profile 请求 403）；token 在 `<data_dir>/dashboard_token` |
+| `dashboard [--bind 127.0.0.1:8787] [--allow-write] [--all] [--nodes nodes.toml]` | Web 控制台（零依赖内嵌 HTTP+SSE）：概览/会话/用量/Cron/记忆/子代理/日志；默认只读；`--allow-write` 开 pause/resume、cron 启停、记忆编辑（POST 需 `X-Requested-With: lyzbot-dashboard` 防 CSRF）；`--all` 才可切其他 profile（未开时跨 profile 请求 403）；`--nodes`/`<data_dir>/nodes.toml` 联机只读看其它服务器（`?node=` 由服务端代理，远端写操作恒 403）；token 在 `<data_dir>/dashboard_token` |
+
+### 联机只读（多服务器组网，P3）
+
+一个中心 dashboard 看多台机器，**只读**、零新端口：
+
+```toml
+# <data_dir>/nodes.toml（或 --nodes <path>）
+[[nodes]]
+name = "strix"                       # [A-Za-z0-9_-]，不能叫 local
+url = "http://127.0.0.1:8788"        # 远端 dashboard 经本机隧道/回环的地址
+token_file = "/path/to/strix/dashboard_token"   # 或 token = "<32 hex>"
+```
+
+每台被看的机器：`lyzbot dashboard --bind 127.0.0.1:8787`（默认只读），跨机连通走 SSH 端口转发或 chisel 反向隧道（见对应 skill），中心只连 nodes.toml 里登记的回环地址；中心 `?node=<name>` 由服务端代带 Bearer token 拉远端只读端点（status/sessions/messages/usage/cron/memory/subagents/profiles/logs/skills/tools，参数透传），远端写操作恒 403、SSE 仅本地、节点不可达 502。
 
 ## 工具协议（子进程 JSONL）
 
