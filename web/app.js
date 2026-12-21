@@ -155,12 +155,18 @@
       .map((x) => {
         const tot = x.prompt + x.completion;
         const w = Math.max(1, Math.round((tot / max) * 100));
-        return `<div class="bar-row"><span class="bar-label">${esc(x.day)}</span><span class="bar-track"><span class="bar-fill" style="display:block;width:${w}%"></span></span><span class="bar-val">${fmtNum(
+        return `<div class="bar-row"><span class="bar-label">${esc(x.day)}</span><span class="bar-track"><span class="bar-fill" data-w="${w}"></span></span><span class="bar-val">${fmtNum(
           x.prompt
         )} + ${fmtNum(x.completion)}</span></div>`;
       })
       .join("");
     $("usage-days").innerHTML = `<h2>近 30 天（prompt + completion）</h2>${bars || '<div class="dim">（无用量记录）</div>'}`;
+    // CSP 禁 inline style 属性，宽度用 CSSOM 赋（允许）
+    $("usage-days")
+      .querySelectorAll(".bar-fill")
+      .forEach((el) => {
+        el.style.width = el.dataset.w + "%";
+      });
     const rows = (d.by_session || [])
       .map(
         (s) =>
@@ -275,9 +281,11 @@
     };
   }
 
-  // 首屏
-  showTab("overview");
-  startSSE();
+  // 首屏（支持 #tab=sessions 之类深链；hash 带 nosse 时不连 SSE，截图/离线调试用）
+  const hm = location.hash.match(/tab=([a-z]+)/);
+  showTab(hm && loaders[hm[1]] ? hm[1] : "overview");
+  loadStatus().catch(() => {}); // 填充 header 徽章（非概览标签也要有）
+  if (!location.hash.includes("nosse")) startSSE();
   // 低频兜底刷新
   setInterval(() => {
     if (document.hidden) return;

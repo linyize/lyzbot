@@ -74,7 +74,7 @@ pre {
 .bar-row { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 12px; }
 .bar-label { width: 92px; color: var(--dim); }
 .bar-track { flex: 1; background: var(--panel); border-radius: 4px; height: 12px; overflow: hidden; }
-.bar-fill { background: var(--accent); height: 100%; }
+.bar-fill { background: var(--accent); height: 100%; display: block; width: 0; }
 .bar-val { width: 110px; text-align: right; color: var(--dim); }
 .hidden { display: none; }
 #sess-view .head { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; }
