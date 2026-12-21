@@ -105,6 +105,10 @@ pub struct WeixinClient {
     session: StdMutex<Option<Session>>,
     cursor: StdMutex<String>,
     context_tokens: StdMutex<HashMap<String, String>>,
+    /// 打字票据缓存：user → (typing_ticket, 取得时刻)；TTL 600s
+    typing_cache: StdMutex<HashMap<String, (String, std::time::Instant)>>,
+    /// 正在「输入中」的用户（后台任务定时刷新；回复时移出并停掉）
+    typing_users: StdMutex<std::collections::HashSet<String>>,
     seq: AtomicU64,
     /// 测试用：覆盖 API/CDN 基地址（mock server）
     override_base: Option<String>,
@@ -137,6 +141,8 @@ impl WeixinClient {
             session: StdMutex::new(session),
             cursor: StdMutex::new(cursor),
             context_tokens: StdMutex::new(context_tokens),
+            typing_cache: StdMutex::new(HashMap::new()),
+            typing_users: StdMutex::new(std::collections::HashSet::new()),
             seq: AtomicU64::new(1),
             override_base: None,
             override_cdn: None,
@@ -419,6 +425,23 @@ impl WeixinClient {
     // ------------------------------------------------------------------
 
     pub async fn run(self: Arc<Self>, tx: Sender<Inbound>) -> Result<()> {
+        // 打字状态刷新：微信打字状态约 5 秒过期，定时重发（官方 weixin 插件 2s 一次）
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(this.cfg.typing_refresh_ms())).await;
+                    let users: Vec<String> =
+                        this.typing_users.lock().unwrap().iter().cloned().collect();
+                    for u in users {
+                        if !this.typing_users.lock().unwrap().contains(&u) {
+                            continue; // 期间已回复完毕
+                        }
+                        this.set_typing(&u, true).await;
+                    }
+                }
+            });
+        }
         let mut fails = 0u32;
         loop {
             if !self.has_session() {
@@ -437,7 +460,7 @@ impl WeixinClient {
         }
     }
 
-    async fn poll_once(&self, tx: &Sender<Inbound>) -> Result<()> {
+    async fn poll_once(self: &Arc<Self>, tx: &Sender<Inbound>) -> Result<()> {
         let buf = self.cursor.lock().unwrap().clone();
         let body = json!({
             "get_updates_buf": buf,
@@ -483,7 +506,7 @@ impl WeixinClient {
         Ok(())
     }
 
-    async fn handle_msg(&self, m: &Value, tx: &Sender<Inbound>) {
+    async fn handle_msg(self: &Arc<Self>, m: &Value, tx: &Sender<Inbound>) {
         // 只处理用户发的消息（message_type: 1=USER, 2=BOT）
         if m["message_type"].as_i64().unwrap_or(0) != 1 {
             return;
@@ -580,6 +603,7 @@ impl WeixinClient {
         if content.is_empty() {
             return;
         }
+        self.typing_begin(&from);
         let _ = tx
             .send(Inbound {
                 target: Target::Single(from.clone()),
@@ -655,9 +679,81 @@ impl WeixinClient {
             .unwrap_or_default()
     }
 
+    /// 取/刷新 typing_ticket（ilink/bot/getconfig，TTL 600s；官方 weixin 插件同款）
+    async fn typing_ticket(&self, user: &str) -> Option<String> {
+        {
+            let m = self.typing_cache.lock().unwrap();
+            if let Some((t, at)) = m.get(user) {
+                if at.elapsed().as_secs() < 600 {
+                    return Some(t.clone());
+                }
+            }
+        }
+        let mut body = json!({ "ilink_user_id": user });
+        let ctx = self.context_for(user);
+        if !ctx.is_empty() {
+            body["context_token"] = json!(ctx);
+        }
+        let r = self
+            .post_api("ilink/bot/getconfig", &body, true, self.cfg.api_timeout())
+            .await
+            .ok()?;
+        let t = r["typing_ticket"].as_str().unwrap_or("").trim().to_string();
+        if t.is_empty() {
+            return None;
+        }
+        let mut m = self.typing_cache.lock().unwrap();
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(user.to_string(), (t.clone(), std::time::Instant::now()));
+        Some(t)
+    }
+
+    /// 发/停「对方正在输入…」（ilink/bot/sendtyping：status 1=开始 2=停止；失败只记 debug）
+    pub async fn set_typing(&self, user: &str, on: bool) {
+        if !self.cfg.typing_enabled() {
+            return;
+        }
+        let Some(ticket) = self.typing_ticket(user).await else {
+            return;
+        };
+        let payload = json!({
+            "ilink_user_id": user,
+            "typing_ticket": ticket,
+            "status": if on { 1 } else { 2 }
+        });
+        if let Err(e) = self
+            .post_api("ilink/bot/sendtyping", &payload, true, self.cfg.api_timeout())
+            .await
+        {
+            tracing::debug!("微信 typing {} 失败: {e:#}", if on { "start" } else { "stop" });
+        }
+    }
+
+    /// 某用户开始处理：显示打字状态并加入刷新集合
+    fn typing_begin(self: &Arc<Self>, user: &str) {
+        if !self.cfg.typing_enabled() {
+            return;
+        }
+        self.typing_users.lock().unwrap().insert(user.to_string());
+        let this = self.clone();
+        let u = user.to_string();
+        tokio::spawn(async move { this.set_typing(&u, true).await; });
+    }
+
+    /// 某用户开始正式回复：移出刷新集合并立即停掉打字状态
+    async fn typing_end(&self, user: &str) {
+        let was = self.typing_users.lock().unwrap().remove(user);
+        if was {
+            self.set_typing(user, false).await;
+        }
+    }
+
     /// 回复文本（按 1800 字切片；context_token 为空时回退到最近缓存的 token）
     pub async fn respond(&self, target: &Target, context_token: &str, content: &str) -> Result<()> {
         let to = target.user();
+        self.typing_end(to).await;
         for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
             let ctx = if !context_token.is_empty() {
                 context_token.to_string()
@@ -700,6 +796,7 @@ impl WeixinClient {
     /// 发送本地附件（图片/视频/文件）：AES-128-ECB 加密上传 CDN 后在 sendmessage 中引用
     pub async fn send_media(&self, target: &Target, context_token: &str, path: &str) -> Result<()> {
         let to = target.user();
+        self.typing_end(to).await;
         let data = std::fs::read(path).with_context(|| format!("读附件 {path}"))?;
         if data.is_empty() {
             bail!("附件为空: {path}");
@@ -1302,6 +1399,7 @@ mod tests {
 
         // 2) 长轮询收消息（用户消息 + 机器人回声应被过滤）
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let client = Arc::new(client);
         client.poll_once(&tx).await.unwrap();
         let inb = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await

@@ -317,6 +317,12 @@ pub struct WeixinCfg {
     /// 媒体上传/下载超时秒（默认 120）
     #[serde(default)]
     pub media_timeout_seconds: Option<u64>,
+    /// 处理耗时消息时给用户显示「对方正在输入…」（默认 true；false = 关闭）
+    #[serde(default)]
+    pub typing_enabled: Option<bool>,
+    /// 打字状态刷新间隔秒（默认 3；微信打字状态约 5 秒过期，Hermes weixin 为 2 秒）
+    #[serde(default)]
+    pub typing_refresh_seconds: Option<f64>,
 }
 
 impl WeixinCfg {
@@ -340,6 +346,12 @@ impl WeixinCfg {
     }
     pub fn media_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.media_timeout_seconds.unwrap_or(120).max(1))
+    }
+    pub fn typing_enabled(&self) -> bool {
+        self.typing_enabled.unwrap_or(true)
+    }
+    pub fn typing_refresh_ms(&self) -> u64 {
+        (self.typing_refresh_seconds.unwrap_or(3.0).clamp(1.0, 60.0) * 1000.0) as u64
     }
 }
 
@@ -579,6 +591,8 @@ reconnect_backoff_seconds = 0
         assert_eq!(c.chunk_chars_val(), 1800);
         assert_eq!(c.chunk_delay_ms(), 150);
         assert_eq!(c.media_timeout().as_secs(), 120);
+        assert!(c.typing_enabled());
+        assert_eq!(c.typing_refresh_ms(), 3000);
         assert!(c.base_url.is_none() && c.cdn_base_url.is_none());
         let c2: WeixinCfg = toml::from_str(
             r#"
@@ -601,5 +615,8 @@ media_timeout_seconds = 30
         assert_eq!(c2.chunk_chars_val(), 500);
         assert_eq!(c2.chunk_delay_ms(), 0);
         assert_eq!(c2.media_timeout().as_secs(), 30);
+        let c3: WeixinCfg = toml::from_str("typing_enabled = false\ntyping_refresh_seconds = 2\n").unwrap();
+        assert!(!c3.typing_enabled());
+        assert_eq!(c3.typing_refresh_ms(), 2000);
     }
 }

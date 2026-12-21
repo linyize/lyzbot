@@ -168,6 +168,8 @@ max_qr_refresh = 3               # 二维码最多刷新次数
 chunk_chars = 1800               # 单条文本分片字数
 chunk_delay_ms = 150             # 分片发送间隔（0 = 不等待）
 media_timeout_seconds = 120      # 媒体上传/下载超时
+typing_enabled = true            # 处理耗时消息时显示「对方正在输入…」（ilink sendtyping，默认开）
+typing_refresh_seconds = 3       # 打字状态刷新间隔（微信约 5 秒过期，官方插件 2 秒）
 ```
 > Hermes weixin 插件的 `dm_policy`/`group_policy`/`allow_from` 在 lyzbot 由顶层 `owners` 承担。
 
