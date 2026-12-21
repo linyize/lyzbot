@@ -1,0 +1,90 @@
+# Changelog
+
+格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按 [SemVer](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+### Added
+- `web_tools = true` 时自动不加载本地 `web_search`（与 `deepseek_web_search` 同源），避免两套搜索工具混淆；`web_fetch` 保留
+- 许可协议改为 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`）
+
+### Fixed
+- 企微选择题卡片选项不可见：改用 `sub_title_text`（问题）+ `horizontal_content_list`（编号→选项）替代被 `main_title.desc` 截断的拼装文本
+
+## [0.2.2] - 2026-12-21
+
+### Fixed
+- CI 打包步骤去掉 `| head`（Actions bash 带 `-o pipefail`，head 关管道致 tar/unzip SIGPIPE 退出码 2）
+
+## [0.2.1] - 2026-12-21
+
+### Added
+- Linux x86_64 发布包（ubuntu-22.04 runner，glibc 2.35）：`lyzbot-linux-x64-<ver>.tar.gz`
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- **macOS 支持 P0**：`lyzbot service`（LaunchAgent install/status/logs/uninstall，plist 内置 PATH/LANG/Background/KeepAlive/ThrottleInterval）
+- `terminal` 工具 POSIX 改登录 shell（`$SHELL -lc`，`login_shell=false` 可退 `-c`）+ 登录环境快照 `shell_env.json` + 跨 bash/zsh 状态 dump + SIGTERM→3s→SIGKILL 杀进程组
+- `doctor` 增 macOS 段（LaunchAgent 状态 / 二进制签名 / PATH / 日志目录）
+- `scripts/upgrade-macos.sh`、`INSTALL-macos.md`、`LYZBOT_HOME` 环境变量
+- Release 工作流加 macOS universal2（x86_64 + aarch64 lipo）zip
+
+## [0.1.11] - 2026-12-21
+
+### Fixed
+- `install-windows.ps1`：PowerShell 5.1 兼容（无 `-Encoding utf8NoBOM`）；`{PYTHON}` 写解析后的解释器绝对路径并优先 `py` 启动器
+
+## [0.1.10] - 2026-12-21
+
+### Added
+- QQ 单聊耗时回复显示「对方正在输入…」（`input_notify` msg_type=6）
+
+## [0.1.9] - 2026-12-21
+
+### Added
+- 微信通道耗时回复显示「对方正在输入…」（`ilink/bot/sendtyping` status=1）
+
+## [0.1.8] - 2026-12-21
+
+### Added
+- 企微耗时回复防「卡死」：延迟 1.5s 先发 stream 占位（`finish=false` 打字动画），每 15s 刷新并追加已等待秒数，最终回复复用同一 stream id 覆盖（`[wecom] progress_*` 可配）
+
+## [0.1.7] - 2026-12-21
+
+### Added
+- 企微限速补齐官方 doc/101463：每会话 1000 条/小时、素材上传 30 次/分 + 1000 次/时（滑动窗口 + 单测）
+
+## [0.1.6] - 2026-12-21
+
+### Added
+- `[qq]` / `[weixin]` 可配置项：api_base / token_url / gateway_url / chunk_chars / chunk_delay_ms 等
+
+## [0.1.5] - 2026-12-21
+
+### Added
+- `[wecom]` 可配置项对齐官方 AI Bot：websocket_url / heartbeat / chunk_chars / send_rate_per_min / dedupe_cache / 文本合并窗口 / media 上限
+
+## [0.1.4] - 2026-12-21
+
+### Added
+- Windows 发布包补全：工具脚本 / 工具 JSON 模板 / 审批规则 / 示例随包分发
+
+## [0.1.3] - 2026-12-21
+
+### Fixed
+- steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
+
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/linyize/lyzbot/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/linyize/lyzbot/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/linyize/lyzbot/compare/v0.1.11...v0.2.0
+[0.1.11]: https://github.com/linyize/lyzbot/compare/v0.1.10...v0.1.11
+[0.1.10]: https://github.com/linyize/lyzbot/compare/v0.1.9...v0.1.10
+[0.1.9]: https://github.com/linyize/lyzbot/compare/v0.1.8...v0.1.9
+[0.1.8]: https://github.com/linyize/lyzbot/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/linyize/lyzbot/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/linyize/lyzbot/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/linyize/lyzbot/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/linyize/lyzbot/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/linyize/lyzbot/releases/tag/v0.1.3

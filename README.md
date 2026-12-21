@@ -1,19 +1,74 @@
 # lyzbot
 
-低资源占用、高性能的 Rust agent harness —— 11MB 单二进制、空闲 ≈15MB；QQ + 企业微信 + 个人微信（ClawBot 官方通道）三通道，工具走子进程 JSONL 协议。
-安装：Linux 见 [INSTALL.md](INSTALL.md)，Windows 原生见 [INSTALL-windows.md](INSTALL-windows.md)。
+[![release](https://img.shields.io/github/v/release/linyize/lyzbot)](https://github.com/linyize/lyzbot/releases)
+[![platforms](https://img.shields.io/badge/platforms-linux%20%7C%20macos%20%7C%20windows-blue)](#快速开始)
+[![rust](https://img.shields.io/badge/rust-1.75%2B-orange)](https://www.rust-lang.org/)
+[![license](https://img.shields.io/badge/license-LicenseRef--MITNC--1.0-lightgrey)](./LICENSE)
+
+> 低资源占用、高性能的 Rust agent harness —— 11 MB 单二进制、空闲 ≈15 MB；
+> QQ + 企业微信 + 个人微信（ClawBot 官方通道）三通道，工具走子进程 JSONL 协议。
 
 ## 特性（当前）
 
-- `lyzbot qq`：常驻 QQ 通道（QQ 开放平台 Bot API：WebSocket 事件 + REST 发消息）
-- `lyzbot wecom`：常驻企业微信「智能机器人」长连接通道（WebSocket）
-- `lyzbot weixin`：常驻个人微信 ClawBot 官方通道（腾讯 iLink Bot API：扫码登录 + HTTP 长轮询收发，支持文本/图片/文件/视频与 CDN 媒体加解密）；`lyzbot weixin login` 扫码绑定
+**通道**
+- `lyzbot qq`：常驻 QQ 通道（QQ 开放平台 Bot API：WebSocket 事件 + REST 发消息；流式文本、单聊「对方正在输入」、媒体分片上传）
+- `lyzbot wecom`：常驻企业微信「智能机器人」长连接通道（aibot WebSocket：流式文本、模板卡片按钮、卡片更新、媒体上传、主动推送）
+- `lyzbot weixin`：常驻个人微信 ClawBot 官方通道（腾讯 iLink Bot API：扫码登录 + HTTP 长轮询，文本/图片/文件/视频，CDN 媒体加解密）；`lyzbot weixin login` 扫码绑定
 - `lyzbot chat <prompt>`：本地调试对话
-- agent loop：上下文 → 模型（OpenAI 兼容 `/chat/completions`，**SSE 流式** + tool_calls delta 累积）→ 执行 tool_calls → 回灌 → 回答
-- **上下文压缩**：历史超过 `context_budget`（默认 24000 字符≈token）时，把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条，默认 12），后续只发「摘要 + 摘要之后的原话」
-- 工具 = `~/.lyzbot/tools/*.json` 描述的任意可执行程序（子进程 JSONL 协议，语言无关）
-- SQLite（`~/.lyzbot/lyzbot.db`）存会话 / 摘要 / 记忆 / cron 表
-- `lyzbot memory` / `lyzbot remember <text>`：跨会话记忆
+
+**agent loop**
+- OpenAI 兼容 `/chat/completions`，**SSE 流式** + tool_calls delta 累积，主模型失败自动切 `fallback`
+- 工具 = `~/.lyzbot/tools/*.json` 描述的任意可执行程序（子进程 JSONL 协议，语言无关）；支持 **deferred 工具**（`tool_search`/`tool_describe`/`tool_call` 按需发现）与 **MCP 客户端**
+
+**上下文 / 记忆**
+- 上下文压缩：历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
+- 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `replace_memory`
+- 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀
+
+**运行时能力**
+- SQLite（`~/.lyzbot/lyzbot.db`，WAL）存会话 / 摘要 / 记忆 / cron / 审批白名单 / 用量 / bg_jobs
+- **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）
+- **危险工具审批**（`needs_approval` + `hooks/approve/` 规则；QQ 按钮 / 企微卡片 / 微信数字回复）
+- **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer）
+- **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）
+- **hooks** 挂载点：`before_prompt` / `after_tool` / `before_compact` / `before_model` / `approve`
+- **插件包**（`plugins/<name>/{tools,hooks,skills,prompts}`）、**多 profile**（`--profile` / `LYZBOT_PROFILE`，数据按通道隔离）
+- 随包工具模板：terminal / read_file / write_text_file / patch_file / search_files / find_files / execute_code / web_search / web_fetch / vision_analyze / voice_asr / browser(Playwright) / parse_doc(PDF/Office) / send_media / send_voice
+- 运维：`doctor` 体检、`optimize` 数据库维护、`service`（macOS LaunchAgent install/status/logs/uninstall）
+
+## 快速开始
+
+从 [Releases](https://github.com/linyize/lyzbot/releases) 下载对应平台包：
+
+| 平台 | 资产 |
+|---|---|
+| Linux x86_64（glibc 2.35+，Ubuntu 22.04+ / Debian 12+） | `lyzbot-linux-x64-<ver>.tar.gz` |
+| Windows x64 | `lyzbot-windows-x64-<ver>.zip` |
+| macOS universal2（x86_64 + arm64） | `lyzbot-macos-universal-<ver>.zip` |
+
+安装/配置详细步骤见平台文档：
+[INSTALL.md（Linux）](INSTALL.md) · [INSTALL-windows.md](INSTALL-windows.md) · [INSTALL-macos.md](INSTALL-macos.md) · [UPGRADE-windows.md](UPGRADE-windows.md)
+
+从源码构建（Rust 1.75+，Linux）：
+
+```bash
+cargo build --release      # → target/release/lyzbot（约 11 MB，无运行时依赖）
+./target/release/lyzbot init
+```
+
+## CLI
+
+| 命令 | 说明 |
+|---|---|
+| `qq` / `wecom` / `weixin` | 常驻通道（`qq bind` / `weixin login` 扫码绑定） |
+| `chat <prompt>` | 本地调试对话 |
+| `init` | 初始化 `~/.lyzbot` 目录与示例配置 |
+| `tools` / `plugins` | 列出工具 / 插件包 |
+| `memory` / `remember` | 双记忆库查看 / 增删改 |
+| `sessions` / `usage` / `balance` / `models` | 会话历史 / token 用量 / 余额 / 模型列表 |
+| `cron` / `approve` | 定时任务 / 审批「始终允许」白名单 |
+| `doctor` / `optimize` | 体检 / 数据库维护 |
+| `service` | macOS LaunchAgent 常驻服务管理 |
 
 ## 工具协议（子进程 JSONL）
 
@@ -31,26 +86,38 @@
 协议：stdin 一行 `{"id":"<call_id>","args":{...}}`；stdout 若干行
 `{"type":"progress","text":"..."}`，最后一行 `{"type":"result","ok":true,"text":"..."}`。
 超时 300s，超时/失败即向模型回 `ERROR: ...`。
+可选字段：`deferred`（不注入 schema，走 tool_search 发现）、`needs_approval`（执行前审批）。
 
 ## 配置 `~/.lyzbot/config.toml`
 
 ```toml
+owners = ["<QQ openid>", "<企微 userid>"]
 [model]
 api_base = "https://api.deepseek.com/v1"
 api_key  = "sk-..."
 model    = "deepseek-chat"
+# 可选: reasoning_effort / web_tools / fallback / context_budget / max_steps
 
 [qq]
 app_id = "..."
 client_secret = "..."
+# [wecom] bot_id / secret      # 企微长连接
+# [weixin] ...                 # 微信 ClawBot（weixin login 自动写入）
 ```
+
+## 文档
+
+- 技术白皮书与三方对比：[docs/whitepaper-lyzbot.md](docs/whitepaper-lyzbot.md)
+- 平台安装：[Linux](INSTALL.md) / [Windows](INSTALL-windows.md) / [macOS](INSTALL-macos.md)
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
 
 ## 路线图
 
 - M1 ✅ 骨架：core loop + QQ 通道 + 子进程工具协议 + SQLite 会话
-- M2 skills 按需加载 / 记忆注入策略 / 上下文压缩
-- M3 cron 定时推送 / 危险工具审批
-- M4 子代理并行编排
+- M2 ✅ skills 按需加载 / 记忆注入策略 / 上下文压缩
+- M3 ✅ cron 定时推送 / 危险工具审批
+- M4 ✅ 子代理并行编排
+- M5 ✅ 企业微信 + 个人微信通道 / macOS · Windows 支持 / 三平台发版
 
 ## License
 
