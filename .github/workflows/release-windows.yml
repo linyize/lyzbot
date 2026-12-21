@@ -1,6 +1,6 @@
-name: release-windows-macos
+name: release-windows-macos-linux
 
-# 推送 v* tag（或手动 run workflow）→ 跑单测 → Windows runner 编译 + macOS universal 编译 → 打包 zip → 发 GitHub Release
+# 推送 v* tag（或手动 run workflow）→ 跑单测 → Windows / macOS universal / Linux x86_64 三平台编译 → 打包 → 发 GitHub Release
 # 用法: git tag v0.1.4 && git push origin v0.1.4
 on:
   push:
@@ -163,3 +163,67 @@ jobs:
           ver="${{ steps.ver.outputs.version }}"
           gh release upload "${{ github.ref_name }}" "dist/lyzbot-macos-universal-$ver.zip" --clobber
           echo "macOS zip uploaded to release ${{ github.ref_name }}"
+
+  # Linux x86_64：用 ubuntu-22.04 runner（glibc 2.35），产物可跑 Ubuntu 22.04+ / Debian 12+ / 主流国产发行版
+  build-linux:
+    needs: [test, build-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: |
+          ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version = $ver"
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "${{ steps.ver.outputs.version }}" ]; then
+            echo "tag v$tag != Cargo.toml version ${{ steps.ver.outputs.version }}（请先 bump Cargo.toml version 再打 tag）"
+            exit 1
+          fi
+          echo "tag 与 Cargo.toml version 一致: $tag"
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package tar.gz (二进制 + 工具/模板/文档)
+        shell: bash
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          dist=dist/lyzbot-linux-x64
+          mkdir -p "$dist/tools" "$dist/templates" "$dist/examples"
+          cp target/release/lyzbot "$dist/"
+          chmod +x "$dist/lyzbot"
+          cp INSTALL.md README.md "$dist/"
+          cp tools/*.py "$dist/tools/"
+          cp -R templates/. "$dist/templates/"
+          cp -R examples/. "$dist/examples/"
+          "$dist/lyzbot" --version > "$dist/VERSION.txt"
+          ldd "$dist/lyzbot" | head -10
+          tar -czf "dist/lyzbot-linux-x64-$ver.tar.gz" -C dist lyzbot-linux-x64
+          ls -la "dist/lyzbot-linux-x64-$ver.tar.gz"
+          tar -tzf "dist/lyzbot-linux-x64-$ver.tar.gz" | head -30
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyzbot-linux-x64-${{ steps.ver.outputs.version }}
+          path: dist/lyzbot-linux-x64-${{ steps.ver.outputs.version }}.tar.gz
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          gh release upload "${{ github.ref_name }}" "dist/lyzbot-linux-x64-$ver.tar.gz" --clobber
+          echo "Linux tar.gz uploaded to release ${{ github.ref_name }}"
