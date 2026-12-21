@@ -80,6 +80,8 @@ pre {
 #sess-view .head { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; }
 #sess-view .head .key { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
 .mem-item { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin: 5px 0; white-space: pre-wrap; font-size: 13px; }
+button.mini { font-size: 12px; padding: 2px 8px; margin-left: 6px; }
+.edit-area { width: 100%; min-height: 70px; margin: 6px 0; background: var(--bg); color: var(--fg); border: 1px solid var(--accent); border-radius: 6px; padding: 6px 8px; font: inherit; white-space: pre-wrap; }
 .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); color: var(--dim); margin-right: 6px; }
 #toast {
   position: fixed; right: 14px; bottom: 14px; background: var(--panel); border: 1px solid var(--accent);

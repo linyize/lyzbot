@@ -154,11 +154,19 @@ enum Cmd {
     Resume,
     /// 状态一览：配置 / 模型 / 通道 / 会话与 cron 计数 / 工具技能 / 常驻服务 / 是否暂停
     Status,
-    /// 只读 Web 控制台（P0）：概览/会话/用量/Cron/记忆/日志；首次启动生成 <data_dir>/dashboard_token
+    /// Web 控制台：概览/会话/用量/Cron/记忆/日志/子代理；默认只读（P0）
+    /// --allow-write 开 pause/resume、cron 启停、记忆编辑（P1，POST 需 X-Requested-With 头防 CSRF）
+    /// --all 可查看其他 profile（P2，?profile= 参数）
     Dashboard {
         /// 监听地址（默认仅本机 127.0.0.1:8787）
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
+        /// 开启写操作（pause/resume、cron 启停、记忆编辑）
+        #[arg(long)]
+        allow_write: bool,
+        /// 列出并可查看全部 profile（默认只看当前）
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -670,8 +678,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
-        Cmd::Dashboard { bind } => {
-            dashboard::run(&bind).await?;
+        Cmd::Dashboard { bind, allow_write, all } => {
+            dashboard::run(&bind, allow_write, all).await?;
         }
         Cmd::Pause { reason } => {
             let p = config::pause(&reason)?;

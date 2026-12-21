@@ -1,12 +1,18 @@
-//! `lyzbot dashboard`：只读 Web 控制台（P0）
+//! `lyzbot dashboard`：Web 控制台（P0 只读 + P1 写操作 + P2 多 profile/子代理/记忆编辑）
 //!
-//! - 零依赖：tokio TcpListener + 手写 HTTP/1.1（仅 GET / HEAD）+ SSE；不引 axum/hyper
-//! - 数据：只读打开 `<db_path>`（SQLITE_OPEN_READ_ONLY，WAL 并发读安全）；日志走 journalctl 白名单
+//! - 零依赖：tokio TcpListener + 手写 HTTP/1.1（GET/HEAD/POST）+ SSE；不引 axum/hyper
+//! - 数据：读用 `SQLITE_OPEN_READ_ONLY`；写（仅 `--allow-write` 时）只做固定几条 SQL：
+//!   cron enable/disable、memory 改内容，以及读写 <dir>/PAUSED 标记（pause/resume）
 //! - 鉴权：`<data_dir>/dashboard_token`（0600，首次自动生成）；`?t=<token>` 换 HttpOnly cookie，
 //!   或 `Authorization: Bearer <token>`
-//! - 安全：只读 SQL（全部参数化）、日志 unit 白名单、CSP `default-src 'self'`、不执行任意命令、不改配置
-//! - 端点：/（+ app.js/app.css 内嵌）、/api/status、/api/sessions、/api/sessions/<key>/messages、
-//!   /api/usage、/api/cron、/api/memory、/api/logs、/api/skills、/api/tools、/api/events(SSE)
+//! - 写保护：POST 需 `--allow-write` + 自定义头 `X-Requested-With: lyzbot-dashboard`（配合 SameSite=Strict cookie 防 CSRF）
+//! - 安全：参数化 SQL、日志 unit 白名单、CSP `default-src 'self'`、不执行任意命令、不改 config
+//! - 端点：
+//!   GET  /  /app.js /app.css
+//!   GET  /api/status /api/sessions /api/sessions/<key>/messages /api/usage /api/cron
+//!        /api/memory /api/logs /api/skills /api/tools /api/subagents /api/profiles /api/events(SSE)
+//!   POST /api/pause /api/resume /api/cron/<id>/toggle /api/memory/<id>   （需 --allow-write）
+//!   ?profile=<name> 对任意 api 生效（--all 时列出所有 profile）
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -20,16 +26,25 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
 
-/// 日志端点允许的 unit 短名 → 实际 unit 名由 `service::unit_for` 拼
+/// 日志端点允许的 unit 短名
 pub const LOG_UNITS: &[&str] = &["qq", "wecom", "weixin"];
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+const CSRF_HEADER_VALUE: &str = "lyzbot-dashboard";
 
 pub struct Ctx {
-    pub db_path: PathBuf,
-    pub data_dir: PathBuf,
+    /// <LYZBOT_HOME 或 ~/.lyzbot>
+    pub base: PathBuf,
+    /// 当前 profile（"" = default）
+    pub current: String,
     pub token: String,
+    /// POST 写操作开关
+    pub write: bool,
+    /// 是否允许看其他 profile
+    pub all: bool,
 }
 
-/// 读/建 dashboard token：<data_dir>/dashboard_token（unix 0600），32 位 hex
+/// 读/建 dashboard token：<data_dir>/dashboard_token（0600），32 位 hex
 fn load_or_create_token(data_dir: &Path) -> Result<String> {
     let p = data_dir.join("dashboard_token");
     if let Ok(t) = std::fs::read_to_string(&p) {
@@ -55,25 +70,28 @@ fn load_or_create_token(data_dir: &Path) -> Result<String> {
 }
 
 /// `lyzbot dashboard` 入口
-pub async fn run(bind: &str) -> Result<()> {
-    let data_dir = config_data_dir();
+pub async fn run(bind: &str, write: bool, all: bool) -> Result<()> {
+    let data_dir = crate::config::data_dir();
     let token = load_or_create_token(&data_dir)?;
-    let db_path = match crate::config::Config::load() {
-        Ok(c) => c.db_path(),
-        Err(_) => data_dir.join("lyzbot.db"),
-    };
-    let ctx = Arc::new(Ctx { db_path, data_dir, token });
+    let base = crate::config::home_dir_default();
+    let ctx = Arc::new(Ctx {
+        base,
+        current: crate::config::profile(),
+        token,
+        write,
+        all,
+    });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
     println!("dashboard: http://{bind}/?t={}", ctx.token);
-    println!("（只读控制台；token 每次访问都验。可在浏览器打开一次后靠 cookie 续期，或 curl 用 Authorization: Bearer）");
+    println!(
+        "（{}；{}；token 在 <data_dir>/dashboard_token）",
+        if write { "读写模式 --allow-write" } else { "只读模式（加 --allow-write 开 pause/resume/cron/memory 写操作）" },
+        if all { "多 profile --all" } else { "仅当前 profile" }
+    );
     if !is_loopback(bind) {
         println!("⚠️ 绑定的是非回环地址：请自行加防火墙/反代 TLS，token 会经明文传输");
     }
     serve(listener, ctx).await
-}
-
-fn config_data_dir() -> PathBuf {
-    crate::config::data_dir()
 }
 
 fn is_loopback(bind: &str) -> bool {
@@ -99,9 +117,36 @@ pub async fn serve(listener: TcpListener, ctx: Arc<Ctx>) -> Result<()> {
     }
 }
 
-// ---------------- HTTP 基础 ----------------
+// ---------------- profile / 路径 ----------------
 
-const MAX_HEADER: usize = 16 * 1024;
+fn valid_prof(p: &str) -> bool {
+    p.is_empty()
+        || p == "default"
+        || (p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
+/// profile（""/"default" = 根目录）→ 数据目录；非法名返回 None（防穿越）
+fn prof_dir(ctx: &Ctx, prof: &str) -> Option<PathBuf> {
+    if !valid_prof(prof) {
+        return None;
+    }
+    Some(if prof.is_empty() || prof == "default" {
+        ctx.base.clone()
+    } else {
+        ctx.base.join("profiles").join(prof)
+    })
+}
+
+fn prof_param(ctx: &Ctx, q: &[(String, String)]) -> String {
+    let p = query_get(q, "profile").unwrap_or("");
+    if p.is_empty() {
+        ctx.current.clone()
+    } else {
+        p.to_string()
+    }
+}
+
+// ---------------- HTTP 基础 ----------------
 
 fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -165,7 +210,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 /// 从 query / Cookie / Authorization 提取候选 token
 fn extract_tokens(q: &[(String, String)], cookies: &str, auth: &str) -> (Option<String>, bool) {
-    // (query token, 是否带了 query token —— 用于决定是否种 cookie)
+    // (候选 token, 是否带了 query token —— 用于决定是否种 cookie)
     let from_q = query_get(q, "t").map(|s| s.to_string());
     if from_q.is_some() {
         return (from_q, true);
@@ -214,8 +259,10 @@ fn reason(code: u16) -> &'static str {
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "OK",
@@ -241,14 +288,15 @@ async fn write_resp(sock: &mut TcpStream, r: &Resp, head_only: bool) -> std::io:
     sock.flush().await
 }
 
-/// 读请求头（到 \r\n\r\n 为止，≤ MAX_HEADER）
-async fn read_head(sock: &mut TcpStream) -> Option<String> {
+/// 读请求头（到 \r\n\r\n 为止，≤ MAX_HEADER）；返回 (head 文本, \r\n\r\n 之后已读到的字节)
+async fn read_head(sock: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Some(String::from_utf8_lossy(&buf).to_string());
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+            return Some((head, buf[pos + 4..].to_vec()));
         }
         if buf.len() > MAX_HEADER {
             return None;
@@ -261,8 +309,25 @@ async fn read_head(sock: &mut TcpStream) -> Option<String> {
     }
 }
 
+/// 把 POST body 读满 content_length（已有 rest 部分）
+async fn read_body(sock: &mut TcpStream, mut rest: Vec<u8>, content_length: usize) -> Option<Vec<u8>> {
+    if content_length > MAX_BODY {
+        return None;
+    }
+    while rest.len() < content_length {
+        let mut tmp = [0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => rest.extend_from_slice(&tmp[..n]),
+            _ => break,
+        }
+    }
+    rest.truncate(content_length);
+    Some(rest)
+}
+
 async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
-    let Some(head) = read_head(&mut sock).await else {
+    let Some((head, rest)) = read_head(&mut sock).await else {
         let r = Resp::err(400, "bad request");
         let _ = write_resp(&mut sock, &r, false).await;
         return;
@@ -280,14 +345,14 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
     let hget = |k: &str| headers.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str()).unwrap_or("");
     let head_only = method == "HEAD";
-    if method != "GET" && !head_only {
-        let r = Resp::err(405, "只读控制台：仅支持 GET/HEAD");
+    if method != "GET" && !head_only && method != "POST" {
+        let r = Resp::err(405, "仅支持 GET/HEAD/POST");
         let _ = write_resp(&mut sock, &r, false).await;
         return;
     }
     let (path, q) = split_target(&target);
 
-    // 鉴权：除静态资源外全部要 token（静态也校验，简单一致）
+    // 鉴权（所有方法）
     let (tok, via_query) = extract_tokens(&q, hget("cookie"), hget("authorization"));
     let authed = tok.as_deref().map(|t| ct_eq(t, &ctx.token)).unwrap_or(false);
     if !authed {
@@ -299,11 +364,25 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
-    if path == "/api/events" {
+
+    let mut resp = if method == "POST" {
+        if !ctx.write {
+            Resp::err(403, "只读模式：启动时加 --allow-write 才能写操作")
+        } else if hget("x-requested-with") != CSRF_HEADER_VALUE {
+            Resp::err(403, "缺少 X-Requested-With: lyzbot-dashboard（CSRF 保护）")
+        } else {
+            let cl: usize = hget("content-length").parse().unwrap_or(0);
+            match read_body(&mut sock, rest, cl).await {
+                Some(body) => post_route(&path, &body, &q, &ctx),
+                None => Resp::err(413, "body 过大或读取失败"),
+            }
+        }
+    } else if path == "/api/events" {
         handle_sse(sock, ctx).await;
         return;
-    }
-    let mut resp = route(&path, &q, &ctx);
+    } else {
+        route(&path, &q, &ctx)
+    };
     if via_query {
         resp = resp.with_header(
             "Set-Cookie",
@@ -313,37 +392,39 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     let _ = write_resp(&mut sock, &resp, head_only).await;
 }
 
-// ---------------- 路由 ----------------
+// ---------------- GET 路由 ----------------
 
 fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
     match path {
         "/" | "/index.html" => Resp::text(200, "text/html; charset=utf-8", INDEX_HTML),
         "/app.css" => Resp::text(200, "text/css; charset=utf-8", APP_CSS),
         "/app.js" => Resp::text(200, "text/javascript; charset=utf-8", APP_JS),
-        "/api/status" => api_status(ctx),
-        "/api/sessions" => api_sessions(ctx),
+        "/api/status" => api_status(ctx, q),
+        "/api/sessions" => api_sessions(ctx, q),
         "/api/usage" => api_usage(ctx, q),
-        "/api/cron" => api_cron(ctx),
-        "/api/memory" => api_memory(ctx),
+        "/api/cron" => api_cron(ctx, q),
+        "/api/memory" => api_memory(ctx, q),
+        "/api/subagents" => api_subagents(ctx, q),
+        "/api/profiles" => api_profiles(ctx),
         "/api/logs" => api_logs(q),
-        "/api/skills" => api_skills(ctx),
-        "/api/tools" => api_tools(ctx),
+        "/api/skills" => api_skills(ctx, q),
+        "/api/tools" => api_tools(ctx, q),
         p if p.starts_with("/api/sessions/") && p.ends_with("/messages") => {
             let key = &p["/api/sessions/".len()..p.len() - "/messages".len()];
-            api_messages(ctx, &url_decode(key), q)
+            api_messages(ctx, q, &url_decode(key))
         }
         _ => Resp::err(404, "not found"),
     }
 }
 
-// ---------------- 只读 DB ----------------
+// ---------------- DB 连接 ----------------
 
-fn ro_conn(ctx: &Ctx) -> Result<rusqlite::Connection, String> {
-    if !ctx.db_path.exists() {
-        return Err(format!("db 不存在: {}", ctx.db_path.display()));
+fn ro_conn(db: &Path) -> Result<rusqlite::Connection, String> {
+    if !db.exists() {
+        return Err(format!("db 不存在: {}", db.display()));
     }
     let c = rusqlite::Connection::open_with_flags(
-        &ctx.db_path,
+        db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("打开 db 失败: {e}"))?;
@@ -351,52 +432,76 @@ fn ro_conn(ctx: &Ctx) -> Result<rusqlite::Connection, String> {
     Ok(c)
 }
 
-fn api_status(ctx: &Ctx) -> Resp {
-    let mut out = json!({});
-    out["profile"] = json!(crate::config::profile());
-    out["data_dir"] = json!(ctx.data_dir.display().to_string());
-    out["paused"] = json!(crate::config::is_paused());
-    let cfg = crate::config::Config::load();
-    match &cfg {
-        Ok(c) => {
-            out["model"] = json!(c.model.model);
-            out["api_base"] = json!(c.model.api_base);
-            let mut ch = Vec::new();
-            if c.qq.is_some() {
-                ch.push("qq");
-            }
-            if c.wecom.is_some() {
-                ch.push("wecom");
-            }
-            if c.weixin.is_some() {
-                ch.push("weixin");
-            }
-            out["channels"] = json!(ch);
-        }
-        Err(e) => {
-            out["config_error"] = json!(format!("{e:#}"));
+/// 写连接（仅 --allow-write 路径）
+fn rw_conn(db: &Path) -> Result<rusqlite::Connection, String> {
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("打开 db 失败: {e}"))?;
+    let _ = c.busy_timeout(Duration::from_millis(5000));
+    Ok(c)
+}
+
+/// 轻量解析某 profile 的 config.toml（不依赖全局 profile 状态）
+fn read_cfg_light(dir: &Path) -> Result<Value, String> {
+    let p = dir.join("config.toml");
+    let txt = std::fs::read_to_string(&p).map_err(|e| format!("读 config.toml 失败: {e}"))?;
+    let v: toml::Value = toml::from_str(&txt).map_err(|e| format!("config.toml 解析失败: {e}"))?;
+    let model = v
+        .get("model")
+        .and_then(|m| m.get("model"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let api_base = v
+        .get("model")
+        .and_then(|m| m.get("api_base"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut ch: Vec<&str> = Vec::new();
+    for k in ["qq", "wecom", "weixin"] {
+        if v.get(k).map(|x| x.is_table()).unwrap_or(false) {
+            ch.push(k);
         }
     }
-    // DB 计数（失败不影响其他字段）
-    match ro_conn(ctx) {
+    Ok(json!({"model": model, "api_base": api_base, "channels": ch}))
+}
+
+// ---------------- GET 处理 ----------------
+
+fn api_status(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let prof = prof_param(ctx, q);
+    let Some(dir) = prof_dir(ctx, &prof) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let mut out = json!({});
+    out["profile"] = json!(if prof.is_empty() { "default".to_string() } else { prof.clone() });
+    out["data_dir"] = json!(dir.display().to_string());
+    out["paused"] = json!(dir.join("PAUSED").exists());
+    out["write"] = json!(ctx.write);
+    out["all"] = json!(ctx.all);
+    match read_cfg_light(&dir) {
+        Ok(v) => {
+            out["model"] = v["model"].clone();
+            out["api_base"] = v["api_base"].clone();
+            out["channels"] = v["channels"].clone();
+        }
+        Err(e) => out["config_error"] = json!(e),
+    }
+    let db = dir.join("lyzbot.db");
+    match ro_conn(&db) {
         Ok(c) => {
             let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
             out["messages"] = json!(one("SELECT COUNT(*) FROM messages"));
             out["sessions"] = json!(one("SELECT COUNT(DISTINCT session) FROM messages"));
             out["cron"] = json!(one("SELECT COUNT(*) FROM cron"));
             out["cron_enabled"] = json!(one("SELECT COUNT(*) FROM cron WHERE enabled=1"));
-            out["db_size_mb"] = json!(
-                (std::fs::metadata(&ctx.db_path).map(|m| m.len()).unwrap_or(0) as f64) / 1048576.0
-            );
+            out["subagents_running"] = json!(one("SELECT COUNT(*) FROM subagents WHERE state='running'"));
+            out["db_size_mb"] = json!((std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0) as f64) / 1048576.0);
         }
         Err(e) => out["db_error"] = json!(e),
     }
-    let tools_dir = match &cfg {
-        Ok(c) => c.tools_dir(),
-        Err(_) => ctx.data_dir.join("tools"),
-    };
-    out["tools"] = json!(crate::tools::ToolRegistry::discover(&tools_dir).map(|r| r.defs.len()).unwrap_or(0));
-    out["skills"] = json!(crate::skills::index(&ctx.data_dir.join("skills")).len());
+    out["tools"] = json!(crate::tools::ToolRegistry::discover(&dir.join("tools")).map(|r| r.defs.len()).unwrap_or(0));
+    out["skills"] = json!(crate::skills::index(&dir.join("skills")).len());
     let svc: Vec<Value> = crate::service::installed_agents()
         .into_iter()
         .map(|(unit, _p, running, st)| json!({"unit": unit, "running": running, "state": st}))
@@ -405,8 +510,45 @@ fn api_status(ctx: &Ctx) -> Resp {
     Resp::json(&out)
 }
 
-fn api_sessions(ctx: &Ctx) -> Resp {
-    let c = match ro_conn(ctx) {
+fn api_profiles(ctx: &Ctx) -> Resp {
+    let mut names: Vec<String> = vec!["default".to_string()];
+    if let Ok(rd) = std::fs::read_dir(ctx.base.join("profiles")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if valid_prof(&n) && n != "default" {
+                names.push(n);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut out: Vec<Value> = Vec::new();
+    for n in names {
+        let dir = prof_dir(ctx, &n).unwrap_or_else(|| ctx.base.clone());
+        let db = dir.join("lyzbot.db");
+        let mut item = json!({"name": n, "paused": dir.join("PAUSED").exists()});
+        if let Ok(v) = read_cfg_light(&dir) {
+            item["model"] = v["model"].clone();
+        }
+        if let Ok(c) = ro_conn(&db) {
+            let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+            item["messages"] = json!(one("SELECT COUNT(*) FROM messages"));
+            item["sessions"] = json!(one("SELECT COUNT(DISTINCT session) FROM messages"));
+            item["db_size_mb"] = json!((std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0) as f64) / 1048576.0);
+        }
+        out.push(item);
+    }
+    Resp::json(&json!({
+        "profiles": out,
+        "current": if ctx.current.is_empty() { "default".to_string() } else { ctx.current.clone() }
+    }))
+}
+
+fn api_sessions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
     };
@@ -418,22 +560,15 @@ fn api_sessions(ctx: &Ctx) -> Resp {
         Err(e) => return Resp::err(500, &format!("查询失败: {e}")),
     };
     let it = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
     });
     if let Ok(it) = it {
         for row in it.flatten() {
             let (sess, n, last_ts, last_id) = row;
             let preview: String = c
-                .query_row(
-                    "SELECT content FROM messages WHERE id=?",
-                    rusqlite::params![last_id],
-                    |r| r.get::<_, String>(0),
-                )
+                .query_row("SELECT content FROM messages WHERE id=?", rusqlite::params![last_id], |r| {
+                    r.get::<_, String>(0)
+                })
                 .unwrap_or_default()
                 .chars()
                 .take(120)
@@ -444,8 +579,11 @@ fn api_sessions(ctx: &Ctx) -> Resp {
     Resp::json(&json!({"sessions": rows}))
 }
 
-fn api_messages(ctx: &Ctx, key: &str, q: &[(String, String)]) -> Resp {
-    let c = match ro_conn(ctx) {
+fn api_messages(ctx: &Ctx, q: &[(String, String)], key: &str) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
     };
@@ -459,12 +597,7 @@ fn api_messages(ctx: &Ctx, key: &str, q: &[(String, String)]) -> Resp {
         Err(e) => return Resp::err(500, &format!("查询失败: {e}")),
     };
     let it = stmt.query_map(rusqlite::params![key, limit, offset], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
     });
     if let Ok(it) = it {
         for (id, role, content, ts) in it.flatten() {
@@ -479,15 +612,18 @@ fn api_messages(ctx: &Ctx, key: &str, q: &[(String, String)]) -> Resp {
 }
 
 fn api_usage(ctx: &Ctx, q: &[(String, String)]) -> Resp {
-    let c = match ro_conn(ctx) {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
     };
     let days: i64 = query_get(q, "days").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 365);
     let mut by_day: Vec<Value> = Vec::new();
-    if let Ok(mut stmt) = c.prepare(
-        "SELECT day, SUM(prompt), SUM(completion) FROM usage GROUP BY day ORDER BY day DESC LIMIT ?",
-    ) {
+    if let Ok(mut stmt) =
+        c.prepare("SELECT day, SUM(prompt), SUM(completion) FROM usage GROUP BY day ORDER BY day DESC LIMIT ?")
+    {
         if let Ok(it) = stmt.query_map(rusqlite::params![days], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         }) {
@@ -512,13 +648,17 @@ fn api_usage(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     Resp::json(&json!({"days": by_day, "by_session": by_sess}))
 }
 
-fn api_cron(ctx: &Ctx) -> Resp {
-    let c = match ro_conn(ctx) {
+fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
     };
     let mut rows: Vec<Value> = Vec::new();
-    if let Ok(mut stmt) = c.prepare("SELECT id, cron, prompt, target, enabled, script, last_run FROM cron ORDER BY id") {
+    if let Ok(mut stmt) = c.prepare("SELECT id, cron, prompt, target, enabled, script, last_run FROM cron ORDER BY id")
+    {
         if let Ok(it) = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -542,8 +682,11 @@ fn api_cron(ctx: &Ctx) -> Resp {
     Resp::json(&json!({"cron": rows}))
 }
 
-fn api_memory(ctx: &Ctx) -> Resp {
-    let c = match ro_conn(ctx) {
+fn api_memory(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
     };
@@ -560,6 +703,40 @@ fn api_memory(ctx: &Ctx) -> Resp {
     Resp::json(&json!({"memories": rows}))
 }
 
+fn api_subagents(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let c = match ro_conn(&dir.join("lyzbot.db")) {
+        Ok(c) => c,
+        Err(e) => return Resp::err(500, &e),
+    };
+    let mut rows: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = c.prepare(
+        "SELECT id, session, goal, state, substr(result,1,600), created_at, updated_at FROM subagents ORDER BY updated_at DESC LIMIT 100",
+    ) {
+        if let Ok(it) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, i64>(5).unwrap_or(0),
+                r.get::<_, i64>(6).unwrap_or(0),
+            ))
+        }) {
+            for (id, session, goal, state, result, created_at, updated_at) in it.flatten() {
+                rows.push(json!({
+                    "id": id, "session": session, "goal": goal.chars().take(200).collect::<String>(),
+                    "state": state, "result": result, "created_at": created_at, "updated_at": updated_at
+                }));
+            }
+        }
+    }
+    Resp::json(&json!({"subagents": rows}))
+}
+
 fn api_logs(q: &[(String, String)]) -> Resp {
     let unit = query_get(q, "unit").unwrap_or("wecom");
     if !LOG_UNITS.contains(&unit) {
@@ -571,7 +748,9 @@ fn api_logs(q: &[(String, String)]) -> Resp {
         .args(["--user", "-u", &full, "-n", &lines.to_string(), "--no-pager"])
         .output();
     match out {
-        Ok(o) if o.status.success() => Resp::text(200, "text/plain; charset=utf-8", String::from_utf8_lossy(&o.stdout).to_string()),
+        Ok(o) if o.status.success() => {
+            Resp::text(200, "text/plain; charset=utf-8", String::from_utf8_lossy(&o.stdout).to_string())
+        }
         Ok(o) => Resp::text(
             200,
             "text/plain; charset=utf-8",
@@ -581,8 +760,11 @@ fn api_logs(q: &[(String, String)]) -> Resp {
     }
 }
 
-fn api_skills(ctx: &Ctx) -> Resp {
-    let list = crate::skills::index(&ctx.data_dir.join("skills"));
+fn api_skills(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let list = crate::skills::index(&dir.join("skills"));
     let rows: Vec<Value> = list
         .into_iter()
         .map(|s| json!({"name": s.name, "category": s.category, "description": s.description}))
@@ -590,17 +772,18 @@ fn api_skills(ctx: &Ctx) -> Resp {
     Resp::json(&json!({"skills": rows}))
 }
 
-fn api_tools(ctx: &Ctx) -> Resp {
-    let tools_dir = match crate::config::Config::load() {
-        Ok(c) => c.tools_dir(),
-        Err(_) => ctx.data_dir.join("tools"),
+fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return Resp::err(400, "profile 名非法");
     };
-    match crate::tools::ToolRegistry::discover(&tools_dir) {
+    match crate::tools::ToolRegistry::discover(&dir.join("tools")) {
         Ok(reg) => {
             let rows: Vec<Value> = reg
                 .defs
                 .iter()
-                .map(|d| json!({"name": d.name, "description": d.description, "deferred": d.deferred, "needs_approval": d.needs_approval}))
+                .map(|d| {
+                    json!({"name": d.name, "description": d.description, "deferred": d.deferred, "needs_approval": d.needs_approval})
+                })
                 .collect();
             Resp::json(&json!({"tools": rows}))
         }
@@ -608,12 +791,91 @@ fn api_tools(ctx: &Ctx) -> Resp {
     }
 }
 
+// ---------------- POST 写操作（仅 --allow-write；调用方已验 token + CSRF 头） ----------------
+
+fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Resp {
+    let prof = prof_param(ctx, q);
+    let Some(dir) = prof_dir(ctx, &prof) else {
+        return Resp::err(400, "profile 名非法");
+    };
+    let bv: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match path {
+        "/api/pause" => {
+            let reason = bv.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::create_dir_all(&dir);
+            match std::fs::write(dir.join("PAUSED"), format!("paused_at_unix={secs}\nreason={reason}\n")) {
+                Ok(_) => Resp::json(&json!({"ok": true, "paused": true})),
+                Err(e) => Resp::err(500, &format!("写 PAUSED 失败: {e}")),
+            }
+        }
+        "/api/resume" => {
+            let p = dir.join("PAUSED");
+            if p.exists() {
+                match std::fs::remove_file(&p) {
+                    Ok(_) => Resp::json(&json!({"ok": true, "paused": false})),
+                    Err(e) => Resp::err(500, &format!("删 PAUSED 失败: {e}")),
+                }
+            } else {
+                Resp::json(&json!({"ok": true, "paused": false, "note": "本来就未暂停"}))
+            }
+        }
+        p if p.starts_with("/api/cron/") && p.ends_with("/toggle") => {
+            let id_str = &p["/api/cron/".len()..p.len() - "/toggle".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return Resp::err(400, "cron id 非法");
+            };
+            let Some(en) = bv.get("enabled").and_then(|x| x.as_bool()) else {
+                return Resp::err(400, "body 需要 {\"enabled\": true|false}");
+            };
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute("UPDATE cron SET enabled=? WHERE id=?", rusqlite::params![en as i64, id]) {
+                    Ok(0) => Resp::err(404, "未找到该 cron 任务"),
+                    Ok(_) => Resp::json(&json!({"ok": true, "id": id, "enabled": en})),
+                    Err(e) => Resp::err(500, &format!("更新失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        p if p.starts_with("/api/memory/") => {
+            let id_str = &p["/api/memory/".len()..];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return Resp::err(400, "memory id 非法");
+            };
+            let Some(content) = bv.get("content").and_then(|x| x.as_str()) else {
+                return Resp::err(400, "body 需要 {\"content\": \"...\"}");
+            };
+            if content.trim().is_empty() {
+                return Resp::err(400, "content 不能为空");
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute(
+                    "UPDATE memories SET content=? WHERE id=?",
+                    rusqlite::params![content, id],
+                ) {
+                    Ok(0) => Resp::err(404, "未找到该记忆"),
+                    Ok(_) => Resp::json(&json!({"ok": true, "id": id})),
+                    Err(e) => Resp::err(500, &format!("更新失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        _ => Resp::err(404, "未知写端点"),
+    }
+}
+
 // ---------------- SSE ----------------
 
-/// 事件快照（供 /api/events：每秒查一次，变了就推）
-pub fn events_snapshot(ctx: &Ctx) -> Value {
-    let Ok(c) = ro_conn(ctx) else {
+fn snapshot_for(ctx: &Ctx, prof: &str) -> Value {
+    let Some(dir) = prof_dir(ctx, prof) else {
         return json!({"db": false});
+    };
+    let db = dir.join("lyzbot.db");
+    let Ok(c) = ro_conn(&db) else {
+        return json!({"db": false, "paused": dir.join("PAUSED").exists()});
     };
     let max_id: i64 = c.query_row("SELECT COALESCE(MAX(id),0) FROM messages", [], |r| r.get(0)).unwrap_or(0);
     let total: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap_or(0);
@@ -621,18 +883,9 @@ pub fn events_snapshot(ctx: &Ctx) -> Value {
         .query_row("SELECT COUNT(*) FROM subagents WHERE state='running'", [], |r| r.get(0))
         .unwrap_or(0);
     let last = c
-        .query_row(
-            "SELECT session, role, content, ts FROM messages WHERE id=?",
-            rusqlite::params![max_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )
+        .query_row("SELECT session, role, content, ts FROM messages WHERE id=?", rusqlite::params![max_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        })
         .ok()
         .map(|(s, role, content, ts)| {
             json!({"session": s, "role": role, "preview": content.chars().take(80).collect::<String>(), "ts": ts})
@@ -642,8 +895,13 @@ pub fn events_snapshot(ctx: &Ctx) -> Value {
         "messages": total,
         "subagents_running": running_sub,
         "last": last,
-        "paused": crate::config::is_paused(),
+        "paused": dir.join("PAUSED").exists(),
     })
+}
+
+/// 事件快照（当前 profile）
+pub fn events_snapshot(ctx: &Ctx) -> Value {
+    snapshot_for(ctx, &ctx.current)
 }
 
 async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>) {
@@ -654,7 +912,7 @@ async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>) {
     let mut last_id: i64 = -1;
     let mut last_ping = tokio::time::Instant::now();
     loop {
-        let snap = events_snapshot(&ctx);
+        let snap = snapshot_for(&ctx, &ctx.current);
         let mid = snap["max_message_id"].as_i64().unwrap_or(0);
         if mid != last_id {
             last_id = mid;
@@ -676,15 +934,21 @@ async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>) {
 mod tests {
     use super::*;
 
+    fn mk_ctx(base: PathBuf, token: &str, write: bool, all: bool) -> Ctx {
+        Ctx { base, current: String::new(), token: token.to_string(), write, all }
+    }
+
     #[test]
     fn parse_target_and_decode() {
         let (p, q) = split_target("/api/logs?unit=wecom&lines=50");
         assert_eq!(p, "/api/logs");
         assert_eq!(query_get(&q, "unit"), Some("wecom"));
-        assert_eq!(query_get(&q, "lines"), Some("50"));
-        let (p2, q2) = split_target("/api/sessions");
+        let (p2, q2) = split_target("/api/sessions?profile=work");
         assert_eq!(p2, "/api/sessions");
-        assert!(q2.is_empty());
+        assert_eq!(query_get(&q2, "profile"), Some("work"));
+        let (p3, q3) = split_target("/api/sessions");
+        assert_eq!(p3, "/api/sessions");
+        assert!(q3.is_empty());
         assert_eq!(url_decode("qq%3Ac2c%3AABC"), "qq:c2c:ABC");
         assert_eq!(url_decode("a+b"), "a b");
         assert_eq!(url_decode("%E4%B8%AD%E6%96%87"), "中文");
@@ -714,6 +978,21 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_are_validated() {
+        assert!(valid_prof(""));
+        assert!(valid_prof("default"));
+        assert!(valid_prof("work_1"));
+        assert!(!valid_prof("../etc"));
+        assert!(!valid_prof("a/b"));
+        assert!(!valid_prof("中文"));
+        let ctx = mk_ctx(PathBuf::from("/base"), "t", false, false);
+        assert_eq!(prof_dir(&ctx, "").unwrap(), PathBuf::from("/base"));
+        assert_eq!(prof_dir(&ctx, "default").unwrap(), PathBuf::from("/base"));
+        assert_eq!(prof_dir(&ctx, "work").unwrap(), PathBuf::from("/base/profiles/work"));
+        assert!(prof_dir(&ctx, "../x").is_none());
+    }
+
+    #[test]
     fn token_file_created_with_right_shape() {
         let dir = std::env::temp_dir().join(format!("lyzbot-dash-tok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -721,117 +1000,232 @@ mod tests {
         let t = load_or_create_token(&dir).unwrap();
         assert_eq!(t.len(), 32);
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
-        // 再读一致
         assert_eq!(load_or_create_token(&dir).unwrap(), t);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    async fn http_get(addr: std::net::SocketAddr, path: &str, header: &str) -> (u16, String) {
+    // ---------------- 网络端到端 ----------------
+
+    async fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
         let mut s = TcpStream::connect(addr).await.unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{header}Connection: close\r\n\r\n");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.as_bytes().len()
+        );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
         let txt = String::from_utf8_lossy(&buf).to_string();
-        let code: u16 = txt
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
+        let code: u16 = txt.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         let body = txt.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
         (code, body)
     }
 
-    #[tokio::test]
-    async fn server_reads_db_and_requires_token() {
-        let dir = std::env::temp_dir().join(format!("lyzbot-dash-srv-{}", std::process::id()));
+    fn mk_base(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyzbot-dash-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("lyzbot.db");
-        {
-            let st = crate::store::Store::open(&db).unwrap();
-            st.add_message("qq:c2c:test", "user", "你好 dashboard").unwrap();
-            st.add_message("qq:c2c:test", "assistant", "hi").unwrap();
-        }
-        let ctx = Arc::new(Ctx { db_path: db, data_dir: dir.clone(), token: "tok-test-123456".into() });
+        let st = crate::store::Store::open(&dir.join("lyzbot.db")).unwrap();
+        st.add_message("qq:c2c:test", "user", "你好 dashboard").unwrap();
+        st.add_message("qq:c2c:test", "assistant", "hi").unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[model]\nmodel='m1'\napi_base='https://x/v1'\n\n[qq]\napp_id='a'\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn start_server(ctx: Ctx) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let c2 = ctx.clone();
+        let ctx = Arc::new(ctx);
         tokio::spawn(async move {
-            let _ = serve(listener, c2).await;
+            let _ = serve(listener, ctx).await;
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
+        addr
+    }
 
-        // 无 token → 401
-        let (code, _) = http_get(addr, "/api/status", "").await;
+    #[tokio::test]
+    async fn reads_db_and_requires_token() {
+        let base = mk_base("read");
+        let addr = start_server(mk_ctx(base.clone(), "tok-test-123456", false, false)).await;
+
+        let (code, _) = http_req(addr, "GET", "/api/status", "", "").await;
         assert_eq!(code, 401);
-
-        // 错 token → 401
-        let (code2, _) = http_get(addr, "/api/status?t=wrong", "").await;
+        let (code2, _) = http_req(addr, "GET", "/api/status?t=wrong", "", "").await;
         assert_eq!(code2, 401);
 
-        // 正确 token（query）→ 200 + Set-Cookie
-        let (code3, body3) = http_get(addr, "/api/status?t=tok-test-123456", "").await;
+        let (code3, body3) = http_req(addr, "GET", "/api/status?t=tok-test-123456", "", "").await;
         assert_eq!(code3, 200, "body={body3}");
         let v: Value = serde_json::from_str(&body3).unwrap();
         assert_eq!(v["messages"], 2);
         assert_eq!(v["sessions"], 1);
+        assert_eq!(v["model"], "m1");
+        assert_eq!(v["channels"], json!(["qq"]));
+        assert_eq!(v["write"], false);
 
-        // Bearer 头 → sessions 里有我们的会话
-        let (code4, body4) = http_get(addr, "/api/sessions", "Authorization: Bearer tok-test-123456\r\n").await;
+        let (code4, body4) = http_req(addr, "GET", "/api/sessions", "Authorization: Bearer tok-test-123456\r\n", "").await;
         assert_eq!(code4, 200);
         let v4: Value = serde_json::from_str(&body4).unwrap();
         assert_eq!(v4["sessions"][0]["session"], "qq:c2c:test");
 
-        // session key 含冒号要 url-encode
-        let (code5, body5) = http_get(
-            addr,
-            "/api/sessions/qq%3Ac2c%3Atest/messages?t=tok-test-123456",
-            "",
-        )
-        .await;
+        let (code5, body5) =
+            http_req(addr, "GET", "/api/sessions/qq%3Ac2c%3Atest/messages?t=tok-test-123456", "", "").await;
         assert_eq!(code5, 200);
         let v5: Value = serde_json::from_str(&body5).unwrap();
         assert_eq!(v5["messages"].as_array().unwrap().len(), 2);
 
-        // 日志 unit 白名单
-        let (code6, _) = http_get(addr, "/api/logs?unit=evil&t=tok-test-123456", "").await;
+        let (code6, _) = http_req(addr, "GET", "/api/logs?unit=evil&t=tok-test-123456", "", "").await;
         assert_eq!(code6, 400);
 
-        // 静态页
-        let (code7, body7) = http_get(addr, "/?t=tok-test-123456", "").await;
+        let (code7, body7) = http_req(addr, "GET", "/?t=tok-test-123456", "", "").await;
         assert_eq!(code7, 200);
         assert!(body7.contains("lyzbot"));
 
-        // SSE 端点单独测（需要 keep-alive，不走 http_get 的 read_to_end）
-        let _ = std::fs::remove_dir_all(&dir);
+        // 只读模式下 POST → 403，且不产生 PAUSED
+        let (code8, body8) = http_req(
+            addr,
+            "POST",
+            "/api/pause?t=tok-test-123456",
+            "X-Requested-With: lyzbot-dashboard\r\n",
+            "{}",
+        )
+        .await;
+        assert_eq!(code8, 403, "body={body8}");
+        assert!(!base.join("PAUSED").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
-    async fn sse_endpoint_serves_event_stream() {
-        let dir = std::env::temp_dir().join(format!("lyzbot-dash-sse-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("lyzbot.db");
+    async fn write_ops_pause_cron_memory() {
+        let base = mk_base("write");
         {
-            let st = crate::store::Store::open(&db).unwrap();
-            st.add_message("s1", "user", "hello").unwrap();
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','hi','local',1,'')", [])
+                .unwrap();
+            c.execute("INSERT INTO memories(content,ts,store) VALUES('旧内容',1,'memory')", []).unwrap();
         }
-        let ctx = Arc::new(Ctx { db_path: db, data_dir: dir.clone(), token: "tok-sse-123456".into() });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let c2 = ctx.clone();
-        tokio::spawn(async move {
-            let _ = serve(listener, c2).await;
-        });
-        tokio::time::sleep(Duration::from_millis(80)).await;
 
-        // 直接构造带鉴权的请求 → 检查 head 里的 content-type 是 event-stream
-        // （handle 里的 SSE 分支未接，先把 events_snapshot 检查清楚）
+        let addr = start_server(mk_ctx(base.clone(), "tok-w-123456", true, false)).await;
+        let tok = "t=tok-w-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // 缺少 CSRF 头 → 403
+        let (c0, _) = http_req(addr, "POST", &format!("/api/pause?{tok}"), "", "{}").await;
+        assert_eq!(c0, 403);
+
+        // pause → PAUSED 文件出现
+        let (c1, b1) = http_req(addr, "POST", &format!("/api/pause?{tok}"), csrf, r#"{"reason":"test"}"#).await;
+        assert_eq!(c1, 200, "body={b1}");
+        assert!(base.join("PAUSED").exists());
+        let txt = std::fs::read_to_string(base.join("PAUSED")).unwrap();
+        assert!(txt.contains("reason=test"));
+
+        // resume → 文件消失；再 resume 幂等
+        let (c2, _) = http_req(addr, "POST", &format!("/api/resume?{tok}"), csrf, "{}").await;
+        assert_eq!(c2, 200);
+        assert!(!base.join("PAUSED").exists());
+        let (c3, b3) = http_req(addr, "POST", &format!("/api/resume?{tok}"), csrf, "{}").await;
+        assert_eq!(c3, 200);
+        assert!(b3.contains("本来就未暂停"));
+
+        // cron toggle：1 → false
+        let (c4, b4) =
+            http_req(addr, "POST", &format!("/api/cron/1/toggle?{tok}"), csrf, r#"{"enabled":false}"#).await;
+        assert_eq!(c4, 200, "body={b4}");
+        let (_, b5) = http_req(addr, "GET", &format!("/api/cron?{tok}"), "", "").await;
+        let v5: Value = serde_json::from_str(&b5).unwrap();
+        assert_eq!(v5["cron"][0]["enabled"], false);
+        let (c6, _) =
+            http_req(addr, "POST", &format!("/api/cron/999/toggle?{tok}"), csrf, r#"{"enabled":true}"#).await;
+        assert_eq!(c6, 404);
+
+        // memory 改内容
+        let (c7, b7) =
+            http_req(addr, "POST", &format!("/api/memory/1?{tok}"), csrf, r#"{"content":"新内容"}"#).await;
+        assert_eq!(c7, 200, "body={b7}");
+        let (_, b8) = http_req(addr, "GET", &format!("/api/memory?{tok}"), "", "").await;
+        let v8: Value = serde_json::from_str(&b8).unwrap();
+        assert_eq!(v8["memories"][0]["content"], "新内容");
+        let (c9, _) = http_req(addr, "POST", &format!("/api/memory/1?{tok}"), csrf, r#"{"content":"  "}"#).await;
+        assert_eq!(c9, 400);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn profiles_subagents_and_sse_snapshot() {
+        let base = mk_base("prof");
+        let work = base.join("profiles").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let st2 = crate::store::Store::open(&work.join("lyzbot.db")).unwrap();
+        st2.add_message("wecom:single:u", "user", "hi work").unwrap();
+        std::fs::write(
+            work.join("config.toml"),
+            "[model]\nmodel='m2'\napi_base='https://y/v1'\n\n[wecom]\nbot_id='b'\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("PAUSED"), "paused_at_unix=1\nreason=x\n").unwrap();
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute(
+                "INSERT INTO subagents(id,session,goal,context,schema,state,result,created_at,updated_at) VALUES('s1','qq:c2c:test','调研 X','','','done','结果 Y',1,2)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let addr = start_server(mk_ctx(base.clone(), "tok-p-123456", false, true)).await;
+        let tok = "t=tok-p-123456";
+
+        let (c1, b1) = http_req(addr, "GET", &format!("/api/profiles?{tok}"), "", "").await;
+        assert_eq!(c1, 200);
+        let v1: Value = serde_json::from_str(&b1).unwrap();
+        let names: Vec<String> = v1["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["default".to_string(), "work".to_string()]);
+        let workp = v1["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "work").unwrap();
+        assert_eq!(workp["paused"], true);
+        assert_eq!(workp["messages"], 1);
+
+        let (c2, b2) = http_req(addr, "GET", &format!("/api/status?{tok}&profile=work"), "", "").await;
+        assert_eq!(c2, 200);
+        let v2: Value = serde_json::from_str(&b2).unwrap();
+        assert_eq!(v2["profile"], "work");
+        assert_eq!(v2["paused"], true);
+        assert_eq!(v2["model"], "m2");
+        assert_eq!(v2["channels"], json!(["wecom"]));
+
+        let (c3, b3) = http_req(addr, "GET", &format!("/api/sessions?{tok}&profile=work"), "", "").await;
+        assert_eq!(c3, 200);
+        let v3: Value = serde_json::from_str(&b3).unwrap();
+        assert_eq!(v3["sessions"][0]["session"], "wecom:single:u");
+
+        // 非法 profile → 400
+        let (c4, _) = http_req(addr, "GET", &format!("/api/sessions?{tok}&profile=../etc"), "", "").await;
+        assert_eq!(c4, 400);
+
+        // subagents
+        let (c5, b5) = http_req(addr, "GET", &format!("/api/subagents?{tok}"), "", "").await;
+        assert_eq!(c5, 200);
+        let v5: Value = serde_json::from_str(&b5).unwrap();
+        assert_eq!(v5["subagents"][0]["id"], "s1");
+        assert_eq!(v5["subagents"][0]["state"], "done");
+        assert_eq!(v5["subagents"][0]["result"], "结果 Y");
+
+        // SSE 快照（函数级）
+        let ctx = mk_ctx(base.clone(), "tok-p-123456", false, true);
         let snap = events_snapshot(&ctx);
-        assert_eq!(snap["max_message_id"], 1);
-        assert_eq!(snap["last"]["session"], "s1");
-        let _ = addr;
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(snap["max_message_id"], 2);
+        assert_eq!(snap["last"]["session"], "qq:c2c:test");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

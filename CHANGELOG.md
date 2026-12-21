@@ -5,6 +5,8 @@
 ## [Unreleased]
 
 ### Added
+- **dashboard P1（写操作，`--allow-write` 才开）**：`POST /api/pause`、`/api/resume`（写/删 PAUSED 标记）、`/api/cron/<id>/toggle`（cron 启停）、`/api/memory/<id>`（改记忆内容）；POST 必须带 `X-Requested-With: lyzbot-dashboard`（配合 SameSite=Strict cookie 防 CSRF），只读模式下 403；UI 增加头部 暂停/恢复 按钮、Cron 启停按钮、记忆行内编辑（textarea + 保存/取消）
+- **dashboard P2（多 profile / 子代理看板 / 记忆编辑）**：`--all` + `?profile=<name>` 贯通所有只读/写端点（`default`/`wecom`/`weixin`…切换，非法名 400 防穿越）、`/api/profiles` 汇总（model/messages/sessions/paused/DB 大小）、`/api/subagents` 子代理看板（id/session/状态/目标/结果）、UI 顶栏 profile 下拉
 - **`lyzbot dashboard`（P0 只读 Web 控制台）**：零依赖（tokio TcpListener + 手写 HTTP/1.1 GET + SSE，不引 axum），数据用 `SQLITE_OPEN_READ_ONLY` 打开；内嵌单页（`web/index.html`+`app.css`+`app.js`，CSP `default-src 'self'`，无 CDN）
   - 端点：`/api/status`、`/api/sessions`(+`/<key>/messages`)、`/api/usage`、`/api/cron`、`/api/memory`、`/api/logs?unit=<qq|wecom|weixin>`（白名单）、`/api/skills`、`/api/tools`、`/api/events`(SSE 新消息/子代理)
   - 鉴权：`<data_dir>/dashboard_token`（0600 自动生成，32 hex）；`?t=` 换 HttpOnly+SameSite=Strict cookie，或 `Authorization: Bearer`；默认只绑 127.0.0.1

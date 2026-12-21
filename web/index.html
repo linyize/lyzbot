@@ -15,6 +15,10 @@
     <span id="pill-pause" class="pill">…</span>
     <span id="pill-live" class="pill">live: 连接中</span>
   </div>
+  <div id="write-actions" class="hidden">
+    <button id="btn-pause">⏸ 暂停</button>
+  </div>
+  <select id="profile-sel" class="hidden" title="切换 profile"></select>
 </header>
 <nav id="tabs">
   <button data-tab="overview" class="active">概览</button>
@@ -22,6 +26,7 @@
   <button data-tab="usage">用量</button>
   <button data-tab="cron">Cron</button>
   <button data-tab="memory">记忆</button>
+  <button data-tab="subagents">子代理</button>
   <button data-tab="logs">日志</button>
 </nav>
 <main>
@@ -30,6 +35,7 @@
   <section id="tab-usage" class="tab"><div id="usage-days"></div><div id="usage-sess"></div></section>
   <section id="tab-cron" class="tab"><div id="cron-list"></div></section>
   <section id="tab-memory" class="tab"><div id="mem-list"></div></section>
+  <section id="tab-subagents" class="tab"><div id="sub-list"></div></section>
   <section id="tab-logs" class="tab">
     <div class="row">
       <label>unit <select id="log-unit"><option value="wecom">wecom</option><option value="qq">qq</option><option value="weixin">weixin</option></select></label>

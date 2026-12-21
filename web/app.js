@@ -1,4 +1,4 @@
-/* lyzbot dashboard P0 —— 只读控制台（vanilla JS，无外部依赖） */
+/* lyzbot dashboard —— 控制台（vanilla JS，无外部依赖；P0 只读 + P1 写操作 + P2 多 profile/子代理） */
 (function () {
   "use strict";
 
@@ -10,8 +10,18 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
+  // 运行时状态：当前 profile（--all 时可切）、是否允许写
+  let CUR_PROFILE = "";
+  let WRITE = false;
+  let ALL = false;
+
+  function withProfile(path) {
+    if (!CUR_PROFILE) return path;
+    return path + (path.includes("?") ? "&" : "?") + "profile=" + encodeURIComponent(CUR_PROFILE);
+  }
+
   async function api(path) {
-    const r = await fetch(path, { credentials: "same-origin" });
+    const r = await fetch(withProfile(path), { credentials: "same-origin" });
     if (r.status === 401) throw new Error("未授权：请用 /?t=<token> 打开");
     const text = await r.text();
     let data;
@@ -19,6 +29,25 @@
       data = JSON.parse(text);
     } catch (e) {
       return text;
+    }
+    if (!r.ok) throw new Error((data && data.error) || r.status);
+    return data;
+  }
+
+  // POST 写操作：带 X-Requested-With（服务端 CSRF 校验）
+  async function post(path, body) {
+    const r = await fetch(withProfile(path), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
+      body: JSON.stringify(body || {}),
+    });
+    const text = await r.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      data = { error: text };
     }
     if (!r.ok) throw new Error((data && data.error) || r.status);
     return data;
@@ -46,6 +75,17 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
   }
 
+  // loadStatus 并发去重：其它标签（cron 按钮/记忆编辑）依赖 WRITE 标志，先等一次 status 回来
+  let statusInFlight = null;
+  function ensureStatus() {
+    if (!statusInFlight) {
+      statusInFlight = loadStatus().finally(() => {
+        statusInFlight = null;
+      });
+    }
+    return statusInFlight;
+  }
+
   // ---------------- 概览 ----------------
   async function loadStatus() {
     const d = await api("/api/status");
@@ -57,6 +97,22 @@
     const pp = $("pill-pause");
     pp.textContent = d.paused ? "⏸ 已暂停" : "▶️ 运行中";
     pp.className = "pill " + (d.paused ? "warn" : "ok");
+
+    // 写模式：暂停/恢复按钮
+    WRITE = !!d.write;
+    const wa = $("write-actions");
+    if (WRITE) {
+      wa.classList.remove("hidden");
+      const bp = $("btn-pause");
+      bp.textContent = d.paused ? "▶️ 恢复" : "⏸ 暂停";
+      bp.dataset.paused = d.paused ? "1" : "0";
+    } else {
+      wa.classList.add("hidden");
+    }
+    // 多 profile 选择器
+    ALL = !!d.all;
+    if (ALL) initProfiles(d.profile || "default").catch(() => {});
+    if (!CUR_PROFILE && d.profile && d.profile !== "default") CUR_PROFILE = d.profile;
 
     const cards = [
       ["会话", d.sessions],
@@ -180,31 +236,105 @@
 
   // ---------------- Cron ----------------
   async function loadCron() {
+    await ensureStatus().catch(() => {});
     const d = await api("/api/cron");
     const rows = (d.cron || [])
       .map(
         (c) =>
           `<tr><td>${esc(c.id)}</td><td class="mono">${esc(c.cron)}</td><td>${c.enabled ? "✅" : "⛔"}</td><td class="mono">${esc(
             c.target
-          )}</td><td>${fmtTime(c.last_run)}</td><td>${esc(c.script)}</td><td class="dim">${esc(c.prompt)}</td></tr>`
+          )}</td><td>${fmtTime(c.last_run)}</td><td>${esc(c.script)}</td><td class="dim">${esc(c.prompt)}</td>` +
+          (WRITE
+            ? `<td><button class="mini cron-toggle" data-id="${esc(c.id)}" data-en="${c.enabled ? "1" : "0"}">${
+                c.enabled ? "停用" : "启用"
+              }</button></td>`
+            : "") +
+          `</tr>`
       )
       .join("");
-    $("cron-list").innerHTML = `<table><tr><th>id</th><th>cron</th><th>启用</th><th>target</th><th>上次触发</th><th>script</th><th>prompt</th></tr>${
-      rows || '<tr><td colspan="7" class="dim">（无定时任务）</td></tr>'
-    }</table>`;
+    $("cron-list").innerHTML = `<table><tr><th>id</th><th>cron</th><th>启用</th><th>target</th><th>上次触发</th><th>script</th><th>prompt</th>${
+      WRITE ? "<th>操作</th>" : ""
+    }</tr>${rows || `<tr><td colspan="${WRITE ? 8 : 7}" class="dim">（无定时任务）</td></tr>`}</table>`;
+    document.querySelectorAll(".cron-toggle").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const en = b.dataset.en !== "1";
+        try {
+          await post(`/api/cron/${b.dataset.id}/toggle`, { enabled: en });
+          toast(`cron #${b.dataset.id} 已${en ? "启用" : "停用"}`);
+          loadCron();
+        } catch (e) {
+          toast(String(e));
+        }
+      })
+    );
   }
 
   // ---------------- 记忆 ----------------
   async function loadMemory() {
+    await ensureStatus().catch(() => {});
     const d = await api("/api/memory");
     const mems = d.memories || [];
     const group = (store) =>
       mems
         .filter((m) => m.store === store)
-        .map((m) => `<div class="mem-item">${esc(m.content)}</div>`)
+        .map(
+          (m) =>
+            `<div class="mem-item" data-id="${esc(m.id)}"><span class="mem-text">${esc(m.content)}</span>` +
+            (WRITE ? `<button class="mini mem-edit" data-id="${esc(m.id)}">✏️ 编辑</button>` : "") +
+            `</div>`
+        )
         .join("") || '<div class="dim">（空）</div>';
     $("mem-list").innerHTML =
       `<h2>memory（助手笔记）</h2>${group("memory")}<h2>user（用户画像）</h2>${group("user")}`;
+    // 编辑：把内容换成 textarea + 保存/取消
+    document.querySelectorAll(".mem-edit").forEach((b) =>
+      b.addEventListener("click", () => {
+        const item = b.closest(".mem-item");
+        const id = b.dataset.id;
+        const cur = item.querySelector(".mem-text").textContent;
+        item.innerHTML = "";
+        const ta = document.createElement("textarea");
+        ta.className = "edit-area";
+        ta.value = cur;
+        const save = document.createElement("button");
+        save.className = "mini";
+        save.textContent = "保存";
+        const cancel = document.createElement("button");
+        cancel.className = "mini";
+        cancel.textContent = "取消";
+        item.appendChild(ta);
+        item.appendChild(save);
+        item.appendChild(cancel);
+        save.addEventListener("click", async () => {
+          try {
+            await post(`/api/memory/${id}`, { content: ta.value });
+            toast("已保存 #" + id);
+            loadMemory();
+          } catch (e) {
+            toast(String(e));
+          }
+        });
+        cancel.addEventListener("click", () => loadMemory().catch(() => {}));
+      })
+    );
+  }
+
+  // ---------------- 子代理 ----------------
+  async function loadSubagents() {
+    const d = await api("/api/subagents");
+    const rows = (d.subagents || [])
+      .map(
+        (s) =>
+          `<tr><td class="mono">${esc(s.id)}</td><td class="mono">${esc(s.session)}</td><td>${
+            s.state === "running" ? "⏳ running" : s.state === "done" ? "✅ done" : "⛔ " + esc(s.state)
+          }</td><td>${fmtTime(s.updated_at)}</td><td class="dim">${esc(s.goal)}</td><td class="dim">${esc(
+            s.result
+          )}</td></tr>`
+      )
+      .join("");
+    $("sub-list").innerHTML = `<table><tr><th>id</th><th>session</th><th>状态</th><th>更新</th><th>目标</th><th>结果</th></tr>${
+      rows || '<tr><td colspan="6" class="dim">（无子代理记录）</td></tr>'
+    }</table>`;
   }
 
   // ---------------- 日志 ----------------
@@ -215,6 +345,40 @@
     $("log-out").textContent = typeof txt === "string" ? txt : JSON.stringify(txt, null, 2);
   }
 
+  // ---------------- profile 切换（--all） ----------------
+  let profInit = false;
+  async function initProfiles(cur) {
+    if (profInit) return;
+    profInit = true;
+    let d;
+    try {
+      d = await api("/api/profiles");
+    } catch (e) {
+      return;
+    }
+    const sel = $("profile-sel");
+    const list = d.profiles || [];
+    if (list.length <= 1) return; // 只有一个 profile 不显示选择器
+    sel.innerHTML = list
+      .map(
+        (p) =>
+          `<option value="${esc(p.name)}"${p.name === cur ? " selected" : ""}>${esc(p.name)}（${
+            p.messages ?? "?"
+          } 条${p.paused ? " · 暂停" : ""}）</option>`
+      )
+      .join("");
+    sel.classList.remove("hidden");
+    sel.addEventListener("change", () => {
+      CUR_PROFILE = sel.value === "default" ? "" : sel.value;
+      loadedTabs = {}; // 切 profile 后所有标签重新拉
+      curSession = null;
+      $("sess-view").classList.add("hidden");
+      $("sess-list").classList.remove("hidden");
+      showTab(curTab);
+      loadStatus().catch(() => {});
+    });
+  }
+
   // ---------------- tabs ----------------
   const loaders = {
     overview: () => Promise.all([loadStatus(), loadSkillsTools()]),
@@ -222,6 +386,7 @@
     usage: loadUsage,
     cron: loadCron,
     memory: loadMemory,
+    subagents: loadSubagents,
     logs: loadLogs,
   };
   let curTab = "overview";
@@ -237,6 +402,21 @@
     }
   }
   document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  $("btn-pause").addEventListener("click", async () => {
+    try {
+      const paused = $("btn-pause").dataset.paused === "1";
+      if (paused) {
+        await post("/api/resume", {});
+        toast("▶️ 已恢复");
+      } else {
+        await post("/api/pause", { reason: "dashboard" });
+        toast("⏸ 已暂停（新消息与 cron 不执行）");
+      }
+      loadStatus().catch(() => {});
+    } catch (e) {
+      toast(String(e));
+    }
+  });
   $("log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(String(e))));
   $("log-unit").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
   $("log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
