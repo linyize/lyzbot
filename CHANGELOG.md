@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 - **组网安全加固（P4+）**：非回环 `--bind` 默认拒绝（需 `--insecure-plain-http` 显式放行，dashboard/serve 同）；集群 token 端点分级——`cluster_token` 默认只覆盖元数据，敏感端点（`/api/sessions/<k>/messages`、`/api/memory`、`/api/logs`）403，对端加 `--cluster-share-content` 才开放（本机 `dashboard_token` 不受影响）；`/api/nodes?tree=1` 展开只跟随本机已登记节点的 host（邻居上报的陌生地址不访问、不发集群 token，防 SSRF/外泄）；`node_get` 响应体 4MB 上限（逐块读，超限报错）；`nodes.toml` 权限过宽加载时 ⚠️ 提示；测试 +4（非回环门禁、集群 token 敏感端点分级、tree host 白名单、响应体上限），dashboard 17 用例 / 全套 90
 - **`cluster` 工具（只读组网，无需审批）**：`tools/cluster.py` + `templates/tools/cluster.json`（`needs_approval=false`，`[{PYTHON}, {LYZBOT_TOOLS}/cluster.py]`）；agent 通过提示词就能操作组网：`action` = nodes（节点树）/ check（全节点可达性巡检）/ status / sessions / messages / usage / cron / memory / subagents / logs / skills / tools / get（只读路径白名单），`node` 支持链 `b:c`（≤3 跳，正则校验）；token 取 `LYZBOT_DASHBOARD_TOKEN` > `<data_dir>/dashboard_token`（data_dir 认 LYZBOT_HOME / LYZBOT_PROFILE，回落根目录），地址 `args.url` > `LYZBOT_DASHBOARD_URL` > `http://127.0.0.1:8787`；dashboard 未启动 / 401 / 502 都给人话提示；输出为可读文本（多跳标注 `c（经 b，链 b:c）`）；check 在 `/api/nodes` 失败时 `ok=false`；`/api/nodes` 报错带 HTTP 状态码。测试 `tests/verify_cluster_tool.py`（mock dashboard，46 项断言：token/url 优先级与 profile 目录回落、stdin 坏 JSON、节点链边界 33 字符/中文/3 跳放行、500/403/200 非 JSON/403 nodes、session 空格中文编码往返、limit/offset/days/lines 透传、超长裁剪、get 含 `..` 拒绝、cluster 关闭文案）已接入 `scripts/ci.sh`
@@ -93,7 +95,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/linyize/lyzbot/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/linyize/lyzbot/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/linyize/lyzbot/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/linyize/lyzbot/compare/v0.1.11...v0.2.0
