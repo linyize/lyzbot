@@ -562,28 +562,33 @@ impl WecomClient {
         task_id: &str,
         buttons: &[(&str, &str, i32)],
     ) -> Result<()> {
+        self.send_card_rich(req_id, title, desc, None, &[], task_id, buttons)
+            .await
+    }
+
+    /// 富按钮交互模板卡片：除 main_title{title,desc} + button_list 外，
+    /// 还带 sub_title_text（二级文本，官方建议 ≤112 字）与 horizontal_content_list
+    /// （二级标题+文本行，最多 6 行，keyname 建议 ≤5 字、value 建议 ≤26 字）。
+    /// 企微卡片 main_title.desc 在客户端只显示约一行、超出即 "…"，长选项会被截掉，
+    /// 所以结构化内容走 sub_title_text + horizontal_content_list。
+    pub async fn send_card_rich(
+        &self,
+        req_id: &str,
+        title: &str,
+        desc: &str,
+        subtitle: Option<&str>,
+        rows: &[(String, String)],
+        task_id: &str,
+        buttons: &[(&str, &str, i32)],
+    ) -> Result<()> {
         self.mark_replied(req_id).await;
-        let t = title.chars().take(60).collect::<String>();
-        let d = desc.chars().take(500).collect::<String>();
-        let bl: Vec<Value> = buttons
-            .iter()
-            .take(6)
-            .map(|(text, key, style)| {
-                let text: String = text.chars().take(12).collect();
-                json!({"text": text, "key": key, "style": style})
-            })
-            .collect();
+        let card = build_button_card(title, desc, subtitle, rows, task_id, buttons);
         let frame = json!({
             "cmd": "aibot_respond_msg",
             "headers": { "req_id": req_id },
             "body": {
                 "msgtype": "template_card",
-                "template_card": {
-                    "card_type": "button_interaction",
-                    "main_title": { "title": t, "desc": d },
-                    "button_list": bl,
-                    "task_id": task_id
-                }
+                "template_card": card
             }
         });
         self.send_frame(&frame).await
@@ -605,8 +610,10 @@ impl WecomClient {
         .await
     }
 
-    /// ask_user 选择题卡：主标题问题 + 描述里按编号列全选项 + 编号按钮（最多 6 个）。
-    /// 按钮 text 只放数字（企微卡片按钮同样限宽，放长选项会被截断），完整选项在 desc 里可读。
+    /// ask_user 选择题卡：一级标题"请选择" + sub_title_text 放问题（≤112字）
+    /// + horizontal_content_list 逐行列「编号→选项文本」+ 编号按钮。
+    /// 旧版把选项拼进 main_title.desc，企微客户端 desc 只显示一行就 "…" 截断，
+    /// 用户只看到 1/2/3 按钮却看不到每个编号是什么选项。
     pub async fn send_ask_card(
         &self,
         req_id: &str,
@@ -614,8 +621,7 @@ impl WecomClient {
         options: &[String],
         task_id: &str,
     ) -> Result<()> {
-        let q: String = question.chars().take(150).collect();
-        let desc = ask_desc(&q, options);
+        let (q, rows) = ask_bits(question, options);
         let buttons: Vec<(String, String, i32)> = options
             .iter()
             .take(6)
@@ -626,7 +632,8 @@ impl WecomClient {
             .iter()
             .map(|(l, d, s)| (l.as_str(), d.as_str(), *s))
             .collect();
-        self.send_card_buttons(req_id, "请选择", &desc, task_id, &refs).await
+        self.send_card_rich(req_id, "请选择", "", Some(&q), &rows, task_id, &refs)
+            .await
     }
 
     /// 主动推送（无回调触发，cron 用）：aibot_send_msg，前提是用户先跟机器人说过话
@@ -1063,14 +1070,73 @@ fn chunk_str(s: &str, n: usize) -> Vec<String> {
     out
 }
 
-/// ask_user 卡片描述：问题 + 编号列出完整选项（按钮只显示数字，防卡片按钮限宽截断）
-fn ask_desc(question: &str, options: &[String]) -> String {
-    let mut desc = question.to_string();
-    for (i, o) in options.iter().take(6).enumerate() {
-        let o: String = o.chars().take(60).collect();
-        desc.push_str(&format!("\n{}. {o}", i + 1));
+/// 截断到 n 字符，超长时末位换 "…"
+fn ellipsis_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
     }
-    desc
+    let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// ask_user 卡片素材：(sub_title_text 问题 ≤112 字, horizontal_content_list 行)
+/// 每行 keyname = 编号、value = 选项文本（截到 26 字，官方建议值）
+fn ask_bits(question: &str, options: &[String]) -> (String, Vec<(String, String)>) {
+    let q: String = question.chars().take(112).collect();
+    let rows: Vec<(String, String)> = options
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, o)| (format!("{}", i + 1), ellipsis_chars(o, 26)))
+        .collect();
+    (q, rows)
+}
+
+/// 纯函数：构造 button_interaction 模板卡片 JSON（便于单测）
+fn build_button_card(
+    title: &str,
+    desc: &str,
+    subtitle: Option<&str>,
+    rows: &[(String, String)],
+    task_id: &str,
+    buttons: &[(&str, &str, i32)],
+) -> Value {
+    let t: String = title.chars().take(60).collect();
+    let d: String = desc.chars().take(500).collect();
+    let bl: Vec<Value> = buttons
+        .iter()
+        .take(6)
+        .map(|(text, key, style)| {
+            let text: String = text.chars().take(12).collect();
+            json!({"text": text, "key": key, "style": style})
+        })
+        .collect();
+    let mut card = serde_json::Map::new();
+    card.insert("card_type".into(), json!("button_interaction"));
+    let mut mt = serde_json::Map::new();
+    mt.insert("title".into(), json!(t));
+    if !d.is_empty() {
+        mt.insert("desc".into(), json!(d));
+    }
+    card.insert("main_title".into(), Value::Object(mt));
+    if let Some(s) = subtitle {
+        let s: String = s.chars().take(112).collect();
+        if !s.is_empty() {
+            card.insert("sub_title_text".into(), json!(s));
+        }
+    }
+    if !rows.is_empty() {
+        let hl: Vec<Value> = rows
+            .iter()
+            .take(6)
+            .map(|(k, v)| json!({"keyname": k, "value": v}))
+            .collect();
+        card.insert("horizontal_content_list".into(), json!(hl));
+    }
+    card.insert("button_list".into(), json!(bl));
+    card.insert("task_id".into(), json!(task_id));
+    Value::Object(card)
 }
 
 #[cfg(test)]
@@ -1117,18 +1183,55 @@ mod tests {
     }
 
     #[test]
-    fn ask_desc_lists_options_by_number() {
+    fn ask_card_lists_options_as_rows() {
         let opts = vec![
             "先只加一个每日任务跑着看，后面再补".to_string(),
             "不动 binlog，用 comet 日志做".to_string(),
         ];
-        let d = ask_desc("每日任务怎么做？", &opts);
-        assert!(d.starts_with("每日任务怎么做？"));
-        assert!(d.contains("\n1. 先只加一个每日任务跑着看，后面再补"), "{d}");
-        assert!(d.contains("\n2. 不动 binlog，用 comet 日志做"), "{d}");
+        let (q, rows) = ask_bits("每日任务怎么做？", &opts);
+        assert_eq!(q, "每日任务怎么做？");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "1");
+        assert_eq!(rows[1].1, "不动 binlog，用 comet 日志做");
         let many: Vec<String> = (1..=8).map(|i| format!("选项{i}")).collect();
-        let d2 = ask_desc("q", &many);
-        assert!(d2.contains("6. 选项6") && !d2.contains("7. 选项7"), "{d2}");
+        let (_, rows2) = ask_bits("q", &many);
+        assert_eq!(rows2.len(), 6, "最多 6 个选项");
+        // 长问题截到 112 字；长选项截到 26 字带 …
+        let long_q: String = "问".repeat(200);
+        let long_o = vec!["选".repeat(60)];
+        let (q3, rows3) = ask_bits(&long_q, &long_o);
+        assert_eq!(q3.chars().count(), 112);
+        let v = &rows3[0].1;
+        assert_eq!(v.chars().count(), 26);
+        assert!(v.ends_with('…'));
+    }
+
+    #[test]
+    fn button_card_has_subtitle_and_rows() {
+        let opts = vec!["甲方案".to_string(), "乙方案".to_string()];
+        let (q, rows) = ask_bits("怎么选？", &opts);
+        let card = build_button_card(
+            "请选择",
+            "",
+            Some(&q),
+            &rows,
+            "ask-1-1",
+            &[("1", "ask:0", 1), ("2", "ask:1", 1)],
+        );
+        assert_eq!(card["card_type"], "button_interaction");
+        assert_eq!(card["main_title"]["title"], "请选择");
+        assert!(card["main_title"].get("desc").is_none(), "空 desc 不写字段");
+        assert_eq!(card["sub_title_text"], "怎么选？");
+        assert_eq!(card["horizontal_content_list"][0]["keyname"], "1");
+        assert_eq!(card["horizontal_content_list"][0]["value"], "甲方案");
+        assert_eq!(card["horizontal_content_list"][1]["value"], "乙方案");
+        assert_eq!(card["button_list"][0]["key"], "ask:0");
+        assert_eq!(card["task_id"], "ask-1-1");
+        // 无 subtitle/rows 的旧式卡片（审批卡用）不带这两个字段
+        let plain = build_button_card("t", "d", None, &[], "t1", &[("1", "k", 1)]);
+        assert!(plain.get("sub_title_text").is_none());
+        assert!(plain.get("horizontal_content_list").is_none());
+        assert_eq!(plain["main_title"]["desc"], "d");
     }
 
     #[test]
