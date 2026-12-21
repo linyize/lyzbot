@@ -74,10 +74,71 @@ pub struct ModelCfg {
     pub fallback: Vec<ModelCfg>,
 }
 
+/// QQ 开放平台机器人通道配置。app_id/client_secret 必填，其余可选（不写 = 官方/Hermes qqbot 插件同款值）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QqCfg {
     pub app_id: String,
     pub client_secret: String,
+    /// API 基地址（默认 https://api.sgroup.qq.com）
+    #[serde(default)]
+    pub api_base: Option<String>,
+    /// 取 access_token 地址（默认 https://bots.qq.com/app/getAppAccessToken）
+    #[serde(default)]
+    pub token_url: Option<String>,
+    /// 直连网关地址（默认走 GET {api_base}/gateway 拿；设了就跳过该请求）
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    /// 单条文本分片字数（默认 1500）
+    #[serde(default)]
+    pub chunk_chars: Option<usize>,
+    /// 分片发送间隔毫秒（默认 300；0 = 不等待）
+    #[serde(default)]
+    pub chunk_delay_ms: Option<u64>,
+    /// 超过多少 MB 走分片上传（默认 5；Hermes qqbot 同款）
+    #[serde(default)]
+    pub chunked_upload_threshold_mb: Option<f64>,
+    /// 分片 upload_part_finish 重试窗口秒（默认 120；Hermes FILE_UPLOAD_TIMEOUT 同款）
+    #[serde(default)]
+    pub upload_part_retry_timeout_seconds: Option<u64>,
+    /// WS 断线重连等待秒（默认 3；Hermes RECONNECT_BACKOFF 起步 2s）
+    #[serde(default)]
+    pub reconnect_backoff_seconds: Option<u64>,
+}
+
+pub const QQ_DEFAULT_API_BASE: &str = "https://api.sgroup.qq.com";
+pub const QQ_DEFAULT_TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
+
+impl QqCfg {
+    pub fn api_base(&self) -> &str {
+        self.api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(QQ_DEFAULT_API_BASE)
+    }
+    pub fn token_url(&self) -> &str {
+        self.token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(QQ_DEFAULT_TOKEN_URL)
+    }
+    pub fn chunk_chars_val(&self) -> usize {
+        self.chunk_chars.unwrap_or(1500).max(100)
+    }
+    pub fn chunk_delay_ms(&self) -> u64 {
+        self.chunk_delay_ms.unwrap_or(300)
+    }
+    pub fn chunked_upload_threshold_bytes(&self) -> usize {
+        let mb = self.chunked_upload_threshold_mb.unwrap_or(5.0).max(0.1);
+        (mb * 1024.0 * 1024.0) as usize
+    }
+    pub fn part_retry_timeout_seconds(&self) -> u64 {
+        self.upload_part_retry_timeout_seconds.unwrap_or(120).max(1)
+    }
+    pub fn reconnect_backoff_seconds(&self) -> u64 {
+        self.reconnect_backoff_seconds.unwrap_or(3)
+    }
 }
 
 /// 企业微信「智能机器人」长连接通道配置。只有 bot_id/secret 必填，其余可选（默认 = 官方/Hermes 插件同款值）。
@@ -181,6 +242,51 @@ pub struct WeixinCfg {
     /// CDN 基地址，默认 https://novac2c.cdn.weixin.qq.com/c2c
     #[serde(default)]
     pub cdn_base_url: Option<String>,
+    /// getupdates 长轮询超时秒（默认 40）
+    #[serde(default)]
+    pub long_poll_timeout_seconds: Option<u64>,
+    /// 普通 API 请求超时秒（默认 15）
+    #[serde(default)]
+    pub api_timeout_seconds: Option<u64>,
+    /// 登录二维码状态轮询超时秒（默认 40）
+    #[serde(default)]
+    pub qr_poll_timeout_seconds: Option<u64>,
+    /// 二维码最多刷新次数（默认 3）
+    #[serde(default)]
+    pub max_qr_refresh: Option<u32>,
+    /// 单条文本分片字数（默认 1800）
+    #[serde(default)]
+    pub chunk_chars: Option<usize>,
+    /// 分片发送间隔毫秒（默认 150；0 = 不等待）
+    #[serde(default)]
+    pub chunk_delay_ms: Option<u64>,
+    /// 媒体上传/下载超时秒（默认 120）
+    #[serde(default)]
+    pub media_timeout_seconds: Option<u64>,
+}
+
+impl WeixinCfg {
+    pub fn long_poll_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.long_poll_timeout_seconds.unwrap_or(40).max(1))
+    }
+    pub fn api_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.api_timeout_seconds.unwrap_or(15).max(1))
+    }
+    pub fn qr_poll_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.qr_poll_timeout_seconds.unwrap_or(40).max(1))
+    }
+    pub fn max_qr_refresh_val(&self) -> u32 {
+        self.max_qr_refresh.unwrap_or(3)
+    }
+    pub fn chunk_chars_val(&self) -> usize {
+        self.chunk_chars.unwrap_or(1800).max(100)
+    }
+    pub fn chunk_delay_ms(&self) -> u64 {
+        self.chunk_delay_ms.unwrap_or(150)
+    }
+    pub fn media_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.media_timeout_seconds.unwrap_or(120).max(1))
+    }
 }
 
 pub fn home() -> PathBuf {
@@ -342,5 +448,77 @@ voice = 1.5
         assert_eq!(c2.media_limit_bytes("image"), 5 * 1024 * 1024);
         assert_eq!(c2.media_limit_bytes("voice"), (1.5 * 1024.0 * 1024.0) as usize);
         assert_eq!(c2.media_limit_bytes("file"), 20 * 1024 * 1024); // 未写的保持官方默认
+    }
+
+    #[test]
+    fn qq_cfg_defaults_and_overrides() {
+        use crate::config::QqCfg;
+        let c: QqCfg = toml::from_str("app_id = \"a\"\nclient_secret = \"s\"").unwrap();
+        assert_eq!(c.api_base(), "https://api.sgroup.qq.com");
+        assert_eq!(c.token_url(), "https://bots.qq.com/app/getAppAccessToken");
+        assert_eq!(c.chunk_chars_val(), 1500);
+        assert_eq!(c.chunk_delay_ms(), 300);
+        assert_eq!(c.chunked_upload_threshold_bytes(), 5 * 1024 * 1024);
+        assert_eq!(c.part_retry_timeout_seconds(), 120);
+        assert_eq!(c.reconnect_backoff_seconds(), 3);
+        assert!(c.gateway_url.is_none());
+        let c2: QqCfg = toml::from_str(
+            r#"
+app_id = "a"
+client_secret = "s"
+api_base = "https://sandbox.api.sgroup.qq.com"
+token_url = "https://sandbox/token"
+gateway_url = "wss://sandbox/ws"
+chunk_chars = 800
+chunk_delay_ms = 0
+chunked_upload_threshold_mb = 2.5
+upload_part_retry_timeout_seconds = 60
+reconnect_backoff_seconds = 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(c2.api_base(), "https://sandbox.api.sgroup.qq.com");
+        assert_eq!(c2.token_url(), "https://sandbox/token");
+        assert_eq!(c2.gateway_url.as_deref(), Some("wss://sandbox/ws"));
+        assert_eq!(c2.chunk_chars_val(), 800);
+        assert_eq!(c2.chunk_delay_ms(), 0);
+        assert_eq!(c2.chunked_upload_threshold_bytes(), (2.5 * 1024.0 * 1024.0) as usize);
+        assert_eq!(c2.part_retry_timeout_seconds(), 60);
+        assert_eq!(c2.reconnect_backoff_seconds(), 0);
+    }
+
+    #[test]
+    fn weixin_cfg_defaults_and_overrides() {
+        use crate::config::WeixinCfg;
+        let c: WeixinCfg = toml::from_str("").unwrap();
+        assert_eq!(c.long_poll_timeout().as_secs(), 40);
+        assert_eq!(c.api_timeout().as_secs(), 15);
+        assert_eq!(c.qr_poll_timeout().as_secs(), 40);
+        assert_eq!(c.max_qr_refresh_val(), 3);
+        assert_eq!(c.chunk_chars_val(), 1800);
+        assert_eq!(c.chunk_delay_ms(), 150);
+        assert_eq!(c.media_timeout().as_secs(), 120);
+        assert!(c.base_url.is_none() && c.cdn_base_url.is_none());
+        let c2: WeixinCfg = toml::from_str(
+            r#"
+base_url = "https://mock.local"
+long_poll_timeout_seconds = 5
+api_timeout_seconds = 3
+qr_poll_timeout_seconds = 10
+max_qr_refresh = 5
+chunk_chars = 500
+chunk_delay_ms = 0
+media_timeout_seconds = 30
+"#,
+        )
+        .unwrap();
+        assert_eq!(c2.base_url.as_deref(), Some("https://mock.local"));
+        assert_eq!(c2.long_poll_timeout().as_secs(), 5);
+        assert_eq!(c2.api_timeout().as_secs(), 3);
+        assert_eq!(c2.qr_poll_timeout().as_secs(), 10);
+        assert_eq!(c2.max_qr_refresh_val(), 5);
+        assert_eq!(c2.chunk_chars_val(), 500);
+        assert_eq!(c2.chunk_delay_ms(), 0);
+        assert_eq!(c2.media_timeout().as_secs(), 30);
     }
 }

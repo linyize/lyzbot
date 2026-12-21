@@ -130,6 +130,21 @@ lyzbot qq bind        # 终端会打印一条 q.qq.com 授权链接；用手机 
 成功后自动把 `[qq] app_id/client_secret/user_openid` 写入 `~/.lyzbot/config.toml`。
 （也可以去 QQ 开放平台后台手抄 AppID/AppSecret 填进 `[qq]`。）
 
+`[qq]` 其余全部可选，不写即官方/Hermes qqbot 插件同款默认值：
+
+```toml
+[qq]
+api_base = "https://api.sgroup.qq.com"             # API 基地址（沙盒/代理可改）
+token_url = "https://bots.qq.com/app/getAppAccessToken"
+# gateway_url = "wss://..."                        # 直连网关（默认走 GET {api_base}/gateway 拿）
+chunk_chars = 1500                                 # 单条文本分片字数
+chunk_delay_ms = 300                               # 分片发送间隔（0 = 不等待）
+chunked_upload_threshold_mb = 5                    # 超过多少 MB 走分片上传（≤直传 base64）
+upload_part_retry_timeout_seconds = 120            # 分片 finish 重试窗口（Hermes FILE_UPLOAD_TIMEOUT 同款）
+reconnect_backoff_seconds = 3                      # WS 断线重连等待
+```
+> 说明：Hermes qqbot 的 `dm_policy`/`group_policy`/`allow_from` 在 lyzbot 由顶层 `owners` 承担；`markdown_support` 不适用（lyzbot 文本回复走 msg_type=0 纯文本，按钮/提问才用 markdown msg_type=2）；`stt`（语音转写）lyzbot 未实现（QQ 服务端 `asr_refer_text` 自带转写文本直接用）。
+
 ### 个人微信（ClawBot 官方通道 / 腾讯 iLink Bot API）
 ```bash
 lyzbot --profile weixin weixin login   # 打印一条微信登录链接（或扫码），用手机微信打开并确认
@@ -141,7 +156,20 @@ lyzbot --profile weixin weixin login   # 打印一条微信登录链接（或扫
 - 会话密钥/游标/context_token 都在 profile 目录（`weixin_cursor.json` / `weixin_context.json`），重启自动续传
 - 通道支持：文本、图片、文件、视频（收发都走 CDN + AES-128-ECB 加解密）；语音优先用微信服务端转写文本
 - 群聊字段协议里有（`group_id`），但腾讯未公开文档化，当前按单聊实现
-- 沙盒/内网出不去时可在 `[weixin]` 里改 `base_url` / `cdn_base_url`（默认官方地址）
+- 沙盒/内网出不去时可在 `[weixin]` 里改基地址；其余时序/分片项也全部可选（不写 = 既有默认值）：
+```toml
+[weixin]
+base_url = "https://ilinkai.weixin.qq.com"          # iLink API（登录后以服务端返回 baseurl 为准）
+cdn_base_url = "https://novac2c.cdn.weixin.qq.com/c2c"
+long_poll_timeout_seconds = 40   # getupdates 长轮询超时
+api_timeout_seconds = 15         # 普通 API 请求超时
+qr_poll_timeout_seconds = 40     # 登录二维码状态轮询超时
+max_qr_refresh = 3               # 二维码最多刷新次数
+chunk_chars = 1800               # 单条文本分片字数
+chunk_delay_ms = 150             # 分片发送间隔（0 = 不等待）
+media_timeout_seconds = 120      # 媒体上传/下载超时
+```
+> Hermes weixin 插件的 `dm_policy`/`group_policy`/`allow_from` 在 lyzbot 由顶层 `owners` 承担。
 
 ### 企业微信
 企微管理后台建「智能机器人 → API 模式（长连接）」，拿到 `bot_id` + `secret`，写入：

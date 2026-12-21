@@ -10,10 +10,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::config::QqCfg;
 
-const TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
-const API_BASE: &str = "https://api.sgroup.qq.com";
 const INTENT_GROUP_AND_C2C: u64 = (1 << 25) | (1 << 26); // C2C_AND_GROUP_AT_MESSAGES | INTERACTION（按钮点击）
-const CHUNKED_THRESHOLD: usize = 5 * 1024 * 1024;
 const MD5_10M_SIZE: u64 = 10_002_432;
 
 #[derive(Debug, Clone)]
@@ -79,7 +76,7 @@ impl QqClient {
         }
         let v: Value = self
             .http
-            .post(TOKEN_URL)
+            .post(self.cfg.token_url())
             .json(&json!({ "appId": self.cfg.app_id, "clientSecret": self.cfg.client_secret }))
             .send()
             .await?
@@ -101,11 +98,11 @@ impl QqClient {
     pub async fn send(&self, target: &Target, msg_id: &str, content: &str) -> Result<()> {
         let token = self.access_token().await?;
         let url = match target {
-            Target::C2c(openid) => format!("{API_BASE}/v2/users/{openid}/messages"),
-            Target::Group(gid) => format!("{API_BASE}/v2/groups/{gid}/messages"),
+            Target::C2c(openid) => format!("{}/v2/users/{openid}/messages", self.cfg.api_base()),
+            Target::Group(gid) => format!("{}/v2/groups/{gid}/messages", self.cfg.api_base()),
         };
         // QQ 单条消息有长度限制，简单按 1500 字切片
-        for chunk in chunk_str(content, 1500) {
+        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
             let seq = self.seq.fetch_add(1, Ordering::SeqCst);
             let mut body = json!({
                 "content": chunk,
@@ -128,7 +125,10 @@ impl QqClient {
             if !status.is_success() {
                 tracing::warn!("QQ 发送失败 {status}: {txt}");
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let d = self.cfg.chunk_delay_ms();
+            if d > 0 {
+                tokio::time::sleep(Duration::from_millis(d)).await;
+            }
         }
         Ok(())
     }
@@ -151,12 +151,12 @@ impl QqClient {
         };
         let token = self.access_token().await?;
         let base = match target {
-            Target::C2c(openid) => format!("{API_BASE}/v2/users/{openid}"),
-            Target::Group(gid) => format!("{API_BASE}/v2/groups/{gid}"),
+            Target::C2c(openid) => format!("{}/v2/users/{openid}", self.cfg.api_base()),
+            Target::Group(gid) => format!("{}/v2/groups/{gid}", self.cfg.api_base()),
         };
         // 二进制直传必须带 file_name，否则 QQ 端显示的文件名是随机/未命名
         let file_name = path.rsplit('/').next().unwrap_or("file").to_string();
-        let file_info = if data.len() > CHUNKED_THRESHOLD {
+        let file_info = if data.len() > self.cfg.chunked_upload_threshold_bytes() {
             self.chunked_upload(&base, path, file_type, &file_name).await?
         } else {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
@@ -212,8 +212,8 @@ impl QqClient {
     ) -> Result<()> {
         let token = self.access_token().await?;
         let url = match target {
-            Target::C2c(openid) => format!("{API_BASE}/v2/users/{openid}/messages"),
-            Target::Group(gid) => format!("{API_BASE}/v2/groups/{gid}/messages"),
+            Target::C2c(openid) => format!("{}/v2/users/{openid}/messages", self.cfg.api_base()),
+            Target::Group(gid) => format!("{}/v2/groups/{gid}/messages", self.cfg.api_base()),
         };
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let mut rows: Vec<Value> = Vec::new();
@@ -370,7 +370,7 @@ impl QqClient {
         let retry_timeout = src["retry_timeout"]
             .as_f64()
             .or_else(|| src["retry_timeout"].as_str().and_then(|s| s.parse::<f64>().ok()))
-            .unwrap_or(120.0)
+            .unwrap_or(self.cfg.part_retry_timeout_seconds() as f64)
             .min(600.0);
         tracing::info!(
             "QQ 分片上传开始: {file_name} {} 字节, block={} 片数={}",
@@ -563,24 +563,29 @@ impl QqClient {
             if let Err(e) = self.run_once(tx.clone()).await {
                 tracing::error!("QQ ws 断开: {e:#}");
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(self.cfg.reconnect_backoff_seconds())).await;
         }
     }
 
     async fn run_once(&self, tx: Sender<Inbound>) -> Result<()> {
         let token = self.access_token().await?;
-        let gw: Value = self
-            .http
-            .get(format!("{API_BASE}/gateway"))
-            .header("Authorization", format!("QQBot {token}"))
-            .send()
-            .await?
-            .json()
-            .await?;
-        let url = gw["url"]
-            .as_str()
-            .unwrap_or("wss://api.sgroup.qq.com/websocket")
-            .to_string();
+        let url = match self.cfg.gateway_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => u.to_string(),
+            None => {
+                let gw: Value = self
+                    .http
+                    .get(format!("{}/gateway", self.cfg.api_base()))
+                    .header("Authorization", format!("QQBot {token}"))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                gw["url"]
+                    .as_str()
+                    .unwrap_or("wss://api.sgroup.qq.com/websocket")
+                    .to_string()
+            }
+        };
         tracing::info!("连接 QQ 网关 {url}");
         let (ws, _) = connect_async(&url).await.context("ws connect")?;
         let (mut write, mut read) = ws.split();
@@ -676,7 +681,7 @@ impl QqClient {
                                         let tk = self.access_token().await.unwrap_or_default();
                                         match self
                                             .http
-                                            .put(format!("{API_BASE}/interactions/{iid}"))
+                                            .put(format!("{}/interactions/{iid}", self.cfg.api_base()))
                                             .header("Authorization", format!("QQBot {tk}"))
                                             .json(&json!({"code": 0}))
                                             .send()

@@ -39,10 +39,6 @@ const ILINK_APP_CLIENT_VERSION: u32 = (1 << 16) | 0;
 const CHANNEL_VERSION: &str = "lyzbot-0.1.0";
 const BOT_AGENT: &str = "lyzbot/0.1.0";
 
-const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(40);
-const API_TIMEOUT: Duration = Duration::from_secs(15);
-const QR_POLL_TIMEOUT: Duration = Duration::from_secs(40);
-const MAX_QR_REFRESH: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -297,6 +293,7 @@ impl WeixinClient {
         let mut cur_base = self
             .override_base
             .clone()
+            .or_else(|| self.cfg.base_url.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| LOGIN_BASE_URL.to_string());
         let mut refresh = 0u32;
         loop {
@@ -306,7 +303,7 @@ impl WeixinClient {
                     "ilink/bot/get_bot_qrcode?bot_type=3",
                     &json!({ "local_token_list": [] }),
                     false,
-                    API_TIMEOUT,
+                    self.cfg.api_timeout(),
                 )
                 .await
                 .context("申请登录二维码")?;
@@ -333,7 +330,7 @@ impl WeixinClient {
                 if let Some(c) = &verify_code {
                     ep.push_str(&format!("&verify_code={}", urlenc(c)));
                 }
-                let st = match self.get_api(&cur_base, &ep, QR_POLL_TIMEOUT).await {
+                let st = match self.get_api(&cur_base, &ep, self.cfg.qr_poll_timeout()).await {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::debug!("poll qrcode status 失败（重试）: {e:#}");
@@ -360,7 +357,7 @@ impl WeixinClient {
                     }
                     "expired" => {
                         refresh += 1;
-                        if refresh > MAX_QR_REFRESH {
+                        if refresh > self.cfg.max_qr_refresh_val() {
                             bail!("二维码多次过期，请稍后重新运行 lyzbot weixin login");
                         }
                         println!("⏳ 二维码已过期，刷新中…");
@@ -405,7 +402,7 @@ impl WeixinClient {
                     "verify_code_blocked" => {
                         println!("⛔ 验证码多次输入错误");
                         refresh += 1;
-                        if refresh > MAX_QR_REFRESH {
+                        if refresh > self.cfg.max_qr_refresh_val() {
                             bail!("验证码多次错误，登录流程停止");
                         }
                         break;
@@ -447,7 +444,7 @@ impl WeixinClient {
             "base_info": self.base_info(),
         });
         let resp = match self
-            .post_api("ilink/bot/getupdates", &body, true, LONG_POLL_TIMEOUT)
+            .post_api("ilink/bot/getupdates", &body, true, self.cfg.long_poll_timeout())
             .await
         {
             Ok(v) => v,
@@ -615,7 +612,7 @@ impl WeixinClient {
         let raw = self
             .http
             .get(&url)
-            .timeout(Duration::from_secs(120))
+            .timeout(self.cfg.media_timeout())
             .send()
             .await
             .context("下载媒体")?
@@ -661,7 +658,7 @@ impl WeixinClient {
     /// 回复文本（按 1800 字切片；context_token 为空时回退到最近缓存的 token）
     pub async fn respond(&self, target: &Target, context_token: &str, content: &str) -> Result<()> {
         let to = target.user();
-        for chunk in chunk_str(content, 1800) {
+        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
             let ctx = if !context_token.is_empty() {
                 context_token.to_string()
             } else {
@@ -679,7 +676,7 @@ impl WeixinClient {
                 msg["context_token"] = json!(ctx);
             }
             let resp = self
-                .post_api("ilink/bot/sendmessage", &json!({ "msg": msg }), true, API_TIMEOUT)
+                .post_api("ilink/bot/sendmessage", &json!({ "msg": msg }), true, self.cfg.api_timeout())
                 .await?;
             tracing::info!("sendmessage 应答: {}", resp.to_string().chars().take(300).collect::<String>());
             if let Some(ret) = resp.get("ret").and_then(|v| v.as_i64()) {
@@ -687,7 +684,10 @@ impl WeixinClient {
                     bail!("sendmessage ret={ret} errmsg={}", resp["errmsg"]);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let d = self.cfg.chunk_delay_ms();
+            if d > 0 {
+                tokio::time::sleep(Duration::from_millis(d)).await;
+            }
         }
         Ok(())
     }
@@ -737,7 +737,7 @@ impl WeixinClient {
                     "base_info": self.base_info(),
                 }),
                 true,
-                API_TIMEOUT,
+                self.cfg.api_timeout(),
             )
             .await
             .context("getuploadurl")?;
@@ -764,7 +764,7 @@ impl WeixinClient {
             let resp = self
                 .http
                 .post(&upload_url)
-                .timeout(Duration::from_secs(120))
+                .timeout(self.cfg.media_timeout())
                 .header("Content-Type", "application/octet-stream")
                 .body(cipher.clone())
                 .send()
@@ -852,7 +852,7 @@ impl WeixinClient {
             msg["context_token"] = json!(ctx);
         }
         let resp = self
-            .post_api("ilink/bot/sendmessage", &json!({ "msg": msg }), true, API_TIMEOUT)
+            .post_api("ilink/bot/sendmessage", &json!({ "msg": msg }), true, self.cfg.api_timeout())
             .await?;
         if let Some(ret) = resp.get("ret").and_then(|v| v.as_i64()) {
             if ret != 0 {
