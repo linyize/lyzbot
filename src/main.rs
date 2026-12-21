@@ -2651,7 +2651,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lyzbot_steer_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tools")).unwrap();
-        std::fs::copy(std::env::var("HOME").unwrap_or_default() + "/.lyzbot/tools/terminal.json", dir.join("tools/terminal.json")).unwrap();
+        // 不依赖宿主 ~/.lyzbot：内联写 terminal 工具 JSON（脚本路径取编译期 CARGO_MANIFEST_DIR）
+        let term_py = format!("{}/tools/terminal.py", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(
+            dir.join("tools/terminal.json"),
+            serde_json::json!({
+                "name": "terminal",
+                "description": "test terminal",
+                "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+                "command": ["python3", term_py],
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mock = start_mock_sse(vec![
             serde_json::json!({"tool_calls": [{"tool": "terminal", "arguments": {"command": "sleep 1.5; echo hi"}, "id": "c1"}]}),
             serde_json::json!({"text": "完成"}),
