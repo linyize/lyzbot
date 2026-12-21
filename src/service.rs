@@ -23,6 +23,75 @@ pub fn is_macos() -> bool {
     cfg!(target_os = "macos")
 }
 
+pub fn is_linux() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Linux: ~/.config/systemd/user
+pub fn systemd_user_dir() -> PathBuf {
+    config::home().join(".config").join("systemd").join("user")
+}
+
+/// Linux 文件日志目录（journald 之外也落文件）：~/.local/state/lyzbot/logs
+pub fn linux_logs_dir() -> PathBuf {
+    config::home().join(".local").join("state").join("lyzbot").join("logs")
+}
+
+/// systemd user unit 名：lyzbot-<name>.service
+pub fn unit_for(name: &str) -> String {
+    format!("lyzbot-{name}.service")
+}
+
+pub fn unit_path(name: &str) -> PathBuf {
+    systemd_user_dir().join(unit_for(name))
+}
+
+/// systemd ExecStart 参数转义：安全字符直出，含空格/引号等用双引号包裹
+fn systemd_escape(s: &str) -> String {
+    if s.is_empty() {
+        return "\"\"".into();
+    }
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+=".contains(c)) {
+        return s.to_string();
+    }
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// 生成 systemd user unit 文本（纯函数，可单测）
+pub fn unit_text(name: &str, exe: &str, args: &[String], out_log: &str, err_log: &str, path_env: &str) -> String {
+    let mut exec = systemd_escape(exe);
+    for a in args {
+        exec.push(' ');
+        exec.push_str(&systemd_escape(a));
+    }
+    format!(
+        r#"[Unit]
+Description=lyzbot {name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec}
+Restart=on-failure
+RestartSec=10
+Environment="PATH={path}"
+Environment="LANG=en_US.UTF-8"
+StandardOutput=append:{out}
+StandardError=append:{err}
+LimitNOFILE=4096
+
+[Install]
+WantedBy=default.target
+"#,
+        name = name,
+        exec = exec,
+        path = path_env,
+        out = out_log,
+        err = err_log,
+    )
+}
+
 /// ~/Library/LaunchAgents
 pub fn launch_agents_dir() -> PathBuf {
     config::home().join("Library").join("LaunchAgents")
@@ -147,9 +216,9 @@ pub fn install(channel: &str, profile: &str, name: Option<&str>) -> Result<()> {
     if !CHANNELS.contains(&channel) {
         return Err(anyhow!("--channel 只支持 {:?}", CHANNELS));
     }
-    if !is_macos() {
+    if !is_macos() && !is_linux() {
         return Err(anyhow!(
-            "`lyzbot service` 仅支持 macOS（Linux 用 systemd user unit，Windows 用 WinSW/任务计划，见 INSTALL 文档）"
+            "`lyzbot service` 支持 macOS(LaunchAgent) 与 Linux(systemd --user)；Windows 用 WinSW/任务计划（见 INSTALL-windows.md）"
         ));
     }
     let name = match name {
@@ -170,6 +239,10 @@ pub fn install(channel: &str, profile: &str, name: Option<&str>) -> Result<()> {
         args.push(profile.to_string());
     }
     args.push(channel.to_string());
+
+    if is_linux() {
+        return install_systemd(&name, &exe, &args, channel);
+    }
 
     std::fs::create_dir_all(launch_agents_dir())?;
     std::fs::create_dir_all(logs_dir())?;
@@ -208,9 +281,73 @@ pub fn install(channel: &str, profile: &str, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Linux：写 ~/.config/systemd/user/lyzbot-<name>.service，enable --now，并检查 linger
+fn install_systemd(name: &str, exe: &std::path::Path, args: &[String], channel: &str) -> Result<()> {
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        return Err(anyhow!(
+            "本机没有运行 systemd（容器/精简系统？），无法安装 user unit；可直接 `nohup lyzbot {channel} &` 或换 supervisor"
+        ));
+    }
+    let unit = unit_for(name);
+    std::fs::create_dir_all(systemd_user_dir())?;
+    std::fs::create_dir_all(linux_logs_dir())?;
+    let out_log = linux_logs_dir().join(format!("{name}.out.log"));
+    let err_log = linux_logs_dir().join(format!("{name}.err.log"));
+    let text = unit_text(
+        name,
+        &exe.to_string_lossy(),
+        args,
+        &out_log.to_string_lossy(),
+        &err_log.to_string_lossy(),
+        &launchd_path(),
+    );
+    let p = unit_path(name);
+    std::fs::write(&p, text).with_context(|| format!("写 {}", p.display()))?;
+    println!("已写 {}", p.display());
+    let _ = run("systemctl", &["--user", "daemon-reload"]);
+    let en = run("systemctl", &["--user", "enable", "--now", &unit])?;
+    if !en.status.success() {
+        let e = String::from_utf8_lossy(&en.stderr);
+        return Err(anyhow!(
+            "systemctl --user enable --now {unit} 失败: {}\n提示：确认 user bus 可用（systemctl --user status）；已安装的可用 `lyzbot service uninstall --name {name}` 清理后重试",
+            e.trim()
+        ));
+    }
+    println!("✅ 已安装并启动 systemd user unit: {unit}");
+    println!("  日志: journalctl --user -u {unit} -f  （文件日志 {}）", err_log.display());
+    println!("  查看状态: lyzbot service status --name {name}");
+    println!("  改了 config.toml 或换了二进制后: systemctl --user restart {unit}");
+    // linger：未开启时退出登录/user manager 停止后 unit 跟着停
+    if let Ok(user) = std::env::var("USER") {
+        if let Ok(o) = run("loginctl", &["show-user", &user, "-p", "Linger"]) {
+            let t = String::from_utf8_lossy(&o.stdout);
+            if t.contains("Linger=yes") {
+                println!("  linger: ✅ 已开启（退出登录后服务仍跑）");
+            } else {
+                println!("  linger: ⚠️ 未开启 —— 退出登录/ssh 断开后 user manager 会停、unit 跟着停");
+                println!("         开启: sudo loginctl enable-linger {user}");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn uninstall(name: &str) -> Result<()> {
+    if is_linux() {
+        let unit = unit_for(name);
+        let p = unit_path(name);
+        let _ = run("systemctl", &["--user", "disable", "--now", &unit]);
+        if p.exists() {
+            std::fs::remove_file(&p).with_context(|| format!("删 {}", p.display()))?;
+            let _ = run("systemctl", &["--user", "daemon-reload"]);
+            println!("✅ 已停用并删除 {}", p.display());
+        } else {
+            println!("未找到 {}（可能未安装）", p.display());
+        }
+        return Ok(());
+    }
     if !is_macos() {
-        return Err(anyhow!("`lyzbot service` 仅支持 macOS"));
+        return Err(anyhow!("`lyzbot service` 仅支持 macOS 与 Linux"));
     }
     let label = label_for(name);
     let plist = plist_path(name);
@@ -230,10 +367,48 @@ pub fn uninstall(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// 查一个 label 的 launchd 状态，返回 (是否在跑, pid 或空, 原始状态摘要)
+/// 查一个服务状态，返回 (是否在跑, pid 或空, 原始状态摘要)
+/// macOS: label 是 com.lyzbot.<name>（launchd）；Linux: label 是 unit 名或 name（systemd --user）
 pub fn probe_status(label: &str) -> (bool, String, String) {
+    if is_linux() {
+        let unit = match label.strip_prefix("com.lyzbot.") {
+            Some(n) => unit_for(n),
+            None => {
+                if label.ends_with(".service") {
+                    label.to_string()
+                } else {
+                    unit_for(label)
+                }
+            }
+        };
+        return match run(
+            "systemctl",
+            &["--user", "show", &unit, "-p", "ActiveState", "-p", "SubState", "-p", "MainPID"],
+        ) {
+            Ok(o) if o.status.success() => {
+                let txt = String::from_utf8_lossy(&o.stdout).to_string();
+                let get = |k: &str| {
+                    txt.lines()
+                        .find_map(|l| l.strip_prefix(k))
+                        .map(|v| v.trim().to_string())
+                        .unwrap_or_default()
+                };
+                let active = get("ActiveState=");
+                let sub = get("SubState=");
+                let pid_raw = get("MainPID=");
+                let pid = if pid_raw.is_empty() || pid_raw == "0" { String::new() } else { pid_raw };
+                let running = active == "active";
+                (running, pid, format!("{active}/{sub}"))
+            }
+            Ok(o) => {
+                let e = String::from_utf8_lossy(&o.stderr);
+                (false, String::new(), format!("systemctl 失败（{}）", e.trim().chars().take(120).collect::<String>()))
+            }
+            Err(e) => (false, String::new(), format!("systemctl 失败: {e}")),
+        };
+    }
     if !is_macos() {
-        return (false, String::new(), "非 macOS".into());
+        return (false, String::new(), "非 macOS/Linux".into());
     }
     let u = match uid() {
         Ok(u) => u,
@@ -265,8 +440,11 @@ pub fn probe_status(label: &str) -> (bool, String, String) {
 }
 
 pub fn status(name: Option<&str>) -> Result<()> {
+    if is_linux() {
+        return status_linux(name);
+    }
     if !is_macos() {
-        return Err(anyhow!("`lyzbot service status` 仅支持 macOS"));
+        return Err(anyhow!("`lyzbot service status` 支持 macOS 与 Linux"));
     }
     let dir = launch_agents_dir();
     let mut names: Vec<String> = Vec::new();
@@ -307,7 +485,67 @@ pub fn status(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Linux：列出 ~/.config/systemd/user/lyzbot-*.service 及 systemd --user 状态
+fn status_linux(name: Option<&str>) -> Result<()> {
+    let dir = systemd_user_dir();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(n) = name {
+        names.push(n.to_string());
+    } else if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let f = e.file_name().to_string_lossy().to_string();
+            if let Some(rest) = f.strip_prefix("lyzbot-") {
+                if let Some(n) = rest.strip_suffix(".service") {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        names.sort();
+    }
+    if names.is_empty() {
+        println!("没有已安装的 systemd user unit（{} 下无 lyzbot-*.service）", dir.display());
+        return Ok(());
+    }
+    for n in names {
+        let unit = unit_for(&n);
+        let p = unit_path(&n);
+        let installed = p.exists();
+        if !installed && name.is_some() {
+            println!("❌ {unit}: 未安装（缺 {}）", p.display());
+            continue;
+        }
+        let (running, pid, state) = probe_status(&unit);
+        let mark = if running { "✅ running" } else { "⚠️" };
+        println!(
+            "{mark} {unit}{}  state={state}{}",
+            if installed { "" } else { "（无 unit 文件）" },
+            if pid.is_empty() { String::new() } else { format!(" pid={pid}") }
+        );
+        println!("   日志: journalctl --user -u {unit} -n 50 --no-pager");
+    }
+    Ok(())
+}
+
 pub fn logs(name: &str, lines: usize) -> Result<()> {
+    if is_linux() {
+        let unit = unit_for(name);
+        let out = std::process::Command::new("journalctl")
+            .args(["--user", "-u", &unit, "-n", &lines.to_string(), "--no-pager"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => print!("{}", String::from_utf8_lossy(&o.stdout)),
+            Ok(o) => println!("（journalctl 失败: {}）", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => println!("（journalctl 不可用: {e}）"),
+        }
+        let f = linux_logs_dir().join(format!("{name}.err.log"));
+        if f.exists() {
+            println!("== 文件日志: {} ==", f.display());
+        }
+        return Ok(());
+    }
+    if !is_macos() {
+        return Err(anyhow!("`lyzbot service logs` 支持 macOS 与 Linux"));
+    }
     let dir = logs_dir();
     for (label, p) in [
         ("stdout", dir.join(format!("{name}.out.log"))),
@@ -330,8 +568,25 @@ pub fn logs(name: &str, lines: usize) -> Result<()> {
 }
 
 /// doctor 用：列出已安装的 com.lyzbot.* LaunchAgent 及状态
+/// Linux 版：列出 ~/.config/systemd/user/lyzbot-*.service；元素 (unit 名, unit 路径, 是否在跑, 状态)
 pub fn installed_agents() -> Vec<(String, PathBuf, bool, String)> {
     let mut v = Vec::new();
+    if is_linux() {
+        if let Ok(rd) = std::fs::read_dir(systemd_user_dir()) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().to_string();
+                if let Some(rest) = f.strip_prefix("lyzbot-") {
+                    if let Some(n) = rest.strip_suffix(".service") {
+                        let unit = unit_for(n);
+                        let (running, _pid, state) = probe_status(&unit);
+                        v.push((unit, unit_path(n), running, state));
+                    }
+                }
+            }
+        }
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        return v;
+    }
     if let Ok(rd) = std::fs::read_dir(launch_agents_dir()) {
         for e in rd.flatten() {
             let f = e.file_name().to_string_lossy().to_string();
@@ -380,6 +635,34 @@ mod tests {
         assert_eq!(label_for("wecom"), "com.lyzbot.wecom");
         assert_eq!(default_name("wecom", ""), "wecom");
         assert_eq!(default_name("wecom", "work"), "wecom-work");
+        assert_eq!(unit_for("qq"), "lyzbot-qq.service");
+    }
+
+    #[test]
+    fn systemd_unit_text_essentials() {
+        let u = unit_text(
+            "qq",
+            "/home/x/.local/bin/lyzbot",
+            &["--profile".to_string(), "work".to_string(), "qq".to_string()],
+            "/home/x/.local/state/lyzbot/logs/qq.out.log",
+            "/home/x/.local/state/lyzbot/logs/qq.err.log",
+            "/usr/local/bin:/usr/bin:/bin",
+        );
+        assert!(u.contains("Description=lyzbot qq"));
+        assert!(u.contains("ExecStart=/home/x/.local/bin/lyzbot --profile work qq"));
+        assert!(u.contains("Restart=on-failure"));
+        assert!(u.contains("RestartSec=10"));
+        assert!(u.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
+        assert!(u.contains("StandardOutput=append:/home/x/.local/state/lyzbot/logs/qq.out.log"));
+        assert!(u.contains("StandardError=append:/home/x/.local/state/lyzbot/logs/qq.err.log"));
+        assert!(u.contains("WantedBy=default.target"));
+        assert!(u.contains("After=network-online.target"));
+        // 含空格/引号的参数要加引号
+        assert_eq!(systemd_escape("--profile"), "--profile");
+        assert_eq!(systemd_escape("/a b/c"), "\"/a b/c\"");
+        assert_eq!(systemd_escape("a\"b"), "\"a\\\"b\"");
+        let u2 = unit_text("n", "/bin/x", &["/a b".to_string()], "o", "e", "p");
+        assert!(u2.contains("ExecStart=/bin/x \"/a b\""));
     }
 
     #[test]

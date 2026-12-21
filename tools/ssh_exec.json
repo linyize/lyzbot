@@ -1,0 +1,28 @@
+{
+  "name": "ssh_exec",
+  "description": "在「已登记」的远端机器（~/.lyzbot/machines.json 里的 id）上执行一条 shell 命令，返回 stdout+stderr 合并输出。未登记的机器一律拒绝。带退出码与耗时。常用于服务器巡检/部署/看日志（先看 systemctl status → journalctl -n 100 → 改前备份 → 重启 → 验证）。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "host": {
+        "type": "string",
+        "description": "机器 id（machines.json 里登记的，如 vps1），不是任意 hostname"
+      },
+      "command": {
+        "type": "string",
+        "description": "要在远端执行的 shell 命令（sh -c）"
+      },
+      "timeout": {
+        "type": "integer",
+        "description": "超时秒数，默认 60，最大 600"
+      },
+      "cwd": {
+        "type": "string",
+        "description": "远端工作目录（可选，等价 cd <cwd> && command）"
+      }
+    },
+    "required": ["host", "command"]
+  },
+  "command": ["python3", "/home/lyz/.lyzbot/tools/ssh_exec.py"],
+  "needs_approval": true
+}

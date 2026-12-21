@@ -429,6 +429,40 @@ pub fn data_dir() -> PathBuf {
     data_dir_for(&profile())
 }
 
+/// 暂停标记文件：<data_dir>/PAUSED（存在 = 已暂停：新消息轮次与 cron dispatch 都不执行）
+pub fn pause_path() -> PathBuf {
+    data_dir().join("PAUSED")
+}
+
+pub fn is_paused() -> bool {
+    pause_path().exists()
+}
+
+/// 写入暂停标记（返回标记文件路径）
+pub fn pause(reason: &str) -> Result<PathBuf> {
+    let p = pause_path();
+    if let Some(par) = p.parent() {
+        std::fs::create_dir_all(par)?;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::write(&p, format!("paused_at_unix={secs}\nreason={reason}\n"))?;
+    Ok(p)
+}
+
+/// 删除暂停标记；返回「之前是否处于暂停」
+pub fn resume() -> Result<bool> {
+    let p = pause_path();
+    if p.exists() {
+        std::fs::remove_file(&p)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         data_dir().join("config.toml")

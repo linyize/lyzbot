@@ -87,6 +87,10 @@ pub struct Agent<'a> {
 
 impl<'a> Agent<'a> {
     pub async fn run(&self, session: &str, user_text: &str) -> Result<String> {
+        // 暂停态：不进模型、不写历史（cron/子代理走同一入口，一并停）
+        if crate::config::is_paused() {
+            return Ok("⏸ lyzbot 已暂停（新消息与定时任务都不执行）。恢复用 `lyzbot resume`。".to_string());
+        }
         self.store.add_message(session, "user", user_text)?;
         let _ = self.maybe_compact(session, false).await?;
 

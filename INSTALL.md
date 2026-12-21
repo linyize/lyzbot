@@ -247,8 +247,16 @@ journalctl -u lyzbot -f          # 看日志
 企微通道：复制一份 `lyzbot-wecom.service`，`ExecStart` 改
 `/usr/bin/env LYZBOT_PROFILE=wecom /usr/local/bin/lyzbot wecom`，在 `[Service]` 里加 `Environment=LYZBOT_PROFILE=wecom`（同时保留 `Environment=HOME=...`）。
 
-### 5.2 用户级 unit（无 sudo 场景）
-把同样的 unit 放到 `~/.config/systemd/user/`，`systemctl --user daemon-reload && systemctl --user enable --now lyzbot`，并 `sudo loginctl enable-linger <USER>`（保持用户退出后服务不退）。
+### 5.2 用户级 unit（无 sudo 场景，一条命令）
+```bash
+lyzbot service install --channel qq        # 写 ~/.config/systemd/user/lyzbot-qq.service 并 enable --now
+lyzbot service status                      # 看 lyzbot-*.service 状态
+lyzbot service logs --name qq --lines 80   # journalctl --user -u lyzbot-qq.service
+lyzbot service uninstall --name qq
+```
+会打印 linger 是否开启的检查结果（未开启：`sudo loginctl enable-linger <USER>`，否则退出登录后 user manager 停止、unit 跟着停）。
+
+手工版（和 `service install` 生成的等价）：unit 放 `~/.config/systemd/user/`，`systemctl --user daemon-reload && systemctl --user enable --now lyzbot`。
 
 > 注：`/restart` 会话命令内部用 `systemd-run` + `systemctl --user try-restart lyzbot.service lyzbot-wecom.service lyzbot-weixin.service`，因此**用户级 unit 且 unit 名与上一致**时该命令才可用。系统级安装请直接用 `sudo systemctl restart lyzbot`。
 

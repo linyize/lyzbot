@@ -138,16 +138,26 @@ enum Cmd {
         #[command(subcommand)]
         sub: ApproveCmd,
     },
-    /// macOS LaunchAgent 常驻服务管理（install / uninstall / status / logs）
+    /// macOS LaunchAgent / Linux systemd --user 常驻服务管理（install / uninstall / status / logs）
     Service {
         #[command(subcommand)]
         sub: ServiceCmd,
     },
+    /// 紧急暂停：停止 cron dispatch 与新消息轮次（写 <data_dir>/PAUSED，不杀进程）
+    Pause {
+        /// 可选：记录暂停原因
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// 取消暂停（删除 <data_dir>/PAUSED 标记）
+    Resume,
+    /// 状态一览：配置 / 模型 / 通道 / 会话与 cron 计数 / 工具技能 / 常驻服务 / 是否暂停
+    Status,
 }
 
 #[derive(Subcommand)]
 enum ServiceCmd {
-    /// 生成 ~/Library/LaunchAgents/com.lyzbot.<name>.plist 并启动（launchctl bootstrap）
+    /// 安装并启动常驻服务：macOS=~/Library/LaunchAgents/com.lyzbot.<name>.plist（launchctl）；Linux=~/.config/systemd/user/lyzbot-<name>.service（systemctl --user）
     Install {
         /// 通道：qq / wecom / weixin
         #[arg(long, default_value = "wecom")]
@@ -547,6 +557,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
             doctor_macos();
+            doctor_linux();
             if problems == 0 {
                 println!("✅ 体检完成：没有发现问题");
             } else {
@@ -649,6 +660,79 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
                 ApproveCmd::Rm { tool } => {
                     println!("{}", if store.approve_allow_remove(&tool)? { "已移除（下次会重新弹审批）" } else { "白名单里没有该工具" });
+                }
+            }
+        }
+        Cmd::Pause { reason } => {
+            let p = config::pause(&reason)?;
+            println!("⏸ 已暂停（标记 {}）；新消息与 cron 都不执行。恢复: lyzbot resume", p.display());
+        }
+        Cmd::Resume => {
+            let was = config::resume()?;
+            if was {
+                println!("▶️ 已恢复（PAUSED 标记已删除）");
+            } else {
+                println!("（当前未处于暂停状态）");
+            }
+        }
+        Cmd::Status => {
+            let prof = if config::profile().is_empty() { "default".to_string() } else { config::profile() };
+            let dir = config::data_dir();
+            println!("profile: {prof}  数据目录: {}", dir.display());
+            println!(
+                "暂停: {}",
+                if config::is_paused() {
+                    "⏸ 是（<data_dir>/PAUSED；lyzbot resume 恢复）"
+                } else {
+                    "▶️ 否"
+                }
+            );
+            let cfg = config::Config::load();
+            match &cfg {
+                Ok(c) => {
+                    println!(
+                        "配置: ✅ {}  model={}  api_base={}",
+                        config::Config::path().display(),
+                        c.model.model,
+                        c.model.api_base
+                    );
+                    let mut ch: Vec<&str> = Vec::new();
+                    if c.qq.is_some() {
+                        ch.push("qq");
+                    }
+                    if c.wecom.is_some() {
+                        ch.push("wecom");
+                    }
+                    if c.weixin.is_some() {
+                        ch.push("weixin");
+                    }
+                    println!("通道: {}", if ch.is_empty() { "（未配置任何通道）".to_string() } else { ch.join(" ") });
+                }
+                Err(e) => println!("配置: ❌ {e:#}"),
+            }
+            if let Ok(c) = &cfg {
+                if let Ok(st) = store::Store::open(&c.db_path()) {
+                    let sess = st.session_list().map(|v| v.len()).unwrap_or(0);
+                    let crons = st.cron_list().unwrap_or_default();
+                    let enabled = crons.iter().filter(|r| r.enabled).count();
+                    println!("会话: {sess}  cron: {} 条（启用 {enabled}）", crons.len());
+                }
+            }
+            let tools_dir = match &cfg {
+                Ok(c) => c.tools_dir(),
+                Err(_) => dir.join("tools"),
+            };
+            match tools::ToolRegistry::discover(&tools_dir) {
+                Ok(reg) => println!("工具: {} 个", reg.defs.len()),
+                Err(e) => println!("工具: ❌ {e:#}"),
+            }
+            println!("技能: {} 个", skills::index(&dir.join("skills")).len());
+            let agents = service::installed_agents();
+            if agents.is_empty() {
+                println!("常驻服务: 未安装（lyzbot service install --channel qq）");
+            } else {
+                for (label, _p, running, st) in agents {
+                    println!("常驻服务: {} {label} ({st})", if running { "✅ running" } else { "⚠️ 未运行" });
                 }
             }
         }
@@ -2118,6 +2202,9 @@ fn append_cron_local_output(
 
 /// local 任务的 cron tick：跑 target == "local" 的任务，结果追加写到 <data_dir>/cron/output/<id>.md
 async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
+    if config::is_paused() {
+        return Ok(()); // 暂停态：cron dispatch 停止（`lyzbot resume` 恢复）
+    }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
     for row in store.cron_due(mk, "local", cron::is_due_now)? {
@@ -2222,6 +2309,9 @@ async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (Stri
 
 /// QQ 通道的 cron tick：只处理 target 以 qq: 开头的任务
 async fn run_cron_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClient>) -> Result<()> {
+    if config::is_paused() {
+        return Ok(()); // 暂停态：cron dispatch 停止（`lyzbot resume` 恢复）
+    }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
     for row in store.cron_due(mk, "qq:", cron::is_due_now)? {
@@ -2281,6 +2371,9 @@ async fn run_cron_wecom(
     cfg: &Arc<config::Config>,
     client: &Arc<channel::wecom::WecomClient>,
 ) -> Result<()> {
+    if config::is_paused() {
+        return Ok(()); // 暂停态：cron dispatch 停止（`lyzbot resume` 恢复）
+    }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
     for row in store.cron_due(mk, "wecom:", cron::is_due_now)? {
@@ -2461,6 +2554,9 @@ async fn run_cron_weixin(
     cfg: &Arc<config::Config>,
     client: &Arc<channel::weixin::WeixinClient>,
 ) -> Result<()> {
+    if config::is_paused() {
+        return Ok(()); // 暂停态：cron dispatch 停止（`lyzbot resume` 恢复）
+    }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
     for row in store.cron_due(mk, "weixin:", cron::is_due_now)? {
@@ -2544,6 +2640,47 @@ fn split_media(text: &str) -> (String, Vec<String>) {
         kept.push(line);
     }
     (kept.join("\n").trim().to_string(), paths)
+}
+
+/// doctor 的 Linux 专项体检（非 Linux 直接跳过）：systemd user bus / 已装 unit / linger / journald
+fn doctor_linux() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        println!("⚠️ 没有运行 systemd（容器/精简系统）：`lyzbot service` 不可用，需自行 nohup/supervisor 托管");
+        return;
+    }
+    let units = service::installed_agents();
+    if units.is_empty() {
+        println!("ℹ️ systemd unit: 未安装（可用 `lyzbot service install --channel qq` 生成并启动）");
+    } else {
+        for (unit, _p, running, st) in units {
+            if running {
+                println!("✅ systemd unit {unit}: {st}");
+            } else {
+                println!("⚠️ systemd unit {unit}: 已安装但未运行（{st}）");
+            }
+        }
+    }
+    // 当前进程里能否拿到 user bus（user@<uid>.service 是否活着）
+    match std::process::Command::new("systemctl").args(["--user", "show-environment"]).output() {
+        Ok(o) if o.status.success() => println!("✅ systemctl --user 可用"),
+        Ok(o) => println!(
+            "⚠️ systemctl --user 不可用（{}）—— 检查 XDG_RUNTIME_DIR / loginctl enable-linger",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => println!("⚠️ systemctl 不可用: {e}"),
+    }
+    if let Ok(user) = std::env::var("USER") {
+        if let Ok(o) = std::process::Command::new("loginctl").args(["show-user", &user, "-p", "Linger"]).output() {
+            if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Linger=yes") {
+                println!("✅ linger 已开启（退出登录后 user unit 仍运行）");
+            } else {
+                println!("⚠️ linger 未开启：退出登录/ssh 断开后 user manager 停止，unit 随之停（sudo loginctl enable-linger {user}）");
+            }
+        }
+    }
 }
 
 /// doctor 的 macOS 专项体检（非 macOS 直接跳过）：LaunchAgent 状态 / 二进制签名 / PATH / 日志目录

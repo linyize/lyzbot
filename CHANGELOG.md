@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **服务器运维三件套**：
+  - `ssh_exec` 工具模板（`tools/ssh_exec.py` + `.json`，`needs_approval=true`）：只在 `~/.lyzbot/machines.json` 登记过的机器 id 上执行命令，未登记一律拒绝（= Hermes 的 machines allow/deny 门控）；带 `timeout`/`cwd`、退出码与耗时
+  - `scripts/server_check.py`（对登记机器做只读巡检：uptime/disk/mem/failed units）与 `scripts/backup.py`（打包 `~/.lyzbot` 关键数据到 `backups/`，自动保留最近 8 份）
+- **`lyzbot service` 支持 Linux**（systemd --user）：`install` 生成 `~/.config/systemd/user/lyzbot-<name>.service` 并 `enable --now`、检查 linger；`uninstall/status/logs` 同步支持（`logs` 走 `journalctl --user`）；`doctor` 新增 Linux 段（unit 状态 / systemctl --user / linger）
+- **`lyzbot status`**（配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停）
+- **`lyzbot pause` / `lyzbot resume`**：写/删 `<data_dir>/PAUSED`，暂停时 cron dispatch 与新消息轮次都不执行（agent loop 入口与 4 处 cron tick 都检查），进程不杀
 - `web_tools = true` 时自动不加载本地 `web_search`（与 `deepseek_web_search` 同源），避免两套搜索工具混淆；`web_fetch` 保留
 - 许可协议改为 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`）
 

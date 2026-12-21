@@ -33,8 +33,8 @@
 - **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）
 - **hooks** 挂载点：`before_prompt` / `after_tool` / `before_compact` / `before_model` / `approve`
 - **插件包**（`plugins/<name>/{tools,hooks,skills,prompts}`）、**多 profile**（`--profile` / `LYZBOT_PROFILE`，数据按通道隔离）
-- 随包工具模板：terminal / read_file / write_text_file / patch_file / search_files / find_files / execute_code / web_search / web_fetch / vision_analyze / voice_asr / browser(Playwright) / parse_doc(PDF/Office) / send_media / send_voice
-- 运维：`doctor` 体检、`optimize` 数据库维护、`service`（macOS LaunchAgent install/status/logs/uninstall）
+- 随包工具模板：terminal / read_file / write_text_file / patch_file / search_files / find_files / execute_code / web_search / web_fetch / vision_analyze / voice_asr / browser(Playwright) / parse_doc(PDF/Office) / ssh_exec(远端命令，机器白名单) / send_media / send_voice
+- 运维：`doctor` 体检（含 macOS/Linux 服务段）、`optimize` 数据库维护、`service`（macOS LaunchAgent / Linux systemd --user install/status/logs/uninstall）、`status`（一览）、`pause`/`resume`（紧急暂停）、`scripts/` 附 `server_check.py`（ssh 只读巡检）与 `backup.py`（打包备份，保留最近 8 份）
 
 ## 快速开始
 
@@ -66,9 +66,11 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `tools` / `plugins` | 列出工具 / 插件包 |
 | `memory` / `remember` | 双记忆库查看 / 增删改 |
 | `sessions` / `usage` / `balance` / `models` | 会话历史 / token 用量 / 余额 / 模型列表 |
-| `cron` / `approve` | 定时任务 / 审批「始终允许」白名单 |
+| `cron` / `approve` | 定时任务（`--script` 可挂 `<data_dir>/scripts/` 脚本）/ 审批「始终允许」白名单 |
 | `doctor` / `optimize` | 体检 / 数据库维护 |
-| `service` | macOS LaunchAgent 常驻服务管理 |
+| `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
+| `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
+| `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
 
 ## 工具协议（子进程 JSONL）
 
