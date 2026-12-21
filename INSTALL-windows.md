@@ -28,7 +28,8 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 ```
 
-脚本会：装 `lyzbot.exe` 到 `%USERPROFILE%\.local\bin` 并加 PATH → 把 `tools\*.py` 复制到 `%USERPROFILE%\.lyzbot\tools\` → 按模板生成 14 个工具 JSON（写入本机 python 解释器与工具绝对路径）→ 复制 `hooks\approve\rules.py` 与 `examples\` → `lyzbot init`。
+脚本会：装 `lyzbot.exe` 到 `%USERPROFILE%\.local\bin` 并加 PATH → 把 `tools\*.py` 复制到 `%USERPROFILE%\.lyzbot\tools\` → 按模板生成 14 个工具 JSON（写入**解析后的解释器绝对路径**与工具绝对路径；探测优先 `py`，其次 `python`/`python3`）→ 复制 `hooks\approve\rules.py` 与 `examples\` → `lyzbot init` → `lyzbot doctor` 体检。
+> 解释器写绝对路径是因为安装 shell 的 PATH 与 lyzbot 运行环境（启动文件夹 vbs / 任务计划 / WinSW 服务）的 PATH 不一定相同——只写 `python` 命令名在运行环境里可能找不到。可同时用 `powershell` 5.1 或 `pwsh` 7 运行本脚本。
 跑前请先装好 **Python 3**（勾 Add to PATH）——工具层是 Python 脚本；`browser` 需 `pip install playwright` + 本机 Chrome，语音（tts/voice_asr）需 ffmpeg + pilk + edge-tts（可选）。
 装完 `lyzbot doctor` 应显示：工具 JSON 14 个合法、schema 版本最新。
 
