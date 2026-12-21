@@ -80,10 +80,96 @@ pub struct QqCfg {
     pub client_secret: String,
 }
 
+/// 企业微信「智能机器人」长连接通道配置。只有 bot_id/secret 必填，其余可选（默认 = 官方/Hermes 插件同款值）。
+/// 参考官方 AI Bot 与 Hermes wecom 插件（hermes-labs-plugins/wecom）的可配置项。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WecomCfg {
     pub bot_id: String,
     pub secret: String,
+    /// 自定义 WebSocket 网关（默认 wss://openws.work.weixin.qq.com）
+    #[serde(default)]
+    pub websocket_url: Option<String>,
+    /// ping 心跳间隔秒（默认 30；官方要求定期心跳否则服务端断连）
+    #[serde(default)]
+    pub heartbeat_seconds: Option<u64>,
+    /// 单条回复分片字数（默认 3500；企微客户端按约 4000 字拆消息）
+    #[serde(default)]
+    pub chunk_chars: Option<usize>,
+    /// 每会话发送速率上限（条/分钟，默认 30 = 官方限制；0 = 不限速）
+    #[serde(default)]
+    pub send_rate_per_min: Option<u32>,
+    /// 入站 msgid 去重缓存条数（默认 2000）
+    #[serde(default)]
+    pub dedupe_cache: Option<usize>,
+    /// 客户端拆分的连发文本合并窗口秒（默认 0.6；0 = 不合并，逐条当独立消息）
+    #[serde(default)]
+    pub text_batch_delay_seconds: Option<f64>,
+    /// 疑似被拆分的超长文本（≥split_threshold_chars）继续等待窗口秒（默认 2.0）
+    #[serde(default)]
+    pub text_split_delay_seconds: Option<f64>,
+    /// 判定「疑似被拆分」的字符数阈值（默认 3900，贴近企微客户端 4000 字拆分点）
+    #[serde(default)]
+    pub text_split_threshold_chars: Option<usize>,
+    /// 出站媒体大小上限 MB（官方限制：图片 10 / 视频 10 / 语音 2 / 文件 20）
+    #[serde(default)]
+    pub media_max_mb: Option<WecomMediaLimits>,
+}
+
+/// 企微出站媒体大小上限（MB，可选字段默认官方值）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WecomMediaLimits {
+    #[serde(default)]
+    pub image: Option<f64>,
+    #[serde(default)]
+    pub video: Option<f64>,
+    #[serde(default)]
+    pub voice: Option<f64>,
+    #[serde(default)]
+    pub file: Option<f64>,
+}
+
+pub const WECOM_DEFAULT_WS_URL: &str = "wss://openws.work.weixin.qq.com";
+
+impl WecomCfg {
+    pub fn ws_url(&self) -> &str {
+        self.websocket_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(WECOM_DEFAULT_WS_URL)
+    }
+    pub fn heartbeat_seconds(&self) -> u64 {
+        self.heartbeat_seconds.unwrap_or(30).max(1)
+    }
+    pub fn chunk_chars_val(&self) -> usize {
+        self.chunk_chars.unwrap_or(3500).max(100)
+    }
+    pub fn send_rate_per_min(&self) -> u32 {
+        self.send_rate_per_min.unwrap_or(30)
+    }
+    pub fn dedupe_cache(&self) -> usize {
+        self.dedupe_cache.unwrap_or(2000).max(10)
+    }
+    /// 连发文本合并窗口（毫秒；0 = 不合并）
+    pub fn batch_delay_ms(&self) -> u64 {
+        (self.text_batch_delay_seconds.unwrap_or(0.6).max(0.0) * 1000.0) as u64
+    }
+    pub fn split_delay_ms(&self) -> u64 {
+        (self.text_split_delay_seconds.unwrap_or(2.0).max(0.0) * 1000.0) as u64
+    }
+    pub fn split_threshold_chars(&self) -> usize {
+        self.text_split_threshold_chars.unwrap_or(3900).max(1)
+    }
+    /// 某类出站媒体的上限（字节）
+    pub fn media_limit_bytes(&self, kind: &str) -> usize {
+        let mb = match kind {
+            "image" => self.media_max_mb.as_ref().and_then(|m| m.image).unwrap_or(10.0),
+            "video" => self.media_max_mb.as_ref().and_then(|m| m.video).unwrap_or(10.0),
+            "voice" => self.media_max_mb.as_ref().and_then(|m| m.voice).unwrap_or(2.0),
+            _ => self.media_max_mb.as_ref().and_then(|m| m.file).unwrap_or(20.0),
+        };
+        (mb.max(0.001) * 1024.0 * 1024.0) as usize
+    }
 }
 
 /// 微信 ClawBot 官方通道配置（全部可省；登录凭据由 `lyzbot weixin login` 写入 weixin_session.json）
@@ -208,5 +294,53 @@ mod tests {
         std::env::set_var("LYZBOT_PROFILE", "work");
         assert_eq!(data_dir(), base.join("profiles").join("work"));
         std::env::remove_var("LYZBOT_PROFILE");
+    }
+
+    #[test]
+    fn wecom_cfg_defaults_and_overrides() {
+        use crate::config::WecomCfg;
+        // 只有必填两项 → 其余全走官方默认
+        let c: WecomCfg = toml::from_str("bot_id = \"b\"\nsecret = \"s\"").unwrap();
+        assert_eq!(c.ws_url(), "wss://openws.work.weixin.qq.com");
+        assert_eq!(c.heartbeat_seconds(), 30);
+        assert_eq!(c.chunk_chars_val(), 3500);
+        assert_eq!(c.send_rate_per_min(), 30);
+        assert_eq!(c.dedupe_cache(), 2000);
+        assert_eq!(c.batch_delay_ms(), 600);
+        assert_eq!(c.split_delay_ms(), 2000);
+        assert_eq!(c.split_threshold_chars(), 3900);
+        assert_eq!(c.media_limit_bytes("image"), 10 * 1024 * 1024);
+        assert_eq!(c.media_limit_bytes("voice"), 2 * 1024 * 1024);
+        assert_eq!(c.media_limit_bytes("file"), 20 * 1024 * 1024);
+        // 全部可改
+        let c2: WecomCfg = toml::from_str(
+            r#"
+bot_id = "b"
+secret = "s"
+websocket_url = "wss://example.invalid/ws"
+heartbeat_seconds = 15
+chunk_chars = 1000
+send_rate_per_min = 0
+dedupe_cache = 500
+text_batch_delay_seconds = 0.0
+text_split_delay_seconds = 3.5
+text_split_threshold_chars = 1000
+[media_max_mb]
+image = 5
+voice = 1.5
+"#,
+        )
+        .unwrap();
+        assert_eq!(c2.ws_url(), "wss://example.invalid/ws");
+        assert_eq!(c2.heartbeat_seconds(), 15);
+        assert_eq!(c2.chunk_chars_val(), 1000);
+        assert_eq!(c2.send_rate_per_min(), 0); // 0 = 不限速
+        assert_eq!(c2.dedupe_cache(), 500);
+        assert_eq!(c2.batch_delay_ms(), 0); // 0 = 关闭合并
+        assert_eq!(c2.split_delay_ms(), 3500);
+        assert_eq!(c2.split_threshold_chars(), 1000);
+        assert_eq!(c2.media_limit_bytes("image"), 5 * 1024 * 1024);
+        assert_eq!(c2.media_limit_bytes("voice"), (1.5 * 1024.0 * 1024.0) as usize);
+        assert_eq!(c2.media_limit_bytes("file"), 20 * 1024 * 1024); // 未写的保持官方默认
     }
 }

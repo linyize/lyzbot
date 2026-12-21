@@ -24,9 +24,43 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::config::WecomCfg;
 
-const WS_URL: &str = "wss://openws.work.weixin.qq.com";
-
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
+
+/// 待合并的连发文本（企微客户端把 >4000 字的长消息拆成多条回调；
+/// 也把用户快速连发的几条短文本在窗口内合并成一轮，同 Hermes/官方 800ms 行为）
+struct PendingBatch {
+    /// chattype|chatid|userid：只有同一会话同一人的连发才合并
+    key: String,
+    target: Target,
+    sender: String,
+    req_id: String,
+    msg_id: String,
+    text: String,
+    deadline: std::time::Instant,
+}
+
+/// 有 deadline 就睡到它，没有就永远 pending（用于 select! 的可选定时分支）
+async fn sleep_until_opt(t: Option<std::time::Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 令牌桶纯函数（可单测）：容量 cap（条/分钟）、已过 elapsed 秒。
+/// 返回 (是否可发, 新 tokens, 需等待毫秒)
+fn bucket_take(tokens: f64, cap: f64, elapsed: f64) -> (bool, f64, u64) {
+    if cap <= 0.0 {
+        return (true, tokens, 0);
+    }
+    let refilled = (tokens + elapsed.max(0.0) * (cap / 60.0)).min(cap);
+    if refilled >= 1.0 {
+        (true, refilled - 1.0, 0)
+    } else {
+        let need_s = (1.0 - refilled) / (cap / 60.0);
+        (false, refilled, (need_s * 1000.0).ceil() as u64)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -74,6 +108,10 @@ pub struct WecomClient {
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     req_seq: AtomicU64,
     stream_seq: AtomicU64,
+    /// 每会话令牌桶：（剩余令牌, 上次补充时刻）
+    rate: Mutex<HashMap<String, (f64, std::time::Instant)>>,
+    /// req_id → 会话 key（回复限速按会话算）
+    req_chat: Mutex<HashMap<String, String>>,
 }
 
 impl WecomClient {
@@ -88,7 +126,65 @@ impl WecomClient {
             pending: Mutex::new(HashMap::new()),
             req_seq: AtomicU64::new(1),
             stream_seq: AtomicU64::new(1),
+            rate: Mutex::new(HashMap::new()),
+            req_chat: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 按会话令牌桶限速（send_rate_per_min 条/分钟，默认 30 = 官方限制；0 = 不限）
+    async fn rate_gate(&self, chat_key: &str) {
+        let cap = self.cfg.send_rate_per_min() as f64;
+        if cap <= 0.0 {
+            return;
+        }
+        loop {
+            let wait_ms = {
+                let mut m = self.rate.lock().await;
+                // 防止条目无限增长
+                if m.len() > 512 {
+                    m.clear();
+                }
+                let now = std::time::Instant::now();
+                let e = m.entry(chat_key.to_string()).or_insert((cap, now));
+                let elapsed = now.duration_since(e.1).as_secs_f64();
+                let (ok, newtok, wait) = bucket_take(e.0, cap, elapsed);
+                e.0 = newtok;
+                e.1 = now;
+                if ok {
+                    0
+                } else {
+                    wait
+                }
+            };
+            if wait_ms == 0 {
+                return;
+            }
+            tracing::info!(
+                "企微发送限速：等待 {}ms（会话 {chat_key}，上限 {} 条/分）",
+                wait_ms.min(60_000),
+                self.cfg.send_rate_per_min()
+            );
+            tokio::time::sleep(Duration::from_millis(wait_ms.min(60_000))).await;
+        }
+    }
+
+    /// 记下 req_id 对应的会话 key（收到回调时调用），回复限速据此按会话计
+    async fn bind_req_chat(&self, req_id: &str, chat_key: &str) {
+        let mut m = self.req_chat.lock().await;
+        if m.len() > 500 {
+            m.clear();
+        }
+        m.insert(req_id.to_string(), chat_key.to_string());
+    }
+
+    /// respond 用的限速 key：优先查 req_id→会话，查不到退化为 req_id 本身
+    async fn chat_key_for_req(&self, req_id: &str) -> String {
+        self.req_chat
+            .lock()
+            .await
+            .get(req_id)
+            .cloned()
+            .unwrap_or_else(|| req_id.to_string())
     }
 
     /// 发送一个请求帧并等待同 req_id 的应答（30s 超时），用于上传素材等请求/响应式命令
@@ -138,14 +234,14 @@ impl WecomClient {
             "amr" | "silk" => "voice",
             _ => "file",
         };
-        let limit: usize = match kind {
-            "image" => 10 * 1024 * 1024,
-            "video" => 10 * 1024 * 1024,
-            "voice" => 2 * 1024 * 1024,
-            _ => 20 * 1024 * 1024,
-        };
+        // 大小上限可配（[wecom.media_max_mb]，默认官方限制：图片10/视频10/语音2/文件20 MB）
+        let limit = self.cfg.media_limit_bytes(kind);
         if data.len() > limit {
-            return Err(anyhow!("企微 {kind} 大小限制 {}MB，附件 {} 字节", limit / 1024 / 1024, data.len()));
+            return Err(anyhow!(
+                "企微 {kind} 大小限制 {:.1}MB（可配 [wecom.media_max_mb]），附件 {} 字节",
+                limit as f64 / 1024.0 / 1024.0,
+                data.len()
+            ));
         }
         const CHUNK: usize = 512 * 1024;
         let total_chunks = data.len().div_ceil(CHUNK);
@@ -204,6 +300,7 @@ impl WecomClient {
 
     /// 回复一条富媒体消息（image/file/voice/video），透传 req_id
     pub async fn send_media(&self, req_id: &str, path: &str) -> Result<()> {
+        self.rate_gate(&self.chat_key_for_req(req_id).await).await;
         let (kind, media_id) = self.upload_media(path).await?;
         let mut body = serde_json::Map::new();
         body.insert("msgtype".into(), json!(kind));
@@ -259,7 +356,9 @@ impl WecomClient {
 
     /// 回复一条消息（用 stream finish=true 一次性吐完整内容；超长拆多条）
     pub async fn respond(&self, req_id: &str, content: &str) -> Result<()> {
-        for chunk in chunk_str(content, 3500) {
+        let chat_key = self.chat_key_for_req(req_id).await;
+        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
+            self.rate_gate(&chat_key).await;
             let sid = format!("s-{}", self.stream_seq.fetch_add(1, Ordering::SeqCst));
             let frame = json!({
                 "cmd": "aibot_respond_msg",
@@ -356,7 +455,8 @@ impl WecomClient {
             Target::Single(u) => (u.clone(), 1),
             Target::Group(c) => (c.clone(), 2),
         };
-        for chunk in chunk_str(content, 3500) {
+        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
+            self.rate_gate(&chatid).await;
             let r = self
                 .call(
                     "aibot_send_msg",
@@ -384,6 +484,7 @@ impl WecomClient {
             Target::Group(c) => (c.clone(), 2),
         };
         let (kind, media_id) = self.upload_media(path).await?;
+        self.rate_gate(&chatid).await;
         let mut body = serde_json::Map::new();
         body.insert("chatid".into(), json!(chatid));
         body.insert("chat_type".into(), json!(chat_type));
@@ -409,8 +510,9 @@ impl WecomClient {
     }
 
     async fn run_once(&self, tx: Sender<Inbound>) -> Result<()> {
-        tracing::info!("连接企业微信长连接 {WS_URL}");
-        let (ws, _) = connect_async(WS_URL).await.context("wecom ws connect")?;
+        let ws_url = self.cfg.ws_url().to_string();
+        tracing::info!("连接企业微信长连接 {ws_url}");
+        let (ws, _) = connect_async(&ws_url).await.context("wecom ws connect")?;
         let (mut write, mut read) = ws.split();
 
         // 订阅
@@ -428,13 +530,28 @@ impl WecomClient {
             *guard = Some(write);
         }
 
-        let mut hb = tokio::time::interval(Duration::from_secs(30));
+        let mut hb = tokio::time::interval(Duration::from_secs(self.cfg.heartbeat_seconds()));
         hb.tick().await; // 跳过立即 tick
         let mut seen: HashSet<String> = HashSet::new();
         let mut subscribed = false;
+        // 连发文本合并缓冲（[wecom].text_batch_delay_seconds=0 时完全不启用）
+        let mut batch: Option<PendingBatch> = None;
+        let batch_ms = self.cfg.batch_delay_ms();
 
         loop {
+            let next_flush = batch.as_ref().map(|b| b.deadline);
             tokio::select! {
+                _ = sleep_until_opt(next_flush) => {
+                    if let Some(b) = batch.take() {
+                        tracing::info!(
+                            "企微连发文本合并 → 送模型（{} 段，{} 字）",
+                            b.text.matches('\n').count() + 1,
+                            b.text.chars().count()
+                        );
+                        self.bind_req_chat(&b.req_id, &b.key).await;
+                        let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
+                    }
+                }
                 _ = hb.tick() => {
                     let ping = json!({
                         "cmd": "ping",
@@ -482,7 +599,7 @@ impl WecomClient {
                             if !msgid.is_empty() && !seen.insert(msgid.clone()) {
                                 continue; // 重复回调
                             }
-                            if seen.len() > 2000 {
+                            if seen.len() > self.cfg.dedupe_cache() {
                                 seen.clear();
                             }
                             let chattype = body["chattype"].as_str().unwrap_or("single");
@@ -545,6 +662,50 @@ impl WecomClient {
                             } else {
                                 Target::Single(userid.clone())
                             };
+                            // 限速/合并用的会话 key（与 send_proactive 的 chatid 口径一致：群=chatid，单聊=userid）
+                            let chat_key = if chattype == "group" { chatid.clone() } else { userid.clone() };
+                            if batch_ms > 0 && msgtype == "text" {
+                                // 连发/被客户端拆分的文本：窗口内同会话同人合并成一轮再送模型
+                                let delay_ms = if content.chars().count() >= self.cfg.split_threshold_chars() {
+                                    self.cfg.split_delay_ms()
+                                } else {
+                                    batch_ms
+                                };
+                                let deadline = std::time::Instant::now() + Duration::from_millis(delay_ms.max(1));
+                                let merged = match &mut batch {
+                                    Some(b) if b.key == chat_key => {
+                                        b.text.push('\n');
+                                        b.text.push_str(&content);
+                                        b.req_id = req_id.clone();
+                                        b.msg_id = msgid.clone();
+                                        b.deadline = deadline;
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !merged {
+                                    if let Some(b) = batch.take() {
+                                        self.bind_req_chat(&b.req_id, &b.key).await;
+                                        let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
+                                    }
+                                    batch = Some(PendingBatch {
+                                        key: chat_key,
+                                        target,
+                                        sender: userid,
+                                        req_id,
+                                        msg_id: msgid,
+                                        text: content,
+                                        deadline,
+                                    });
+                                }
+                                continue;
+                            }
+                            // 非文本消息 / 关闭合并：先冲刷待合并文本，再立即送
+                            if let Some(b) = batch.take() {
+                                self.bind_req_chat(&b.req_id, &b.key).await;
+                                let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
+                            }
+                            self.bind_req_chat(&req_id, &chat_key).await;
                             let _ = tx.send(Inbound { target, msg_id: msgid, req_id, content, sender: userid.clone(), click: None }).await;
                         }
                         "aibot_event_callback" => {
@@ -732,6 +893,29 @@ fn ask_desc(question: &str, options: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_take_respects_rate_and_refills() {
+        // 30 条/分：满桶可连发 30 条，第 31 条要等约 2s
+        let mut tokens = 30.0f64;
+        for _ in 0..30 {
+            let (ok, t, _) = bucket_take(tokens, 30.0, 0.0);
+            assert!(ok);
+            tokens = t;
+        }
+        let (ok, t, wait) = bucket_take(tokens, 30.0, 0.0);
+        assert!(!ok, "用完应等待");
+        assert!((1990..=2010).contains(&wait), "30/分 → 约 2s，实际 {wait}");
+        // 过 2s 补回 1 条
+        let (ok, _, _) = bucket_take(t, 30.0, 2.0);
+        assert!(ok);
+        // 上限封顶（长时间不发言也最多 30 条）
+        let (_, capped, _) = bucket_take(30.0, 30.0, 9999.0);
+        assert!(capped <= 30.0);
+        // cap=0 = 不限速
+        let (ok, _, wait) = bucket_take(0.0, 0.0, 0.0);
+        assert!(ok && wait == 0);
+    }
 
     #[test]
     fn ask_desc_lists_options_by_number() {

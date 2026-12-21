@@ -150,7 +150,23 @@ lyzbot --profile weixin weixin login   # 打印一条微信登录链接（或扫
 [wecom]
 bot_id = "<bot_id>"
 secret = "<secret>"
+
+# 以下全部可选，不写即官方默认值（对照官方 AI Bot / Hermes wecom 插件）
+websocket_url = "wss://openws.work.weixin.qq.com"  # 自定义长连接网关
+heartbeat_seconds = 30            # ping 心跳间隔（官方要求定期心跳，否则服务端断连）
+chunk_chars = 3500                # 单条回复分片字数（企微客户端约 4000 字拆消息）
+send_rate_per_min = 30            # 每会话发送速率上限（官方 30 条/分；0 = 不限速）
+dedupe_cache = 2000               # 入站 msgid 去重缓存条数
+text_batch_delay_seconds = 0.6    # 连发/被拆分的文本合并窗口（0 = 不合并，逐条回）
+text_split_delay_seconds = 2.0    # 疑似被客户端拆分的长文本继续等多久
+text_split_threshold_chars = 3900 # 「疑似被拆分」的字符数阈值（贴近客户端 4000 字拆分点）
+[wecom.media_max_mb]              # 出站媒体上限 MB（官方：图 10 / 视频 10 / 语音 2 / 文件 20）
+image = 10
+video = 10
+voice = 2
+file = 20
 ```
+> 说明：Hermes wecom 插件里的 `dm_policy`/`group_policy`/`allow_from`/`groups.<id>.allow_from`（入站准入策略）在 lyzbot 里统一由 config 顶层 **`owners`**（主人白名单，QQ/企微/微信三通道共用）承担；`home_channel` 由 cron 任务的 target 直接指定；`wecom_callback`（自建应用 URL 回调模式，需公网 HTTPS）lyzbot 未实现。`stream_keepalive_*` 是增量流式回复的保活参数，lyzbot 回复走一次性 finish，不需要。
 企微通道数据在独立 profile `~/.lyzbot/profiles/wecom/`（`LYZBOT_PROFILE=wecom lyzbot wecom`）；
 `tools/`、`skills/` 可软链到 default：`ln -s ~/.lyzbot/tools ~/.lyzbot/profiles/wecom/tools`（同理 skills）。
 
