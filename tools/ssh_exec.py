@@ -21,6 +21,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    import getpass
+except Exception:  # pragma: no cover
+    getpass = None
+
 MAX_CHARS = 55000
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 600
@@ -32,7 +37,11 @@ EXAMPLE = [
 
 
 def registry_path() -> Path:
-    return Path(os.environ.get("LYZBOT_MACHINES") or (Path.home() / ".lyzbot" / "machines.json"))
+    """$LYZBOT_MACHINES 显式覆盖；否则 <LYZBOT_HOME 或 ~/.lyzbot>/machines.json"""
+    if os.environ.get("LYZBOT_MACHINES"):
+        return Path(os.environ["LYZBOT_MACHINES"])
+    base = os.environ.get("LYZBOT_HOME") or str(Path.home() / ".lyzbot")
+    return Path(base) / "machines.json"
 
 
 def load_machines():
@@ -56,6 +65,28 @@ def load_machines():
         if isinstance(r, dict) and r.get("id") and r.get("host"):
             out[str(r["id"])] = r
     return out, ""
+
+
+def decode(data: bytes) -> str:
+    """Windows OpenSSH/本地化报错可能是 GBK/OEM 而非 UTF-8：先试 UTF-8，再试 GBK，最后带替换解码。"""
+    if not data:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def current_user(m) -> str:
+    u = m.get("user") or os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    if not u and getpass is not None:
+        try:
+            u = getpass.getuser()
+        except Exception:
+            u = ""
+    return u
 
 
 def truncate(text: str, limit: int = MAX_CHARS) -> str:
@@ -94,7 +125,7 @@ def main(req):
             "text": f"机器「{mid}」未登记，拒绝连接。已登记: {known}。登记方式见 {registry_path()}",
         }
 
-    user = m.get("user") or os.environ.get("USER") or ""
+    user = current_user(m)
     host = str(m["host"])
     target = f"{user}@{host}" if user else host
 
@@ -126,14 +157,14 @@ def main(req):
             stderr=subprocess.STDOUT,
             timeout=timeout,
         )
-        out = p.stdout.decode("utf-8", "replace")
+        out = decode(p.stdout)
         dt = time.time() - t0
         text = truncate(out.rstrip("\n"))
         head = f"[{mid}@ssh exit={p.returncode} {dt:.1f}s]"
         body = (head + "\n" + text).strip() if text else head
         return {"type": "result", "ok": p.returncode == 0, "text": body}
     except subprocess.TimeoutExpired as e:
-        out = (e.output or b"").decode("utf-8", "replace")
+        out = decode(e.output or b"")
         return {
             "type": "result",
             "ok": False,

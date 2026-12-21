@@ -20,7 +20,11 @@ CMD = (
 
 
 def registry():
-    p = Path(os.environ.get("LYZBOT_MACHINES") or (Path.home() / ".lyzbot" / "machines.json"))
+    if os.environ.get("LYZBOT_MACHINES"):
+        p = Path(os.environ["LYZBOT_MACHINES"])
+    else:
+        base = os.environ.get("LYZBOT_HOME") or str(Path.home() / ".lyzbot")
+        p = Path(base) / "machines.json"
     if not p.is_file():
         return [], p
     try:

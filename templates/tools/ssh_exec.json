@@ -1,6 +1,6 @@
 {
   "name": "ssh_exec",
-  "description": "在「已登记」的远端机器（~/.lyzbot/machines.json 里的 id）上执行一条 shell 命令，返回 stdout+stderr 合并输出。未登记的机器一律拒绝。带退出码与耗时。常用于服务器巡检/部署/看日志（先看 systemctl status → journalctl -n 100 → 改前备份 → 重启 → 验证）。",
+  "description": "在「已登记」的远端机器（<data_dir>/machines.json 里的 id）上执行一条 shell 命令，返回 stdout+stderr 合并输出。未登记的机器一律拒绝。带退出码与耗时。常用于服务器巡检/部署/看日志（先看 systemctl status → journalctl -n 100 → 改前备份 → 重启 → 验证）。",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -23,6 +23,6 @@
     },
     "required": ["host", "command"]
   },
-  "command": ["python3", "/home/lyz/.lyzbot/tools/ssh_exec.py"],
+  "command": ["{PYTHON}", "{LYZBOT_TOOLS}/ssh_exec.py"],
   "needs_approval": true
 }
