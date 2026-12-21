@@ -159,6 +159,15 @@ pub struct WecomCfg {
     /// 每会话发送速率上限（条/分钟，默认 30 = 官方限制；0 = 不限速）
     #[serde(default)]
     pub send_rate_per_min: Option<u32>,
+    /// 每会话发送上限（条/小时，默认 1000 = 官方限制；0 = 不限速）
+    #[serde(default)]
+    pub send_rate_per_hour: Option<u32>,
+    /// 素材上传频率上限（次/分钟，默认 30 = 官方限制；0 = 不限）
+    #[serde(default)]
+    pub upload_rate_per_min: Option<u32>,
+    /// 素材上传频率上限（次/小时，默认 1000 = 官方限制；0 = 不限）
+    #[serde(default)]
+    pub upload_rate_per_hour: Option<u32>,
     /// 入站 msgid 去重缓存条数（默认 2000）
     #[serde(default)]
     pub dedupe_cache: Option<usize>,
@@ -207,6 +216,15 @@ impl WecomCfg {
     }
     pub fn send_rate_per_min(&self) -> u32 {
         self.send_rate_per_min.unwrap_or(30)
+    }
+    pub fn send_rate_per_hour(&self) -> u32 {
+        self.send_rate_per_hour.unwrap_or(1000)
+    }
+    pub fn upload_rate_per_min(&self) -> u32 {
+        self.upload_rate_per_min.unwrap_or(30)
+    }
+    pub fn upload_rate_per_hour(&self) -> u32 {
+        self.upload_rate_per_hour.unwrap_or(1000)
     }
     pub fn dedupe_cache(&self) -> usize {
         self.dedupe_cache.unwrap_or(2000).max(10)
@@ -411,6 +429,9 @@ mod tests {
         assert_eq!(c.heartbeat_seconds(), 30);
         assert_eq!(c.chunk_chars_val(), 3500);
         assert_eq!(c.send_rate_per_min(), 30);
+        assert_eq!(c.send_rate_per_hour(), 1000);
+        assert_eq!(c.upload_rate_per_min(), 30);
+        assert_eq!(c.upload_rate_per_hour(), 1000);
         assert_eq!(c.dedupe_cache(), 2000);
         assert_eq!(c.batch_delay_ms(), 600);
         assert_eq!(c.split_delay_ms(), 2000);

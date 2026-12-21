@@ -62,6 +62,17 @@ fn bucket_take(tokens: f64, cap: f64, elapsed: f64) -> (bool, f64, u64) {
     }
 }
 
+/// 滑动窗口限速（可单测）：times = 窗口内已打点时刻（秒，升序，调用方先剔除过期项）。
+/// 返回 Some(需等待毫秒) 表示已达上限 cap 条；None = 可放行。cap = 0 不限。
+fn window_wait(times: &[f64], now: f64, window_s: f64, cap: usize) -> Option<u64> {
+    if cap == 0 || times.len() < cap {
+        return None;
+    }
+    let oldest = times[times.len() - cap];
+    let wait_s = (oldest + window_s - now).max(0.0);
+    Some((wait_s * 1000.0).ceil() as u64)
+}
+
 #[derive(Debug, Clone)]
 pub enum Target {
     Single(String),
@@ -110,12 +121,19 @@ pub struct WecomClient {
     stream_seq: AtomicU64,
     /// 每会话令牌桶：（剩余令牌, 上次补充时刻）
     rate: Mutex<HashMap<String, (f64, std::time::Instant)>>,
+    /// 每会话每小时发送打点（秒，自 t0）
+    hour: Mutex<HashMap<String, Vec<f64>>>,
+    /// 素材上传：分钟桶（剩余令牌, 上次时刻）+ 小时打点
+    upload_min: Mutex<(f64, std::time::Instant)>,
+    upload_hour: Mutex<Vec<f64>>,
+    t0: std::time::Instant,
     /// req_id → 会话 key（回复限速按会话算）
     req_chat: Mutex<HashMap<String, String>>,
 }
 
 impl WecomClient {
     pub fn new(cfg: WecomCfg) -> Self {
+        let up_cap = cfg.upload_rate_per_min() as f64;
         WecomClient {
             cfg,
             http: reqwest::Client::builder()
@@ -127,42 +145,104 @@ impl WecomClient {
             req_seq: AtomicU64::new(1),
             stream_seq: AtomicU64::new(1),
             rate: Mutex::new(HashMap::new()),
+            hour: Mutex::new(HashMap::new()),
+            upload_min: Mutex::new((up_cap, std::time::Instant::now())),
+            upload_hour: Mutex::new(Vec::new()),
+            t0: std::time::Instant::now(),
             req_chat: Mutex::new(HashMap::new()),
         }
     }
 
-    /// 按会话令牌桶限速（send_rate_per_min 条/分钟，默认 30 = 官方限制；0 = 不限）
+    /// 按会话令牌桶限速：30 条/分 + 1000 条/小时（官方限制，均可配；0 = 不限）
     async fn rate_gate(&self, chat_key: &str) {
-        let cap = self.cfg.send_rate_per_min() as f64;
-        if cap <= 0.0 {
+        let cap_min = self.cfg.send_rate_per_min() as f64;
+        let cap_hour = self.cfg.send_rate_per_hour() as usize;
+        if cap_min <= 0.0 && cap_hour == 0 {
             return;
         }
+        const HOUR_S: f64 = 3600.0;
         loop {
             let wait_ms = {
+                let now = std::time::Instant::now();
+                let now_s = self.t0.elapsed().as_secs_f64();
                 let mut m = self.rate.lock().await;
                 // 防止条目无限增长
                 if m.len() > 512 {
                     m.clear();
                 }
-                let now = std::time::Instant::now();
-                let e = m.entry(chat_key.to_string()).or_insert((cap, now));
-                let elapsed = now.duration_since(e.1).as_secs_f64();
-                let (ok, newtok, wait) = bucket_take(e.0, cap, elapsed);
-                e.0 = newtok;
-                e.1 = now;
-                if ok {
-                    0
+                let mut h = self.hour.lock().await;
+                if h.len() > 512 {
+                    h.clear();
+                }
+                let hv = h.entry(chat_key.to_string()).or_default();
+                hv.retain(|t| now_s - *t < HOUR_S);
+                if let Some(w) = window_wait(hv, now_s, HOUR_S, cap_hour) {
+                    w
                 } else {
-                    wait
+                    let e = m.entry(chat_key.to_string()).or_insert((cap_min, now));
+                    let elapsed = now.duration_since(e.1).as_secs_f64();
+                    let (ok, newtok, wait) = bucket_take(e.0, cap_min, elapsed);
+                    e.0 = newtok;
+                    e.1 = now;
+                    if ok {
+                        hv.push(now_s);
+                        0
+                    } else {
+                        wait
+                    }
                 }
             };
             if wait_ms == 0 {
                 return;
             }
             tracing::info!(
-                "企微发送限速：等待 {}ms（会话 {chat_key}，上限 {} 条/分）",
+                "企微发送限速：等待 {}ms（会话 {chat_key}，上限 {}/分 {}条/时）",
                 wait_ms.min(60_000),
-                self.cfg.send_rate_per_min()
+                self.cfg.send_rate_per_min(),
+                self.cfg.send_rate_per_hour()
+            );
+            tokio::time::sleep(Duration::from_millis(wait_ms.min(60_000))).await;
+        }
+    }
+
+    /// 素材上传限速：30 次/分 + 1000 次/小时（官方限制，均可配；0 = 不限）
+    async fn upload_gate(&self) {
+        let cap_min = self.cfg.upload_rate_per_min() as f64;
+        let cap_hour = self.cfg.upload_rate_per_hour() as usize;
+        if cap_min <= 0.0 && cap_hour == 0 {
+            return;
+        }
+        const HOUR_S: f64 = 3600.0;
+        loop {
+            let wait_ms = {
+                let now = std::time::Instant::now();
+                let now_s = self.t0.elapsed().as_secs_f64();
+                let mut mins = self.upload_min.lock().await;
+                let mut hr = self.upload_hour.lock().await;
+                hr.retain(|t| now_s - *t < HOUR_S);
+                if let Some(w) = window_wait(&hr, now_s, HOUR_S, cap_hour) {
+                    w
+                } else {
+                    let elapsed = now.duration_since(mins.1).as_secs_f64();
+                    let (ok, newtok, wait) = bucket_take(mins.0, cap_min, elapsed);
+                    mins.0 = newtok;
+                    mins.1 = now;
+                    if ok {
+                        hr.push(now_s);
+                        0
+                    } else {
+                        wait
+                    }
+                }
+            };
+            if wait_ms == 0 {
+                return;
+            }
+            tracing::info!(
+                "企微上传限速：等待 {}ms（上限 {}/分 {}次/时）",
+                wait_ms.min(60_000),
+                self.cfg.upload_rate_per_min(),
+                self.cfg.upload_rate_per_hour()
             );
             tokio::time::sleep(Duration::from_millis(wait_ms.min(60_000))).await;
         }
@@ -213,6 +293,7 @@ impl WecomClient {
 
     /// 上传本地文件为临时素材，返回 media_id（分片：原始 512KB/片，≤100 片）
     pub async fn upload_media(&self, path: &str) -> Result<(String, String)> {
+        self.upload_gate().await;
         let mut data = std::fs::read(path).with_context(|| format!("读附件 {path}"))?;
         if data.is_empty() {
             return Err(anyhow!("附件为空: {path}"));
@@ -893,6 +974,22 @@ fn ask_desc(question: &str, options: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_wait_enforces_hourly_cap() {
+        // 1000 条/小时：未满放行
+        let times: Vec<f64> = (0..999).map(|i| i as f64).collect();
+        assert_eq!(window_wait(&times, 999.0, 3600.0, 1000), None);
+        // 满 1000：第 1001 条须等最早一条滑出窗口（t=0 → 3600）
+        let times: Vec<f64> = (0..1000).map(|i| i as f64).collect();
+        assert_eq!(window_wait(&times, 1000.0, 3600.0, 1000), Some(2_600_000));
+        assert_eq!(window_wait(&times, 1000.0, 3600.0, 1000).unwrap(), 2600 * 1000);
+        // 窗口滑过后（最早 1000 条全部过期，仅剩窗口内 1000 条时）视 now 而定
+        let times2: Vec<f64> = (0..1000).map(|i| i as f64).collect();
+        // now=3000 时 t=0 已过期（应被调用方 retain 掉），窗口内 1000 条满 → 等 t=0 滑出已不可能，
+        // 实际调用方先 retain(t > now-3600)，此时旧值都已删；这里直接验证 cap=0 不限
+        assert_eq!(window_wait(&times2, 3000.0, 3600.0, 0), None);
+    }
 
     #[test]
     fn bucket_take_respects_rate_and_refills() {

@@ -184,6 +184,9 @@ websocket_url = "wss://openws.work.weixin.qq.com"  # 自定义长连接网关
 heartbeat_seconds = 30            # ping 心跳间隔（官方要求定期心跳，否则服务端断连）
 chunk_chars = 3500                # 单条回复分片字数（企微客户端约 4000 字拆消息）
 send_rate_per_min = 30            # 每会话发送速率上限（官方 30 条/分；0 = 不限速）
+send_rate_per_hour = 1000         # 每会话发送上限（官方 1000 条/小时；0 = 不限速）
+upload_rate_per_min = 30          # 素材上传频率上限（官方 30 次/分；0 = 不限）
+upload_rate_per_hour = 1000       # 素材上传频率上限（官方 1000 次/小时；0 = 不限）
 dedupe_cache = 2000               # 入站 msgid 去重缓存条数
 text_batch_delay_seconds = 0.6    # 连发/被拆分的文本合并窗口（0 = 不合并，逐条回）
 text_split_delay_seconds = 2.0    # 疑似被客户端拆分的长文本继续等多久
