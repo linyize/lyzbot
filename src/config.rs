@@ -183,6 +183,21 @@ pub struct WecomCfg {
     /// 出站媒体大小上限 MB（官方限制：图片 10 / 视频 10 / 语音 2 / 文件 20）
     #[serde(default)]
     pub media_max_mb: Option<WecomMediaLimits>,
+    /// 耗时回复时先发「正在处理…」流式占位（默认 true；false = 旧行为，模型想完才一次性回）
+    #[serde(default)]
+    pub progress_enabled: Option<bool>,
+    /// 超过多少秒还没回复才发占位（默认 1.5；0 = 收到消息立刻发）
+    #[serde(default)]
+    pub progress_delay_seconds: Option<f64>,
+    /// 占位刷新间隔秒（默认 15；每次刷新同时是官方流式保活）
+    #[serde(default)]
+    pub progress_interval_seconds: Option<f64>,
+    /// 占位最长持续秒（默认 540；官方流式消息 10 分钟内必须 finish=true，到点先收尾，最终回复另发一条）
+    #[serde(default)]
+    pub progress_max_seconds: Option<f64>,
+    /// 占位文案（默认 "⏳ 正在处理，请稍候…"；等待超过 5 秒会在后面追加「（已等待 N 秒）」）
+    #[serde(default)]
+    pub progress_text: Option<String>,
 }
 
 /// 企微出站媒体大小上限（MB，可选字段默认官方值）
@@ -248,6 +263,27 @@ impl WecomCfg {
             _ => self.media_max_mb.as_ref().and_then(|m| m.file).unwrap_or(20.0),
         };
         (mb.max(0.001) * 1024.0 * 1024.0) as usize
+    }
+    /// 耗时回复占位开关（默认开）
+    pub fn progress_enabled(&self) -> bool {
+        self.progress_enabled.unwrap_or(true)
+    }
+    pub fn progress_delay_ms(&self) -> u64 {
+        (self.progress_delay_seconds.unwrap_or(1.5).max(0.0) * 1000.0) as u64
+    }
+    pub fn progress_interval_ms(&self) -> u64 {
+        ((self.progress_interval_seconds.unwrap_or(15.0).max(1.0)) * 1000.0) as u64
+    }
+    pub fn progress_max_ms(&self) -> u64 {
+        // 官方流式消息 10 分钟内必须 finish=true；这里封顶 9 分钟留余量
+        ((self.progress_max_seconds.unwrap_or(540.0).max(10.0).min(540.0)) * 1000.0) as u64
+    }
+    pub fn progress_text_val(&self) -> &str {
+        self.progress_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("⏳ 正在处理，请稍候…")
     }
 }
 
@@ -439,6 +475,12 @@ mod tests {
         assert_eq!(c.media_limit_bytes("image"), 10 * 1024 * 1024);
         assert_eq!(c.media_limit_bytes("voice"), 2 * 1024 * 1024);
         assert_eq!(c.media_limit_bytes("file"), 20 * 1024 * 1024);
+        // 「正在处理」占位默认值
+        assert!(c.progress_enabled());
+        assert_eq!(c.progress_delay_ms(), 1500);
+        assert_eq!(c.progress_interval_ms(), 15000);
+        assert_eq!(c.progress_max_ms(), 540_000);
+        assert_eq!(c.progress_text_val(), "⏳ 正在处理，请稍候…");
         // 全部可改
         let c2: WecomCfg = toml::from_str(
             r#"
@@ -469,6 +511,24 @@ voice = 1.5
         assert_eq!(c2.media_limit_bytes("image"), 5 * 1024 * 1024);
         assert_eq!(c2.media_limit_bytes("voice"), (1.5 * 1024.0 * 1024.0) as usize);
         assert_eq!(c2.media_limit_bytes("file"), 20 * 1024 * 1024); // 未写的保持官方默认
+        // 占位可关可调；progress_max 封顶 540s（官方流式 10 分钟上限内）
+        let c3: WecomCfg = toml::from_str(
+            r#"
+bot_id = "b"
+secret = "s"
+progress_enabled = false
+progress_delay_seconds = 0.0
+progress_interval_seconds = 5
+progress_max_seconds = 9999
+progress_text = "处理中…"
+"#,
+        )
+        .unwrap();
+        assert!(!c3.progress_enabled());
+        assert_eq!(c3.progress_delay_ms(), 0);
+        assert_eq!(c3.progress_interval_ms(), 5000);
+        assert_eq!(c3.progress_max_ms(), 540_000);
+        assert_eq!(c3.progress_text_val(), "处理中…");
     }
 
     #[test]

@@ -191,6 +191,11 @@ dedupe_cache = 2000               # 入站 msgid 去重缓存条数
 text_batch_delay_seconds = 0.6    # 连发/被拆分的文本合并窗口（0 = 不合并，逐条回）
 text_split_delay_seconds = 2.0    # 疑似被客户端拆分的长文本继续等多久
 text_split_threshold_chars = 3900 # 「疑似被拆分」的字符数阈值（贴近客户端 4000 字拆分点）
+progress_enabled = true           # 耗时回复先发「正在处理…」流式占位（客户端显示打字动画；false = 旧行为）
+progress_delay_seconds = 1.5      # 超过多少秒没回复才发占位（0 = 收到就发；快回复不闪占位）
+progress_interval_seconds = 15    # 占位刷新间隔（内容追加「已等待 N 秒」，同时是官方流式保活）
+progress_max_seconds = 540        # 占位最长秒（官方流式 10 分钟内须 finish；到点先收尾，结果另发一条）
+progress_text = "⏳ 正在处理，请稍候…"
 [wecom.media_max_mb]              # 出站媒体上限 MB（官方：图 10 / 视频 10 / 语音 2 / 文件 20）
 image = 10
 video = 10

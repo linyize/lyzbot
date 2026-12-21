@@ -127,6 +127,10 @@ pub struct WecomClient {
     upload_min: Mutex<(f64, std::time::Instant)>,
     upload_hour: Mutex<Vec<f64>>,
     t0: std::time::Instant,
+    /// 已开始正式回复的 req_id（停掉「正在处理」占位刷新）
+    replied: Mutex<HashSet<String>>,
+    /// req_id → 占位气泡的 stream id（最终回复首片复用该 id，finish=true 覆盖占位内容）
+    placeholder: Mutex<HashMap<String, String>>,
     /// req_id → 会话 key（回复限速按会话算）
     req_chat: Mutex<HashMap<String, String>>,
 }
@@ -149,6 +153,8 @@ impl WecomClient {
             upload_min: Mutex::new((up_cap, std::time::Instant::now())),
             upload_hour: Mutex::new(Vec::new()),
             t0: std::time::Instant::now(),
+            replied: Mutex::new(HashSet::new()),
+            placeholder: Mutex::new(HashMap::new()),
             req_chat: Mutex::new(HashMap::new()),
         }
     }
@@ -381,6 +387,7 @@ impl WecomClient {
 
     /// 回复一条富媒体消息（image/file/voice/video），透传 req_id
     pub async fn send_media(&self, req_id: &str, path: &str) -> Result<()> {
+        self.mark_replied(req_id).await;
         self.rate_gate(&self.chat_key_for_req(req_id).await).await;
         let (kind, media_id) = self.upload_media(path).await?;
         let mut body = serde_json::Map::new();
@@ -435,12 +442,103 @@ impl WecomClient {
         Ok(())
     }
 
+    /// 记下该 req_id 已开始正式回复（占位刷新任务据此收尾）
+    async fn mark_replied(&self, req_id: &str) {
+        let mut r = self.replied.lock().await;
+        if r.len() > 512 {
+            r.clear();
+        }
+        r.insert(req_id.to_string());
+    }
+
+    async fn is_replied(&self, req_id: &str) -> bool {
+        self.replied.lock().await.contains(req_id)
+    }
+
+    /// 收到待处理消息后调用：延迟后若模型还没回复，就发一条「正在处理」流式占位（finish=false，
+    /// 客户端显示打字动画），此后每 interval 秒刷新一次（同时是官方要求的流式保活），
+    /// 超过 progress_max（默认 540s，官方流式 10 分钟上限内）先 finish 收尾，最终结果另发一条。
+    fn spawn_progress(self: &Arc<Self>, req_id: String, chat_key: String) {
+        if !self.cfg.progress_enabled() {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this.progress_loop(req_id, chat_key).await {
+                tracing::debug!("企微「正在处理」占位任务结束: {e:#}");
+            }
+        });
+    }
+
+    async fn progress_loop(&self, req_id: String, chat_key: String) -> Result<()> {
+        let delay = std::time::Duration::from_millis(self.cfg.progress_delay_ms());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if self.is_replied(&req_id).await {
+            return Ok(());
+        }
+        let sid = format!("s-{}", self.stream_seq.fetch_add(1, Ordering::SeqCst));
+        {
+            let mut p = self.placeholder.lock().await;
+            if p.len() > 256 {
+                p.clear();
+            }
+            p.insert(req_id.clone(), sid.clone());
+        }
+        let text = self.cfg.progress_text_val().to_string();
+        let interval = std::time::Duration::from_millis(self.cfg.progress_interval_ms());
+        let max_ms = self.cfg.progress_max_ms();
+        let start = std::time::Instant::now();
+        loop {
+            if self.is_replied(&req_id).await {
+                // 正式回复会复用该 stream id 并 finish=true 覆盖占位内容；这里不清 placeholder 映射
+                return Ok(());
+            }
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let timeout = elapsed_ms >= max_ms;
+            let secs = elapsed_ms / 1000;
+            let content = if timeout {
+                format!("{text}（已等待 {secs} 秒，仍在处理，结果稍后单独发送）")
+            } else if secs >= 5 {
+                format!("{text}（已等待 {secs} 秒）")
+            } else {
+                text.clone()
+            };
+            self.rate_gate(&chat_key).await;
+            let frame = json!({
+                "cmd": "aibot_respond_msg",
+                "headers": { "req_id": req_id },
+                "body": {
+                    "msgtype": "stream",
+                    "stream": { "id": sid, "finish": timeout, "content": content }
+                }
+            });
+            if let Err(e) = self.send_frame(&frame).await {
+                tracing::warn!("企微「正在处理」占位发送失败: {e:#}");
+                return Ok(());
+            }
+            if timeout {
+                // 占位到上限先收尾；最终回复随后另起一条消息
+                self.placeholder.lock().await.remove(&req_id);
+                return Ok(());
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
     /// 回复一条消息（用 stream finish=true 一次性吐完整内容；超长拆多条）
     pub async fn respond(&self, req_id: &str, content: &str) -> Result<()> {
+        self.mark_replied(req_id).await;
         let chat_key = self.chat_key_for_req(req_id).await;
-        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
+        // 若发过「正在处理」占位，首片复用其 stream id（finish=true 直接把占位气泡替换成正文）
+        let ph = self.placeholder.lock().await.remove(req_id);
+        for (i, chunk) in chunk_str(content, self.cfg.chunk_chars_val()).into_iter().enumerate() {
             self.rate_gate(&chat_key).await;
-            let sid = format!("s-{}", self.stream_seq.fetch_add(1, Ordering::SeqCst));
+            let sid = ph
+                .clone()
+                .filter(|_| i == 0)
+                .unwrap_or_else(|| format!("s-{}", self.stream_seq.fetch_add(1, Ordering::SeqCst)));
             let frame = json!({
                 "cmd": "aibot_respond_msg",
                 "headers": { "req_id": req_id },
@@ -464,6 +562,7 @@ impl WecomClient {
         task_id: &str,
         buttons: &[(&str, &str, i32)],
     ) -> Result<()> {
+        self.mark_replied(req_id).await;
         let t = title.chars().take(60).collect::<String>();
         let d = desc.chars().take(500).collect::<String>();
         let bl: Vec<Value> = buttons
@@ -590,7 +689,7 @@ impl WecomClient {
         }
     }
 
-    async fn run_once(&self, tx: Sender<Inbound>) -> Result<()> {
+    async fn run_once(self: &Arc<Self>, tx: Sender<Inbound>) -> Result<()> {
         let ws_url = self.cfg.ws_url().to_string();
         tracing::info!("连接企业微信长连接 {ws_url}");
         let (ws, _) = connect_async(&ws_url).await.context("wecom ws connect")?;
@@ -630,6 +729,7 @@ impl WecomClient {
                             b.text.chars().count()
                         );
                         self.bind_req_chat(&b.req_id, &b.key).await;
+                        self.spawn_progress(b.req_id.clone(), b.key.clone());
                         let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
                     }
                 }
@@ -784,9 +884,11 @@ impl WecomClient {
                             // 非文本消息 / 关闭合并：先冲刷待合并文本，再立即送
                             if let Some(b) = batch.take() {
                                 self.bind_req_chat(&b.req_id, &b.key).await;
+                                self.spawn_progress(b.req_id.clone(), b.key.clone());
                                 let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
                             }
                             self.bind_req_chat(&req_id, &chat_key).await;
+                            self.spawn_progress(req_id.clone(), chat_key.clone());
                             let _ = tx.send(Inbound { target, msg_id: msgid, req_id, content, sender: userid.clone(), click: None }).await;
                         }
                         "aibot_event_callback" => {
