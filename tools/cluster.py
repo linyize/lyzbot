@@ -287,14 +287,15 @@ def fmt_nodes(v: dict) -> str:
     return "\n".join(out)
 
 
-def do_check(base: str, token: str) -> str:
+def do_check(base: str, token: str):
+    """返回 (ok, text)"""
     code, body, err = api_get(base, "/api/nodes", token, {"tree": "1"})
     if code != 200:
-        return f"❌ 取节点列表失败: {err_text(body, err)}"
+        return False, f"❌ 取节点列表失败: {err_text(body, err)}"
     try:
         v = json.loads(body)
     except Exception:
-        return f"❌ /api/nodes 返回非 JSON: {body[:200]}"
+        return False, f"❌ /api/nodes 返回非 JSON: {body[:200]}"
     rows = v.get("nodes") or []
     out = [f"节点巡检（cluster_token: {'启用' if v.get('cluster') else '未启用'}）:"]
     for n in rows:
@@ -315,7 +316,7 @@ def do_check(base: str, token: str) -> str:
                 out.append(f"⚠ {label}: 200 但非 JSON")
         else:
             out.append(f"❌ {label}" + (f"（链 {chain}）" if chain else "") + f": {err_text(b2, e2 or f'HTTP {c2}')}")
-    return "\n".join(out)
+    return True, "\n".join(out)
 
 
 def main(req):
@@ -359,7 +360,7 @@ def main(req):
                 "text": f"连不上本机 dashboard（{base}）: {err}\n先启动：lyzbot dashboard --bind 127.0.0.1:8787（或 lyzbot serve）",
             }
         if code != 200:
-            return {"type": "result", "ok": False, "text": f"❌ {err_text(body, err)}"}
+            return {"type": "result", "ok": False, "text": f"❌ /api/nodes HTTP {code}: {err_text(body, err)}"}
         try:
             return {"type": "result", "ok": True, "text": fmt_nodes(json.loads(body))}
         except Exception as e:
@@ -373,7 +374,8 @@ def main(req):
                 "ok": False,
                 "text": f"连不上本机 dashboard（{base}）: {err}\n先启动：lyzbot dashboard --bind 127.0.0.1:8787（或 lyzbot serve）",
             }
-        return {"type": "result", "ok": True, "text": do_check(base, token)}
+        okc, text = do_check(base, token)
+        return {"type": "result", "ok": okc, "text": text}
 
     # 构造只读请求
     params = {}

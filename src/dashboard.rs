@@ -2254,6 +2254,18 @@ token_file = "tok.txt"
         assert_eq!(c, 200);
         assert!(base.join("PAUSED").exists());
 
+        // 集群 token 走 Cookie 也能读（浏览器场景）
+        let (c, _) = http_req(addr, "GET", "/api/status", "Cookie: lyzbot_dash=cluster-secret-123456\r\n", "").await;
+        assert_eq!(c, 200);
+
+        // 集群 token 同样受 --all 门禁：未开 --all 时读别的 profile 仍 403
+        let (c, _) = http_req(addr, "GET", "/api/status?profile=work", "Authorization: Bearer cluster-secret-123456\r\n", "").await;
+        assert_eq!(c, 403);
+
+        // POST /api/nodes 不是写端点 → 404（本机 token + CSRF）
+        let (c, _) = http_req(addr, "POST", "/api/nodes", &format!("Authorization: Bearer tok-own-123456\r\n{csrf}"), "{}").await;
+        assert_eq!(c, 404);
+
         // 没配 cluster_token 时，随便一个别串不能被当集群 token 放行
         let base2 = mk_base("cluster2");
         let addr2 = start_server(mk_ctx(base2.clone(), "tok-own2-123456", false, false)).await;
@@ -2374,7 +2386,27 @@ token_file = "tok.txt"
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["nodes"].as_array().unwrap().len(), 2, "body={b}");
 
-        for d in [&abase, &abase2, &abase3, &bbase, &cbase] {
+        // 邻居不可达（连接被拒）时 tree 仍返回直连列表、只是跳过展开，不报错也不拖太久
+        let abase4 = mk_base("hop-a4");
+        let addr4 = start_server(mk_ctx_nodes(
+            abase4.clone(),
+            "tok-a4-123456",
+            Some(CL),
+            vec![
+                Node { name: "b".into(), url: format!("http://{baddr}"), token: "tok-b-123456".into() },
+                Node { name: "dead".into(), url: "http://127.0.0.1:1".into(), token: "0123456789abcdef".into() },
+            ],
+        ))
+        .await;
+        let t0 = std::time::Instant::now();
+        let (c, b) = http_req(addr4, "GET", "/api/nodes?t=tok-a4-123456&tree=1", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<&str> = v["nodes"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"local") && names.contains(&"b") && names.contains(&"dead") && names.contains(&"c"), "body={b}");
+        assert!(t0.elapsed().as_secs() < 8, "unreachable peer 不应拖垮 tree 请求: {:?}", t0.elapsed());
+
+        for d in [&abase, &abase2, &abase3, &abase4, &bbase, &cbase] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
