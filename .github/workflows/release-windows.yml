@@ -1,0 +1,87 @@
+name: release-windows
+
+# 推送 v* tag（或手动 run workflow）→ 跑单测 → Windows runner 编译 → 打包 zip → 发 GitHub Release
+# 用法: git tag v0.1.4 && git push origin v0.1.4
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # Linux 上跑单测 + 离线验证（Windows runner 跑不了 bash verify 脚本）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test --release
+        run: cargo test --release
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = $line.Matches[0].Groups[1].Value
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Cargo.toml version = $ver"
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($tag -ne "${{ steps.ver.outputs.version }}") {
+            Write-Error "tag v$tag != Cargo.toml version ${{ steps.ver.outputs.version }}（请先 bump Cargo.toml version 再打 tag）"
+            exit 1
+          }
+          Write-Host "tag 与 Cargo.toml version 一致: $tag"
+
+      - name: Build release exe
+        run: cargo build --release
+
+      - name: Package zip (exe + 文档 + 安装/升级脚本)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $dist = "dist\lyzbot-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item target\release\lyzbot.exe $dist
+          Copy-Item INSTALL-windows.md, UPGRADE-windows.md, README.md $dist
+          New-Item -ItemType Directory -Force -Path "$dist\scripts" | Out-Null
+          Copy-Item scripts\install-windows.ps1, scripts\upgrade-windows.ps1 "$dist\scripts"
+          & .\target\release\lyzbot.exe --version | Out-File "$dist\VERSION.txt" -Encoding utf8
+          $zip = "dist\lyzbot-windows-x64-$ver.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
+          Write-Host "== contents =="
+          Get-ChildItem $dist | Format-Table Name, Length
+          Get-Item $zip | Format-List Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyzbot-windows-x64-${{ steps.ver.outputs.version }}
+          path: dist/lyzbot-windows-x64-${{ steps.ver.outputs.version }}.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $zip = "dist\lyzbot-windows-x64-$ver.zip"
+          gh release create "${{ github.ref_name }}" $zip `
+            --title "lyzbot ${{ github.ref_name }} (Windows x64)" `
+            --generate-notes
+          Write-Host "release created: ${{ github.ref_name }}"
