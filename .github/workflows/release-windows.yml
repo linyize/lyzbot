@@ -146,7 +146,9 @@ jobs:
           "$dist/lyzbot" --version > "$dist/VERSION.txt"
           (cd dist && zip -qr "lyzbot-macos-universal-$ver.zip" lyzbot-macos-universal)
           ls -la "dist/lyzbot-macos-universal-$ver.zip"
-          unzip -l "dist/lyzbot-macos-universal-$ver.zip" | head -30
+          # 不能 `| head`：pipefail 下 head 关管道会 SIGPIPE（tar/unzip 退出非 0）
+          unzip -l "dist/lyzbot-macos-universal-$ver.zip" > /tmp/unzip_list.txt
+          head -30 /tmp/unzip_list.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -207,10 +209,13 @@ jobs:
           cp -R templates/. "$dist/templates/"
           cp -R examples/. "$dist/examples/"
           "$dist/lyzbot" --version > "$dist/VERSION.txt"
-          ldd "$dist/lyzbot" | head -10
+          ldd "$dist/lyzbot" > /tmp/ldd.txt || true
+          head -10 /tmp/ldd.txt
           tar -czf "dist/lyzbot-linux-x64-$ver.tar.gz" -C dist lyzbot-linux-x64
           ls -la "dist/lyzbot-linux-x64-$ver.tar.gz"
-          tar -tzf "dist/lyzbot-linux-x64-$ver.tar.gz" | head -30
+          # 注意不能 `| head`：Actions 的 bash 带 -o pipefail，head 提前关管道会让 tar SIGPIPE 退出码 2
+          tar -tzf "dist/lyzbot-linux-x64-$ver.tar.gz" > /tmp/tar_list.txt
+          head -30 /tmp/tar_list.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
