@@ -50,7 +50,7 @@ jobs:
       - name: Build release exe
         run: cargo build --release
 
-      - name: Package zip (exe + 文档 + 安装/升级脚本)
+      - name: Package zip (exe + 工具/模板/文档 + 安装/升级脚本)
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
@@ -58,13 +58,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item target\release\lyzbot.exe $dist
           Copy-Item INSTALL-windows.md, UPGRADE-windows.md, README.md $dist
-          New-Item -ItemType Directory -Force -Path "$dist\scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$dist\scripts", "$dist\tools", "$dist\templates", "$dist\examples" | Out-Null
           Copy-Item scripts\install-windows.ps1, scripts\upgrade-windows.ps1 "$dist\scripts"
+          # Python 工具脚本（.py）+ 工具 JSON 模板（{PYTHON}/{LYZBOT_TOOLS} 占位符）+ 审批规则 + 示例
+          Copy-Item tools\*.py "$dist\tools"
+          Copy-Item templates\* "$dist\templates" -Recurse
+          Copy-Item examples\* "$dist\examples" -Recurse
           & .\target\release\lyzbot.exe --version | Out-File "$dist\VERSION.txt" -Encoding utf8
           $zip = "dist\lyzbot-windows-x64-$ver.zip"
           Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
           Write-Host "== contents =="
-          Get-ChildItem $dist | Format-Table Name, Length
+          Get-ChildItem $dist -Recurse -File | ForEach-Object { "{0,10} {1}" -f $_.Length, $_.FullName.Substring((Resolve-Path $dist).Path.Length + 1) }
           Get-Item $zip | Format-List Name, Length
 
       - name: Upload build artifact

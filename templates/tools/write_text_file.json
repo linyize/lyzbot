@@ -1,0 +1,25 @@
+{
+  "name": "write_text_file",
+  "description": "创建一个文本文件并写入内容（仅允许临时目录或主目录下）。生成文件后可用 send_media 发送。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "绝对路径，如 /tmp/test.md"
+      },
+      "content": {
+        "type": "string",
+        "description": "文件内容"
+      }
+    },
+    "required": [
+      "path",
+      "content"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/write_text_file.py"
+  ]
+}

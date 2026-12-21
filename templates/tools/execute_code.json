@@ -1,0 +1,24 @@
+{
+  "name": "execute_code",
+  "description": "执行一段 Python 代码，在代码里用 tool(\"工具名\", 参数=...) 循环批量调用其他工具并自己过滤/汇总输出（适合要处理大量数据、多次调用工具、只想看精简结果的场景）。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string",
+        "description": "Python 源码；用 tool(name, **kwargs) 调其他工具，print() 输出要返回的内容"
+      },
+      "max_output": {
+        "type": "integer",
+        "description": "返回文本上限（字符，默认 8000）"
+      }
+    },
+    "required": [
+      "code"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/execute_code.py"
+  ]
+}

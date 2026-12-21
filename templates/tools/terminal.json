@@ -1,0 +1,32 @@
+{
+  "name": "terminal",
+  "description": "执行一条 shell 命令（bash -c），返回 stdout+stderr 合并输出（默认 30s 超时，上限 600s，输出过长裁剪中段）。会话状态跨调用保持（同 Hermes）：cd 切换的目录与 export 的变量下次调用沿用（显式 cwd 参数可覆盖）。background=true 时后台执行（setsid），返回 pid+日志文件路径 /tmp/lyzbot_bg/<id>.log，稍后可用 tail/ps 查进度。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "要执行的 shell 命令"
+      },
+      "timeout": {
+        "type": "integer",
+        "description": "超时秒数，默认 30，最大 600"
+      },
+      "cwd": {
+        "type": "string",
+        "description": "工作目录；不传则沿用上次调用的目录（首次默认 ~）"
+      },
+      "background": {
+        "type": "boolean",
+        "description": "true=后台执行立即返回（长任务用），输出写日志文件，需自行查进度/结果"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/terminal.py"
+  ]
+}

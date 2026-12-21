@@ -1,0 +1,24 @@
+{
+  "name": "vision_analyze",
+  "description": "用视觉模型分析一张图片（本地路径或 URL）：回答问题/描述内容。用户发来的图片若主模型没看到、或要分析磁盘上任意截图/照片时用它。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "image": {
+        "type": "string",
+        "description": "图片路径（绝对）或 http(s) URL"
+      },
+      "question": {
+        "type": "string",
+        "description": "要问的问题，省略则描述图片"
+      }
+    },
+    "required": [
+      "image"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/vision_analyze.py"
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "name": "search_files",
+  "description": "搜索文件内容（正则/字面量，rg -n）或按文件名关键词找文件（target=files）。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "内容搜索的正则，或 target=files 时的文件名关键词"
+      },
+      "path": {
+        "type": "string",
+        "description": "搜索根目录，默认 ~"
+      },
+      "target": {
+        "type": "string",
+        "description": "content（默认）或 files"
+      },
+      "glob": {
+        "type": "string",
+        "description": "文件过滤 glob，如 *.py"
+      },
+      "limit": {
+        "type": "integer",
+        "description": "最多返回行数，默认 50"
+      }
+    },
+    "required": [
+      "pattern"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/search_files.py"
+  ]
+}

@@ -20,6 +20,18 @@
 
 ## 1. 安装
 
+### 1.0 最快：Release zip + 安装脚本（不用编 Rust）
+
+从 [Releases](https://github.com/linyize/lyzbot/releases) 下载 `lyzbot-windows-x64-<ver>.zip`，解压后在解压目录里跑：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+
+脚本会：装 `lyzbot.exe` 到 `%USERPROFILE%\.local\bin` 并加 PATH → 把 `tools\*.py` 复制到 `%USERPROFILE%\.lyzbot\tools\` → 按模板生成 14 个工具 JSON（写入本机 python 解释器与工具绝对路径）→ 复制 `hooks\approve\rules.py` 与 `examples\` → `lyzbot init`。
+跑前请先装好 **Python 3**（勾 Add to PATH）——工具层是 Python 脚本；`browser` 需 `pip install playwright` + 本机 Chrome，语音（tts/voice_asr）需 ffmpeg + pilk + edge-tts（可选）。
+装完 `lyzbot doctor` 应显示：工具 JSON 14 个合法、schema 版本最新。
+
 ### 1.1 Rust 工具链（没装过才要）
 
 ```powershell

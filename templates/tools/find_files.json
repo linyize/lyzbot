@@ -1,0 +1,32 @@
+{
+  "name": "find_files",
+  "description": "按文件名关键词或扩展名搜索本地文件，返回绝对路径列表（每行带文件大小）。用于需要找某个 txt/md/图片等文件时。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "keyword": {
+        "type": "string",
+        "description": "文件名包含的关键词（不区分大小写），可省略"
+      },
+      "ext": {
+        "type": "string",
+        "description": "扩展名，如 txt、md、jpg，可省略"
+      },
+      "dirs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "搜索目录列表，默认 ~ 和 /tmp"
+      },
+      "max": {
+        "type": "integer",
+        "description": "最多返回条数，默认 20"
+      }
+    }
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/find_files.py"
+  ]
+}

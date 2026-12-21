@@ -1,0 +1,29 @@
+{
+  "name": "parse_doc",
+  "description": "提取文档正文文本：PDF(按页)、DOCX、XLSX(各 sheet 转表格行)、PPTX、txt/md/csv/json。用户发来文档附件或要读某个 PDF/Word/Excel 时用。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "文档绝对路径"
+      },
+      "max_chars": {
+        "type": "integer",
+        "description": "返回文本上限（默认 8000）"
+      },
+      "pages": {
+        "type": "string",
+        "description": "仅 PDF：页范围，如 \"1-5\""
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/parse_doc.py"
+  ],
+  "deferred": true
+}

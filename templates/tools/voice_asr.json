@@ -1,0 +1,21 @@
+{
+  "name": "voice_asr",
+  "description": "把音频文件（QQ 语音 silk/amr、wav、mp3 等）转写成文字（本地 Qwen3-ASR，支持中文/方言）。收到用户语音但文本没自动转写时用它。（额外依赖：ffmpeg + Python 包 pilk；本地 ASR 服务地址见脚本）",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "音频文件绝对路径"
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/voice_asr.py"
+  ],
+  "deferred": true
+}

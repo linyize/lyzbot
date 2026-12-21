@@ -1,0 +1,69 @@
+{
+  "name": "browser",
+  "description": "用真实 Chrome 浏览器操作网页（Playwright，headless，持久 profile 保存登录态）。适合：web_fetch 抓不到/被反爬拦的页面、要点击/填表/登录/翻页/滚动加载、要执行 JS 或截图的场景。单步用 action+参数，多步用 steps=[{action,...},...] 一次完成。动作：goto{url,wait_ms?,wait_selector?} / click{selector}（支持 text=按钮文字）/ fill{selector,text} / type{selector,text,enter?} / press{key} / scroll{times} / wait{ms} / wait_selector{selector} / text（页面可见文本）/ links（链接列表）/ html{selector?} / eval{js} / screenshot{path,full_page?} / back / forward / reload。访问国外/被墙站点传 proxy=\"http://127.0.0.1:10809\"；国内站点不传即可。支持 session 命名会话：独立 profile/登录态/锁，不同会话可并发。（额外依赖：Python 包 playwright + 本机 Chrome，先 pip install playwright）",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "description": "单个动作：goto/click/fill/type/press/scroll/wait/wait_selector/text/links/html/eval/screenshot/back/forward/reload"
+      },
+      "url": {
+        "type": "string",
+        "description": "goto 的 URL"
+      },
+      "selector": {
+        "type": "string",
+        "description": "CSS 选择器（click/fill/type/wait_selector/html 用）；click 也支持 text=按钮文字"
+      },
+      "text": {
+        "type": "string",
+        "description": "fill/type 的文本"
+      },
+      "key": {
+        "type": "string",
+        "description": "press 的按键名（Enter/Tab/Escape...）"
+      },
+      "js": {
+        "type": "string",
+        "description": "eval 的 JS 表达式"
+      },
+      "path": {
+        "type": "string",
+        "description": "screenshot 保存路径（png）"
+      },
+      "ms": {
+        "type": "integer",
+        "description": "wait 毫秒数"
+      },
+      "times": {
+        "type": "integer",
+        "description": "scroll 次数（每次约一屏）"
+      },
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "多步动作数组，每步 {action, ...}，同一浏览器会话内按序执行"
+      },
+      "proxy": {
+        "type": "string",
+        "description": "代理，如 http://127.0.0.1:10809（访问国外站点时传）"
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "单步超时毫秒，默认 30000"
+      },
+      "session": {
+        "type": "string",
+        "description": "浏览器会话名（可选，[A-Za-z0-9_-]，≤32字）。每个会话有独立 profile（登录态互不影响）和独立锁，不同会话可并发；不传=default"
+      }
+    }
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/browser.py"
+  ],
+  "deferred": true
+}

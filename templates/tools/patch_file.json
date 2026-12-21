@@ -1,0 +1,34 @@
+{
+  "name": "patch_file",
+  "description": "对文件做替换：old_string → new_string（默认要求唯一命中，replace_all=true 全替换）。先精确匹配，未命中自动模糊匹配（忽略空白/引号差异、保留缩进）；成功返回 unified diff；自动语法检查（.py/.json/.yaml/.toml/.sh，失败会在返回里告警）。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "文件绝对路径"
+      },
+      "old_string": {
+        "type": "string",
+        "description": "要被替换的原文（需与文件内容逐字符一致）"
+      },
+      "new_string": {
+        "type": "string",
+        "description": "替换后的文本"
+      },
+      "replace_all": {
+        "type": "boolean",
+        "description": "是否替换所有出现位置，默认 false"
+      }
+    },
+    "required": [
+      "path",
+      "old_string",
+      "new_string"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/patch_file.py"
+  ]
+}

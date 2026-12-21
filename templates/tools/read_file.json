@@ -1,0 +1,28 @@
+{
+  "name": "read_file",
+  "description": "读取文本文件，返回带行号内容（offset/limit 分页）。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "文件绝对路径"
+      },
+      "offset": {
+        "type": "integer",
+        "description": "起始行号（1 起），默认 1"
+      },
+      "limit": {
+        "type": "integer",
+        "description": "最多读多少行，默认 200"
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/read_file.py"
+  ]
+}

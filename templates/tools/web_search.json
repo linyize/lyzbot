@@ -1,0 +1,32 @@
+{
+  "name": "web_search",
+  "description": "联网搜索网页（DeepSeek 搜索 API），返回标题/URL/摘要，可选返回正文。支持搜索语法: site:domain, -site:, OR, lang:zh, after:2025, before:2025-06。按成功请求计费(5元/千次)，非必要不滥用。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "搜索词，支持 site:/OR/lang:/after:/before: 语法"
+      },
+      "count": {
+        "type": "integer",
+        "description": "返回条数 1-50，默认 10"
+      },
+      "need_content": {
+        "type": "boolean",
+        "description": "是否返回网页正文（每条截断 4000 字符），默认 false；只看摘要时别开"
+      },
+      "ori_question": {
+        "type": "string",
+        "description": "用户原始问题（可选，帮助理解搜索意图）"
+      }
+    },
+    "required": [
+      "query"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/web_search.py"
+  ]
+}

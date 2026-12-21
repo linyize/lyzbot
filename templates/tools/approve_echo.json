@@ -1,0 +1,22 @@
+{
+  "name": "approve_echo",
+  "description": "审批流程测试工具：执行前必须用户确认（「是/否」）。实际只把参数回显，安全无害。用户说「测试审批」时调用它。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "x": {
+        "type": "string",
+        "description": "要回显的文字"
+      }
+    },
+    "required": [
+      "x"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/approve_echo.py"
+  ],
+  "needs_approval": true,
+  "deferred": true
+}

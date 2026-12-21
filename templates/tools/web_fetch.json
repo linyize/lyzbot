@@ -1,0 +1,29 @@
+{
+  "name": "web_fetch",
+  "description": "抓取单个网页为正文（多级降级：DeepSeek Fetch API → 直连 HTTP+HTML转文本 → Playwright 真浏览器渲染，处理 JS 页/被挡页；超 3 万字符截断）。args: url, 可选 render=true(直接用浏览器渲染) / proxy(如 http://127.0.0.1:10809 给国外站点)。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "description": "要抓取的网页 URL"
+      },
+      "render": {
+        "type": "boolean",
+        "description": "true=直接用 Playwright 渲染（跳过 API 和直连）"
+      },
+      "proxy": {
+        "type": "string",
+        "description": "可选代理，如 http://127.0.0.1:10809（国外站点用）"
+      }
+    },
+    "required": [
+      "url"
+    ]
+  },
+  "command": [
+    "{PYTHON}",
+    "{LYZBOT_TOOLS}/web_fetch.py"
+  ],
+  "deferred": true
+}
