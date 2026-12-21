@@ -51,3 +51,9 @@ client_secret = "..."
 - M2 skills 按需加载 / 记忆注入策略 / 上下文压缩
 - M3 cron 定时推送 / 危险工具审批
 - M4 子代理并行编排
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`）：
+MIT 式宽松条款，适用于所有人——Anthropic, PBC 及其关联方除外。
+注意这属于「source-available」而非 OSI 认可的开源许可（OSI 定义第 5 条禁止歧视特定团体）。
