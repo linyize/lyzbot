@@ -71,21 +71,29 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
 | `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
-| `dashboard [--bind 127.0.0.1:8787] [--allow-write] [--all] [--nodes nodes.toml]` | Web 控制台（零依赖内嵌 HTTP+SSE）：概览/会话/用量/Cron/记忆/子代理/日志；默认只读；`--allow-write` 开 pause/resume、cron 启停、记忆编辑（POST 需 `X-Requested-With: lyzbot-dashboard` 防 CSRF）；`--all` 才可切其他 profile（未开时跨 profile 请求 403）；`--nodes`/`<data_dir>/nodes.toml` 联机只读看其它服务器（`?node=` 由服务端代理，远端写操作恒 403）；token 在 `<data_dir>/dashboard_token` |
+| `dashboard [--bind 127.0.0.1:8787] [--allow-write] [--all] [--nodes nodes.toml]` | Web 控制台 + 节点 API（**客户端+服务端一体**）：概览/会话/用量/Cron/记忆/子代理/日志；默认只读；`--allow-write` 开 pause/resume、cron 启停、记忆编辑（POST 需 `X-Requested-With: lyzbot-dashboard` 防 CSRF）；`--all` 才可切其他 profile（未开时跨 profile 请求 403）；`--nodes`/`<data_dir>/nodes.toml` 联机只读看其它服务器（`?node=` 由服务端代理，远端写操作恒 403）；token 在 `<data_dir>/dashboard_token` |
+| `serve [--bind 127.0.0.1:8787] [--all] [--nodes nodes.toml]` | **服务端角色**（纯只读 Node API，无 Web UI）：`/api/*` 与 dashboard 相同，UI 资源 404；给别的 lyzbot 的 dashboard 拉取用 |
 
 ### 联机只读（多服务器组网，P3）
 
-一个中心 dashboard 看多台机器，**只读**、零新端口：
+**两类角色，每个 lyzbot 可同时充当**：
+
+- **服务端**：任何在跑 `lyzbot dashboard` 或 `lyzbot serve` 的节点（`serve` = 无 UI 的纯只读 Node API）；`nodes.toml` 里配 `cluster_token` 后，集群内任一节点可用它只读访问本节点（集群 token **不能写**，写必须本机 `dashboard_token`）。
+- **客户端**：`lyzbot dashboard` 带 `nodes.toml` 时通过 `?node=` 代理拉别的节点。
 
 ```toml
 # <data_dir>/nodes.toml（或 --nodes <path>）
+cluster_token = "<shared 32 hex>"    # 可选；集群只读互认（也可 cluster_token_file）
+
 [[nodes]]
 name = "strix"                       # [A-Za-z0-9_-]，不能叫 local
-url = "http://127.0.0.1:8788"        # 远端 dashboard 经本机隧道/回环的地址
+url = "http://127.0.0.1:8788"        # 对端 dashboard/serve 经本机隧道/回环的地址
 token_file = "/path/to/strix/dashboard_token"   # 或 token = "<32 hex>"
 ```
 
-每台被看的机器：`lyzbot dashboard --bind 127.0.0.1:8787`（默认只读），跨机连通走 SSH 端口转发或 chisel 反向隧道（见对应 skill），中心只连 nodes.toml 里登记的回环地址；中心 `?node=<name>` 由服务端代带 Bearer token 拉远端只读端点（status/sessions/messages/usage/cron/memory/subagents/profiles/logs/skills/tools，参数透传），远端写操作恒 403、SSE 仅本地、节点不可达 502。
+- **多跳**：`?node=b:c`（最多 3 跳，重复名/非法名 400）→ A 拉 b，b 再拉自己认识的 c；每个节点只需登记邻居，不用全量。
+- **`/api/nodes?tree=1`**：BFS 展开邻居的邻居（靠 cluster_token，2s/跳，失败跳过），UI 节点下拉直接列多跳节点（`c（经 b）`）。
+- 跨机连通走 SSH 端口转发或 chisel 反向隧道（复用 443）；写操作任何跨节点路径恒 403；SSE 仅本地；不可达 502、远端 401 透传。
 
 ## 工具协议（子进程 JSONL）
 

@@ -360,7 +360,7 @@
     nodesInit = true;
     let d;
     try {
-      d = await api("/api/nodes");
+      d = await api("/api/nodes?tree=1"); // 多跳展开（有 cluster_token 时）
     } catch (e) {
       return;
     }
@@ -368,11 +368,15 @@
     if (list.length <= 1) return; // 没配远端节点不显示选择器
     const sel = $("node-sel");
     sel.innerHTML = list
-      .map((n) => `<option value="${esc(n.name)}"${n.local ? " selected" : ""}>${esc(n.local ? "本机" : n.name)}</option>`)
+      .map((n) => {
+        if (n.local) return `<option value="" selected>本机</option>`;
+        const label = n.chain && n.chain.includes(":") ? `${n.name}（经 ${n.chain.split(":").slice(0, -1).join("→")}）` : n.name;
+        return `<option value="${esc(n.chain || n.name)}">${esc(label)}</option>`;
+      })
       .join("");
     sel.classList.remove("hidden");
     sel.addEventListener("change", () => {
-      CUR_NODE = sel.value === "local" ? "" : sel.value;
+      CUR_NODE = sel.value;
       CUR_PROFILE = "";
       $("profile-sel").classList.add("hidden");
       loadedTabs = {}; // 换节点后所有标签重新拉

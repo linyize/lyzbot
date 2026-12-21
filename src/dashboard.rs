@@ -55,6 +55,17 @@ pub struct Ctx {
     pub all: bool,
     /// 联机只读节点（空 = 不联机）
     pub nodes: Vec<Node>,
+    /// 集群只读 token（nodes.toml 顶层 cluster_token）：任一节点用它可只读访问本节点；不能写
+    pub cluster_token: Option<String>,
+    /// 是否提供 Web UI（dashboard=true；`lyzbot serve` 服务端角色=false，只回 /api/*）
+    pub ui: bool,
+}
+
+/// nodes.toml 整体：顶层 cluster_token + [[nodes]] 列表
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodesConfig {
+    pub cluster_token: Option<String>,
+    pub nodes: Vec<Node>,
 }
 
 /// 读/建 dashboard token：<data_dir>/dashboard_token（0600），32 位 hex
@@ -82,19 +93,20 @@ fn load_or_create_token(data_dir: &Path) -> Result<String> {
     Ok(t)
 }
 
-/// `lyzbot dashboard` 入口
-pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>) -> Result<()> {
+/// `lyzbot dashboard` / `lyzbot serve` 入口
+/// ui=true 时同时提供 Web UI（客户端+服务端一体）；ui=false 时只回 /api/*（纯服务端角色）
+pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>, ui: bool) -> Result<()> {
     let data_dir = crate::config::data_dir();
     let token = load_or_create_token(&data_dir)?;
     let base = crate::config::home_dir_default();
-    let nodes = match nodes_path.filter(|p| !p.is_empty()) {
+    let cfg = match nodes_path.filter(|p| !p.is_empty()) {
         Some(p) => load_nodes(Path::new(p)).map_err(|e| anyhow::anyhow!(e))?,
         None => {
             let def = data_dir.join(NODES_FILE);
             if def.exists() {
                 load_nodes(&def).map_err(|e| anyhow::anyhow!(e))?
             } else {
-                Vec::new()
+                NodesConfig::default()
             }
         }
     };
@@ -104,12 +116,18 @@ pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>) -
         token,
         write,
         all,
-        nodes,
+        nodes: cfg.nodes,
+        cluster_token: cfg.cluster_token,
+        ui,
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
-    println!("dashboard: http://{bind}/?t={}", ctx.token);
+    if ctx.ui {
+        println!("dashboard: http://{bind}/?t={}", ctx.token);
+    } else {
+        println!("serve（只读 Node API，无 UI）: http://{bind}/api/status  （Bearer {} 或集群 token）", ctx.token);
+    }
     println!(
-        "（{}；{}；{}；token 在 <data_dir>/dashboard_token）",
+        "（{}；{}；{}；{}；token 在 <data_dir>/dashboard_token）",
         if write { "读写模式 --allow-write" } else { "只读模式（加 --allow-write 开 pause/resume/cron/memory 写操作）" },
         if all { "多 profile --all" } else { "仅当前 profile" },
         if ctx.nodes.is_empty() {
@@ -120,7 +138,8 @@ pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>) -
                 ctx.nodes.len(),
                 ctx.nodes.iter().map(|n| format!("{}={}", n.name, n.url)).collect::<Vec<_>>().join(", ")
             )
-        }
+        },
+        if ctx.cluster_token.is_some() { "集群 token 已启用（只读互认）" } else { "无 cluster_token" }
     );
     if !is_loopback(bind) {
         println!("⚠️ 绑定的是非回环地址：请自行加防火墙/反代 TLS，token 会经明文传输");
@@ -218,9 +237,26 @@ fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
     Some((host, port, prefix))
 }
 
-/// 解析 nodes.toml 内容：[[nodes]] name/url/token（或 token_file，相对 nodes.toml 所在目录）
-fn parse_nodes(text: &str, dir: &Path) -> Result<Vec<Node>, String> {
+/// 解析 nodes.toml：顶层 cluster_token（可选）+ [[nodes]] name/url/token（或 token_file，相对 nodes.toml 所在目录）
+fn parse_nodes(text: &str, dir: &Path) -> Result<NodesConfig, String> {
     let v: toml::Value = toml::from_str(text).map_err(|e| format!("nodes.toml 解析失败: {e}"))?;
+    let read_file_tok = |name: &str, p: &str| -> Result<String, String> {
+        let p = if Path::new(p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
+        std::fs::read_to_string(&p)
+            .map_err(|e| format!("{name} 读 token_file 失败 ({}): {e}", p.display()))
+            .map(|s| s.trim().to_string())
+    };
+    let mut cluster_token: Option<String> = None;
+    if let Some(ct) = v.get("cluster_token").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cluster_token = Some(ct);
+    } else if let Some(p) = v.get("cluster_token_file").and_then(|x| x.as_str()) {
+        cluster_token = Some(read_file_tok("cluster_token", p)?);
+    }
+    if let Some(ct) = &cluster_token {
+        if ct.len() < 16 {
+            return Err(format!("cluster_token 太短（需 >=16 字符）: {} 字符", ct.len()));
+        }
+    }
     let arr = v.get("nodes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
     let mut out: Vec<Node> = Vec::new();
     for (i, it) in arr.iter().enumerate() {
@@ -244,11 +280,7 @@ fn parse_nodes(text: &str, dir: &Path) -> Result<Vec<Node>, String> {
         let mut token = it.get("token").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
         if token.is_empty() {
             if let Some(p) = it.get("token_file").and_then(|x| x.as_str()) {
-                let p = if Path::new(p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
-                token = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("节点 {name} 读 token_file 失败 ({}): {e}", p.display()))?
-                    .trim()
-                    .to_string();
+                token = read_file_tok(&format!("节点 {name}"), p)?;
             }
         }
         if token.len() < 16 {
@@ -256,10 +288,10 @@ fn parse_nodes(text: &str, dir: &Path) -> Result<Vec<Node>, String> {
         }
         out.push(Node { name, url, token });
     }
-    Ok(out)
+    Ok(NodesConfig { cluster_token, nodes: out })
 }
 
-fn load_nodes(path: &Path) -> Result<Vec<Node>, String> {
+fn load_nodes(path: &Path) -> Result<NodesConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
     parse_nodes(&text, path.parent().unwrap_or(Path::new(".")))
 }
@@ -275,7 +307,7 @@ fn q_encode(s: &str) -> String {
     out
 }
 
-async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str) -> Result<(u16, String, String), String> {
+async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str, wait_secs: u64) -> Result<(u16, String, String), String> {
     let fut = async {
         let mut s = TcpStream::connect((host, port)).await.map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
         let req = format!(
@@ -301,14 +333,33 @@ async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str) -> R
             .unwrap_or_else(|| "application/json; charset=utf-8".to_string());
         Ok((code, ctype, body.to_string()))
     };
-    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+    match tokio::time::timeout(Duration::from_secs(wait_secs), fut).await {
         Ok(r) => r,
-        Err(_) => Err("超时（5s）".to_string()),
+        Err(_) => Err(format!("超时（{wait_secs}s）")),
     }
 }
 
-/// 联机只读代理：只放行固定只读 GET 端点（白名单），参数透传（去掉 t/node），远端 token 由服务端带上
-async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, name: &str) -> Resp {
+/// 最多几跳（node=a:b:c）
+const MAX_HOPS: usize = 3;
+
+/// 联机只读代理：chain = "a" 或 "a:b"（多跳）；只放行只读 GET 白名单端点，
+/// 参数透传（去掉 t/node，剩余跳数以 node=<rest> 加回），远端 token 由服务端带上
+async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) -> Resp {
+    let hops: Vec<&str> = chain.split(':').collect();
+    if hops.is_empty() || hops.len() > MAX_HOPS {
+        return Resp::err(400, &format!("节点链最多 {MAX_HOPS} 跳: {chain}"));
+    }
+    for h in &hops {
+        if !valid_node_name(h) {
+            return Resp::err(400, &format!("节点名非法: {h}"));
+        }
+    }
+    for i in 0..hops.len() {
+        if hops[i + 1..].contains(&hops[i]) {
+            return Resp::err(400, &format!("节点链有环: {chain}"));
+        }
+    }
+    let name = hops[0];
     let Some(node) = ctx.nodes.iter().find(|n| n.name == name) else {
         return Resp::err(404, &format!("未知节点: {name}（请在 nodes.toml 里登记）"));
     };
@@ -331,14 +382,17 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, name: &str) -
     let Some((host, port, prefix)) = parse_http_url(&node.url) else {
         return Resp::err(500, &format!("节点 {} 的 url 非法", node.name));
     };
-    let qs: String = q
+    let mut parts: Vec<String> = q
         .iter()
         .filter(|(k, _)| k != "t" && k != "node")
         .map(|(k, v)| format!("{}={}", q_encode(k), q_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+        .collect();
+    if hops.len() > 1 {
+        parts.push(format!("node={}", q_encode(&hops[1..].join(":"))));
+    }
+    let qs = parts.join("&");
     let target = format!("{prefix}{path}{}", if qs.is_empty() { String::new() } else { format!("?{qs}") });
-    match node_get(&host, port, &target, &node.token).await {
+    match node_get(&host, port, &target, &node.token, 5).await {
         Ok((code, ctype, body)) => Resp::text(code, &ctype, body),
         Err(e) => Resp::err(502, &format!("节点 {} 不可达: {e}", node.name)),
     }
@@ -559,21 +613,28 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
     let (path, q) = split_target(&target);
 
-    // 鉴权（所有方法）
+    // 鉴权（所有方法）：本机 dashboard_token，或集群只读 token（cluster_token）
     let (tok, via_query) = extract_tokens(&q, hget("cookie"), hget("authorization"));
-    let authed = tok.as_deref().map(|t| ct_eq(t, &ctx.token)).unwrap_or(false);
-    if !authed {
+    let own_ok = tok.as_deref().map(|t| ct_eq(t, &ctx.token)).unwrap_or(false);
+    let cluster_ok = ctx
+        .cluster_token
+        .as_deref()
+        .map(|c| tok.as_deref().map(|t| ct_eq(t, c)).unwrap_or(false))
+        .unwrap_or(false);
+    if !own_ok && !cluster_ok {
         let r = Resp::text(
             401,
             "text/plain; charset=utf-8",
-            "401 需要 token：访问 /?t=<dashboard_token>（见 <data_dir>/dashboard_token），或带 Authorization: Bearer\n",
+            "401 需要 token：访问 /?t=<dashboard_token>（见 <data_dir>/dashboard_token），或带 Authorization: Bearer <token>",
         );
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
 
     let mut resp = if method == "POST" {
-        if query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false) {
+        if !own_ok {
+            Resp::err(403, "集群 token 只读：写操作需要本机 dashboard_token")
+        } else if query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false) {
             Resp::err(403, "只读联机：远端节点暂不支持写操作")
         } else if !ctx.write {
             Resp::err(403, "只读模式：启动时加 --allow-write 才能写操作")
@@ -604,6 +665,8 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         return;
     } else if let Some(n) = query_get(&q, "node").filter(|n| !n.is_empty() && *n != "local") {
         proxy_node(&path, &q, &ctx, n).await
+    } else if path == "/api/nodes" {
+        api_nodes(&q, &ctx).await
     } else {
         route(&path, &q, &ctx)
     };
@@ -620,9 +683,9 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
 
 fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
     match path {
-        "/" | "/index.html" => Resp::text(200, "text/html; charset=utf-8", INDEX_HTML),
-        "/app.css" => Resp::text(200, "text/css; charset=utf-8", APP_CSS),
-        "/app.js" => Resp::text(200, "text/javascript; charset=utf-8", APP_JS),
+        "/" | "/index.html" if ctx.ui => Resp::text(200, "text/html; charset=utf-8", INDEX_HTML),
+        "/app.css" if ctx.ui => Resp::text(200, "text/css; charset=utf-8", APP_CSS),
+        "/app.js" if ctx.ui => Resp::text(200, "text/javascript; charset=utf-8", APP_JS),
         "/api/status" => api_status(ctx, q),
         "/api/sessions" => api_sessions(ctx, q),
         "/api/usage" => api_usage(ctx, q),
@@ -630,7 +693,6 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/memory" => api_memory(ctx, q),
         "/api/subagents" => api_subagents(ctx, q),
         "/api/profiles" => api_profiles(ctx),
-        "/api/nodes" => api_nodes(ctx),
         "/api/logs" => api_logs(q),
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
@@ -773,12 +835,55 @@ fn api_profiles(ctx: &Ctx) -> Resp {
     }))
 }
 
-fn api_nodes(ctx: &Ctx) -> Resp {
-    let mut nodes = vec![json!({"name": "local", "local": true, "url": ""})];
+/// 节点清单：local + 配置的直连节点；`?tree=1` 时 BFS 展开各节点的 peers（多跳，最多 MAX_HOPS 跳），
+/// 展开用各节点自己在 /api/nodes 里报的 url + 集群 token（没有 cluster_token 就只列直连）
+async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
+    let tree = query_get(q, "tree").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let mut out = vec![json!({"name": "local", "local": true, "url": "", "chain": ""})];
+    let mut seen: Vec<String> = Vec::new();
     for n in &ctx.nodes {
-        nodes.push(json!({"name": n.name, "local": false, "url": n.url}));
+        seen.push(n.name.clone());
+        out.push(json!({"name": n.name, "local": false, "url": n.url, "chain": n.name}));
     }
-    Resp::json(&json!({"nodes": nodes}))
+    if tree {
+        if let Some(ct) = ctx.cluster_token.clone() {
+            // 待展开队列：(chain, url)；每项最多 2s，失败只跳过展开
+            let mut frontier: Vec<(String, String)> = ctx.nodes.iter().map(|n| (n.name.clone(), n.url.clone())).collect();
+            while !frontier.is_empty() {
+                let mut next: Vec<(String, String)> = Vec::new();
+                for (chain, url) in frontier {
+                    let hops = chain.split(':').count();
+                    if hops >= MAX_HOPS {
+                        continue;
+                    }
+                    let Some((host, port, prefix)) = parse_http_url(&url) else { continue };
+                    let Ok((code, _, body)) = node_get(&host, port, &format!("{prefix}/api/nodes"), &ct, 2).await else {
+                        continue;
+                    };
+                    if code != 200 {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+                    for ent in v["nodes"].as_array().cloned().unwrap_or_default() {
+                        if ent["local"].as_bool().unwrap_or(false) {
+                            continue;
+                        }
+                        let Some(name) = ent["name"].as_str() else { continue };
+                        if !valid_node_name(name) || seen.iter().any(|s| s == name) {
+                            continue;
+                        }
+                        let Some(curl) = ent["url"].as_str() else { continue };
+                        seen.push(name.to_string());
+                        let c = format!("{chain}:{name}");
+                        out.push(json!({"name": name, "local": false, "url": curl, "chain": c}));
+                        next.push((c, curl.to_string()));
+                    }
+                }
+                frontier = next;
+            }
+        }
+    }
+    Resp::json(&json!({"nodes": out, "cluster": ctx.cluster_token.is_some()}))
 }
 
 fn api_sessions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
@@ -1177,11 +1282,37 @@ mod tests {
     use super::*;
 
     fn mk_ctx(base: PathBuf, token: &str, write: bool, all: bool) -> Ctx {
-        Ctx { base, current: String::new(), token: token.to_string(), write, all, nodes: Vec::new() }
+        Ctx {
+            base,
+            current: String::new(),
+            token: token.to_string(),
+            write,
+            all,
+            nodes: Vec::new(),
+            cluster_token: None,
+            ui: true,
+        }
     }
 
     fn mk_ctx_cur(base: PathBuf, token: &str, write: bool, all: bool, current: &str) -> Ctx {
-        Ctx { base, current: current.to_string(), token: token.to_string(), write, all, nodes: Vec::new() }
+        Ctx {
+            base,
+            current: current.to_string(),
+            token: token.to_string(),
+            write,
+            all,
+            nodes: Vec::new(),
+            cluster_token: None,
+            ui: true,
+        }
+    }
+
+    /// 带 cluster_token + 节点列表的 ctx
+    fn mk_ctx_nodes(base: PathBuf, token: &str, cluster: Option<&str>, nodes: Vec<Node>) -> Ctx {
+        let mut c = mk_ctx(base, token, false, false);
+        c.nodes = nodes;
+        c.cluster_token = cluster.map(|s| s.to_string());
+        c
     }
 
     #[test]
@@ -1879,12 +2010,26 @@ name = "spark"
 url = "http://127.0.0.1:8789"
 token_file = "tok.txt"
 "#;
-        let nodes = parse_nodes(text, &dir).unwrap();
+        let cfg = parse_nodes(text, &dir).unwrap();
+        let nodes = &cfg.nodes;
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].name, "strix");
         assert_eq!(nodes[0].url, "http://127.0.0.1:8788"); // 去尾 /
         assert_eq!(nodes[0].token, "abcdef0123456789");
         assert_eq!(nodes[1].token, "0123456789abcdef"); // token_file 相对 nodes.toml 目录
+        assert!(cfg.cluster_token.is_none());
+        // 集群 token（内联 / token_file / 太短）
+        let cf = parse_nodes(
+            "cluster_token = \"0123456789abcdef\"\n[[nodes]]\nname='a'\nurl='http://x:1'\ntoken='0123456789abcdef'",
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(cf.cluster_token.as_deref(), Some("0123456789abcdef"));
+        assert!(parse_nodes("cluster_token = \"short\"", &dir).is_err());
+        std::fs::write(dir.join("ct.txt"), "clustercluster123456\n").unwrap();
+        let c3 = parse_nodes("cluster_token_file = 'ct.txt'", &dir).unwrap();
+        assert_eq!(c3.cluster_token.as_deref(), Some("clustercluster123456"));
+        assert!(c3.nodes.is_empty());
         // 各种非法配置
         let bad = |t: &str| parse_nodes(t, &dir).is_err();
         assert!(bad("[[nodes]]\nname='local'\nurl='http://x:1'\ntoken='0123456789abcdef'"));
@@ -1893,7 +2038,7 @@ token_file = "tok.txt"
         assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken='short'"));
         assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken='0123456789abcdef'\n[[nodes]]\nname='a'\nurl='http://y:1'\ntoken='0123456789abcdef'"));
         assert!(bad("[[nodes]]\nname='a'\nurl='http://x:1'\ntoken_file='nope.txt'"));
-        assert!(parse_nodes("", &dir).unwrap().is_empty());
+        assert!(parse_nodes("", &dir).unwrap().nodes.is_empty());
         // url 解析
         assert_eq!(parse_http_url("http://127.0.0.1:8788").unwrap(), ("127.0.0.1".to_string(), 8788, String::new()));
         assert_eq!(parse_http_url("http://10.0.0.2").unwrap(), ("10.0.0.2".to_string(), 80, String::new()));
@@ -2061,5 +2206,203 @@ token_file = "tok.txt"
         let _ = std::fs::remove_dir_all(&base2);
         let _ = std::fs::remove_dir_all(&rbase);
         let _ = std::fs::remove_dir_all(&rbase2);
+    }
+
+    // ---------------- P3+: 角色拆分（serve）/ 集群 token / 多跳 / tree 聚合 ----------------
+
+    #[tokio::test]
+    async fn cluster_token_is_readonly() {
+        let base = mk_base("cluster");
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','hi','local',1,'')", []).unwrap();
+        }
+        // write=true：本机 token 能写，集群 token 只能读
+        let mut ctx = mk_ctx(base.clone(), "tok-own-123456", true, false);
+        ctx.cluster_token = Some("cluster-secret-123456".to_string());
+        let addr = start_server(ctx).await;
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // 读：集群 token / 本机 token / 错的
+        let (c, b) = http_req(addr, "GET", "/api/status", "Authorization: Bearer cluster-secret-123456\r\n", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["messages"], 2);
+        let (c, _) = http_req(addr, "GET", "/api/status", "Authorization: Bearer tok-own-123456\r\n", "").await;
+        assert_eq!(c, 200);
+        let (c, _) = http_req(addr, "GET", "/api/status", "Authorization: Bearer wrong-000000000000\r\n", "").await;
+        assert_eq!(c, 401);
+
+        // 写（集群 token + CSRF + write=true）→ 403 且不落盘
+        let (c, b) = http_req(addr, "POST", "/api/pause", &format!("Authorization: Bearer cluster-secret-123456\r\n{csrf}"), "{}").await;
+        assert_eq!(c, 403, "body={b}");
+        assert!(b.contains("集群"), "body={b}");
+        assert!(!base.join("PAUSED").exists());
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/cron/1/toggle",
+            &format!("Authorization: Bearer cluster-secret-123456\r\n{csrf}"),
+            r#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(c, 403);
+        let rc = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+        assert_eq!(rc.query_row::<i64, _, _>("SELECT enabled FROM cron WHERE id=1", [], |r| r.get(0)).unwrap(), 1);
+
+        // 本机 token 照常能写
+        let (c, _) = http_req(addr, "POST", "/api/pause", &format!("Authorization: Bearer tok-own-123456\r\n{csrf}"), "{}").await;
+        assert_eq!(c, 200);
+        assert!(base.join("PAUSED").exists());
+
+        // 没配 cluster_token 时，随便一个别串不能被当集群 token 放行
+        let base2 = mk_base("cluster2");
+        let addr2 = start_server(mk_ctx(base2.clone(), "tok-own2-123456", false, false)).await;
+        let (c, _) = http_req(addr2, "GET", "/api/status", "Authorization: Bearer cluster-secret-123456\r\n", "").await;
+        assert_eq!(c, 401);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    /// 三节点链：A(origin) → b(middle) → c(leaf)；多跳 node=b 与 node=b:c 的语义 + tree 聚合
+    #[tokio::test]
+    async fn multi_hop_chain_and_tree_aggregation() {
+        const CL: &str = "cluster-secret-123456";
+        // C: 叶子，model=m3
+        let cbase = mk_base("hop-c");
+        std::fs::write(cbase.join("config.toml"), "[model]\nmodel='m3'\napi_base='https://z/v1'\n\n[qq]\napp_id='a'\n").unwrap();
+        let caddr = start_server(mk_ctx_nodes(cbase.clone(), "tok-c-123456", Some(CL), vec![])).await;
+        // B: 中间，model=m2，认识 c
+        let bbase = mk_base("hop-b");
+        std::fs::write(bbase.join("config.toml"), "[model]\nmodel='m2'\napi_base='https://y/v1'\n\n[qq]\napp_id='b'\n").unwrap();
+        let baddr = start_server(mk_ctx_nodes(
+            bbase.clone(),
+            "tok-b-123456",
+            Some(CL),
+            vec![Node { name: "c".into(), url: format!("http://{caddr}"), token: "tok-c-123456".into() }],
+        ))
+        .await;
+        // A: 原点，认识 b
+        let abase = mk_base("hop-a");
+        let addr = start_server(mk_ctx_nodes(
+            abase.clone(),
+            "tok-a-123456",
+            Some(CL),
+            vec![Node { name: "b".into(), url: format!("http://{baddr}"), token: "tok-b-123456".into() }],
+        ))
+        .await;
+        let tok = "t=tok-a-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // 1 跳：b
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b"), "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["model"], "m2");
+
+        // 2 跳：b:c → 拿到 C 的 m3
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b:c"), "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["model"], "m3");
+        assert_eq!(v["messages"], 2);
+
+        // 多跳下参数也透传（messages 用 limit/offset；cron 在 C 上）
+        let (c, b) = http_req(addr, "GET", &format!("/api/sessions/qq%3Ac2c%3Atest/messages?{tok}&node=b:c&limit=1"), "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["messages"].as_array().unwrap().len(), 1);
+
+        // 非法链：重复名（环）/ 太多跳 / 非法名 / 未知后继
+        let (c, _) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b:b"), "", "").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b:c:d:e"), "", "").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b:..%2Fx"), "", "").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "GET", &format!("/api/status?{tok}&node=b:zzz"), "", "").await;
+        assert_eq!(c, 404); // B 说未知节点
+
+        // 多跳 POST 仍 403
+        let (c, _) = http_req(addr, "POST", &format!("/api/pause?{tok}&node=b:c"), csrf, "{}").await;
+        assert_eq!(c, 403);
+        assert!(!cbase.join("PAUSED").exists());
+
+        // /api/nodes：不带 tree 只列直连；tree=1 递归展开（需要 cluster_token）
+        let (c, b) = http_req(addr, "GET", &format!("/api/nodes?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 2); // local + b
+        assert_eq!(v["cluster"], true);
+
+        let (c, b) = http_req(addr, "GET", &format!("/api/nodes?{tok}&tree=1"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let arr = v["nodes"].as_array().unwrap();
+        assert_eq!(arr.len(), 3, "body={b}");
+        assert_eq!(arr[0]["local"], true);
+        assert_eq!(arr[1]["name"], "b");
+        assert_eq!(arr[1]["chain"], "b");
+        assert_eq!(arr[2]["name"], "c");
+        assert_eq!(arr[2]["chain"], "b:c");
+        assert_eq!(arr[2]["local"], false);
+
+        // 树展开依赖集群 token：没有 cluster_token 的节点 tree=1 只有直连
+        let abase2 = mk_base("hop-a2");
+        let addr2 = start_server(mk_ctx_nodes(
+            abase2.clone(),
+            "tok-a2-123456",
+            None,
+            vec![Node { name: "b".into(), url: format!("http://{baddr}"), token: "tok-b-123456".into() }],
+        ))
+        .await;
+        let (c, b) = http_req(addr2, "GET", "/api/nodes?t=tok-a2-123456&tree=1", "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 2, "body={b}");
+        assert_eq!(v["cluster"], false);
+
+        // 被查看节点的集群 token 若不一致，展开拿不到（B 拒绝 A 的 cluster token → 401 → 跳过）
+        let abase3 = mk_base("hop-a3");
+        let addr3 = start_server(mk_ctx_nodes(
+            abase3.clone(),
+            "tok-a3-123456",
+            Some("different-secret-000"),
+            vec![Node { name: "b".into(), url: format!("http://{baddr}"), token: "tok-b-123456".into() }],
+        ))
+        .await;
+        let (c, b) = http_req(addr3, "GET", "/api/nodes?t=tok-a3-123456&tree=1", "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 2, "body={b}");
+
+        for d in [&abase, &abase2, &abase3, &bbase, &cbase] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_role_has_no_ui() {
+        let base = mk_base("serve");
+        let mut ctx = mk_ctx(base.clone(), "tok-serve-123456", false, false);
+        ctx.ui = false;
+        let addr = start_server(ctx).await;
+        let tok = "t=tok-serve-123456";
+        // UI 资源 404
+        for p in ["/", "/index.html", "/app.js", "/app.css"] {
+            let (c, _) = http_req(addr, "GET", &format!("{p}?{tok}"), "", "").await;
+            assert_eq!(c, 404, "{p}");
+        }
+        // API 正常
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["messages"], 2);
+        let (c, _) = http_req(addr, "GET", &format!("/api/nodes?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        // 默认（ui=true）时 UI 资源 200
+        let base2 = mk_base("serve-ui");
+        let addr2 = start_server(mk_ctx(base2.clone(), "tok-serve2-123456", false, false)).await;
+        let (c, _) = http_req(addr2, "GET", "/?t=tok-serve2-123456", "", "").await;
+        assert_eq!(c, 200);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 }

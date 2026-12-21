@@ -172,6 +172,19 @@ enum Cmd {
         #[arg(long, default_value = "")]
         nodes: String,
     },
+    /// 只读节点 API（服务端角色，无 Web UI）：dashboards/其它节点经 HTTP 拉取本机只读数据；
+    /// 每个 lyzbot 可同时当服务端（serve 或 dashboard）和客户端（dashboard 带 nodes.toml）
+    Serve {
+        /// 监听地址（默认仅本机 127.0.0.1:8787）
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// 列出并可查看全部 profile（默认只看当前）
+        #[arg(long)]
+        all: bool,
+        /// 联机节点注册表（默认读 <data_dir>/nodes.toml；顶层 cluster_token 为集群只读共享 token）
+        #[arg(long, default_value = "")]
+        nodes: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -683,7 +696,24 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             }
         }
         Cmd::Dashboard { bind, allow_write, all, nodes } => {
-            dashboard::run(&bind, allow_write, all, if nodes.is_empty() { None } else { Some(nodes.as_str()) }).await?;
+            dashboard::run(
+                &bind,
+                allow_write,
+                all,
+                if nodes.is_empty() { None } else { Some(nodes.as_str()) },
+                true,
+            )
+            .await?;
+        }
+        Cmd::Serve { bind, all, nodes } => {
+            dashboard::run(
+                &bind,
+                false,
+                all,
+                if nodes.is_empty() { None } else { Some(nodes.as_str()) },
+                false,
+            )
+            .await?;
         }
         Cmd::Pause { reason } => {
             let p = config::pause(&reason)?;
