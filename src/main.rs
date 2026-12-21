@@ -8,6 +8,7 @@ mod channel;
 mod compact;
 mod config;
 mod cron;
+mod dashboard;
 mod exec;
 mod mcp;
 mod memory;
@@ -153,6 +154,12 @@ enum Cmd {
     Resume,
     /// 状态一览：配置 / 模型 / 通道 / 会话与 cron 计数 / 工具技能 / 常驻服务 / 是否暂停
     Status,
+    /// 只读 Web 控制台（P0）：概览/会话/用量/Cron/记忆/日志；首次启动生成 <data_dir>/dashboard_token
+    Dashboard {
+        /// 监听地址（默认仅本机 127.0.0.1:8787）
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -662,6 +669,9 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     println!("{}", if store.approve_allow_remove(&tool)? { "已移除（下次会重新弹审批）" } else { "白名单里没有该工具" });
                 }
             }
+        }
+        Cmd::Dashboard { bind } => {
+            dashboard::run(&bind).await?;
         }
         Cmd::Pause { reason } => {
             let p = config::pause(&reason)?;

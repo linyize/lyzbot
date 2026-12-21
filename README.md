@@ -71,6 +71,7 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
 | `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
+| `dashboard [--bind 127.0.0.1:8787]` | 只读 Web 控制台（P0，零依赖内嵌 HTTP+SSE）：概览/会话/用量/Cron/记忆/日志；token 在 `<data_dir>/dashboard_token` |
 
 ## 工具协议（子进程 JSONL）
 

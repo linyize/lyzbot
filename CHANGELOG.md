@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **`lyzbot dashboard`（P0 只读 Web 控制台）**：零依赖（tokio TcpListener + 手写 HTTP/1.1 GET + SSE，不引 axum），数据用 `SQLITE_OPEN_READ_ONLY` 打开；内嵌单页（`web/index.html`+`app.css`+`app.js`，CSP `default-src 'self'`，无 CDN）
+  - 端点：`/api/status`、`/api/sessions`(+`/<key>/messages`)、`/api/usage`、`/api/cron`、`/api/memory`、`/api/logs?unit=<qq|wecom|weixin>`（白名单）、`/api/skills`、`/api/tools`、`/api/events`(SSE 新消息/子代理)
+  - 鉴权：`<data_dir>/dashboard_token`（0600 自动生成，32 hex）；`?t=` 换 HttpOnly+SameSite=Strict cookie，或 `Authorization: Bearer`；默认只绑 127.0.0.1
+  - 只读：仅 GET/HEAD（其余 405），全部参数化只读 SQL，不执行任意命令、不改配置
 - **服务器运维三件套**：
   - `ssh_exec` 工具模板（`tools/ssh_exec.py` + `.json`，`needs_approval=true`）：只在 `~/.lyzbot/machines.json` 登记过的机器 id 上执行命令，未登记一律拒绝（= Hermes 的 machines allow/deny 门控）；带 `timeout`/`cwd`、退出码与耗时
   - `scripts/server_check.py`（对登记机器做只读巡检：uptime/disk/mem/failed units）与 `scripts/backup.py`（打包 `~/.lyzbot` 关键数据到 `backups/`，自动保留最近 8 份）
