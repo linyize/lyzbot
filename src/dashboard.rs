@@ -57,8 +57,18 @@ pub struct Ctx {
     pub nodes: Vec<Node>,
     /// 集群只读 token（nodes.toml 顶层 cluster_token）：任一节点用它可只读访问本节点；不能写
     pub cluster_token: Option<String>,
+    /// 集群 token 是否也能读敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）
+    /// 默认 false：集群 token 只覆盖元数据（status/sessions 列表/usage/cron/subagents/profiles/skills/tools/nodes）
+    pub cluster_share_content: bool,
     /// 是否提供 Web UI（dashboard=true；`lyzbot serve` 服务端角色=false，只回 /api/*）
     pub ui: bool,
+}
+
+/// 集群 token 默认不覆盖的敏感端点（内容级数据）
+pub fn cluster_sensitive_path(path: &str) -> bool {
+    path == "/api/memory"
+        || path == "/api/logs"
+        || (path.starts_with("/api/sessions/") && path.ends_with("/messages"))
 }
 
 /// nodes.toml 整体：顶层 cluster_token + [[nodes]] 列表
@@ -95,7 +105,24 @@ fn load_or_create_token(data_dir: &Path) -> Result<String> {
 
 /// `lyzbot dashboard` / `lyzbot serve` 入口
 /// ui=true 时同时提供 Web UI（客户端+服务端一体）；ui=false 时只回 /api/*（纯服务端角色）
-pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>, ui: bool) -> Result<()> {
+/// insecure_plain_http：默认拒绝绑定非回环地址（只有明文 HTTP）；显式加 --insecure-plain-http 才放行
+pub async fn run(
+    bind: &str,
+    write: bool,
+    all: bool,
+    nodes_path: Option<&str>,
+    ui: bool,
+    insecure_plain_http: bool,
+    cluster_share_content: bool,
+) -> Result<()> {
+    // 传输安全门禁：非回环绑定只有明文 HTTP，token 会明文过网 → 默认拒绝
+    if !is_loopback(bind) && !insecure_plain_http {
+        anyhow::bail!(
+            "拒绝绑定非回环地址 {bind}：dashboard/serve 只有明文 HTTP，token 与聊天内容会明文过网。\n\
+             建议改绑 127.0.0.1（默认）并用隧道访问（tailscale / WireGuard / ssh -L），\n\
+             或确认风险后加 --insecure-plain-http 显式放行"
+        );
+    }
     let data_dir = crate::config::data_dir();
     let token = load_or_create_token(&data_dir)?;
     let base = crate::config::home_dir_default();
@@ -118,6 +145,7 @@ pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>, u
         all,
         nodes: cfg.nodes,
         cluster_token: cfg.cluster_token,
+        cluster_share_content,
         ui,
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
@@ -142,7 +170,7 @@ pub async fn run(bind: &str, write: bool, all: bool, nodes_path: Option<&str>, u
         if ctx.cluster_token.is_some() { "集群 token 已启用（只读互认）" } else { "无 cluster_token" }
     );
     if !is_loopback(bind) {
-        println!("⚠️ 绑定的是非回环地址：请自行加防火墙/反代 TLS，token 会经明文传输");
+        println!("⚠️ 绑定的是非回环地址（已 --insecure-plain-http 放行）：明文 HTTP，请自行加隧道/防火墙/TLS 反代");
     }
     serve(listener, ctx).await
 }
@@ -292,6 +320,16 @@ fn parse_nodes(text: &str, dir: &Path) -> Result<NodesConfig, String> {
 }
 
 fn load_nodes(path: &Path) -> Result<NodesConfig, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::metadata(path) {
+            let mode = md.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                eprintln!("⚠️ {} 权限过宽（{:o}）：里面存着 token，建议 chmod 600", path.display(), mode);
+            }
+        }
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
     parse_nodes(&text, path.parent().unwrap_or(Path::new(".")))
 }
@@ -307,6 +345,9 @@ fn q_encode(s: &str) -> String {
     out
 }
 
+/// 联机代理读远端响应体的上限（防恶意/故障远端撑爆内存）
+const MAX_REMOTE_BODY: usize = 4 * 1024 * 1024;
+
 async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str, wait_secs: u64) -> Result<(u16, String, String), String> {
     let fut = async {
         let mut s = TcpStream::connect((host, port)).await.map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
@@ -315,7 +356,17 @@ async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str, wait
         );
         s.write_all(req.as_bytes()).await.map_err(|e| format!("发送失败: {e}"))?;
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).await.map_err(|e| format!("读取失败: {e}"))?;
+        loop {
+            let mut chunk = [0u8; 8192];
+            let n = s.read(&mut chunk).await.map_err(|e| format!("读取失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MAX_REMOTE_BODY {
+                return Err(format!("响应体超过上限 {}KB（远端异常？）", MAX_REMOTE_BODY / 1024));
+            }
+        }
         let txt = String::from_utf8_lossy(&buf).to_string();
         let (head, body) = txt.split_once("\r\n\r\n").ok_or_else(|| "响应格式异常".to_string())?;
         let code: u16 = head
@@ -630,6 +681,16 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
+    // 集群 token 只覆盖元数据端点：聊天正文/记忆/日志默认不共享（对端加 --cluster-share-content 才开放）
+    if cluster_ok && !own_ok && !ctx.cluster_share_content && cluster_sensitive_path(&path) {
+        let r = Resp::err(
+            403,
+            "集群 token 不覆盖敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）：\
+             对端启动时加 --cluster-share-content 才开放，或用本机 dashboard_token",
+        );
+        let _ = write_resp(&mut sock, &r, head_only).await;
+        return;
+    }
 
     let mut resp = if method == "POST" {
         if !own_ok {
@@ -847,6 +908,13 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
     }
     if tree {
         if let Some(ct) = ctx.cluster_token.clone() {
+            // 只向"本节点已登记节点的 host 集合"内展开：邻居上报的陌生地址不访问、也不发集群 token（防 SSRF/诱导外泄）
+            let known_hosts: Vec<String> = ctx
+                .nodes
+                .iter()
+                .filter_map(|n| parse_http_url(&n.url).map(|(h, _, _)| h.to_ascii_lowercase()))
+                .collect();
+            let host_ok = |h: &str| known_hosts.iter().any(|k| k == &h.to_ascii_lowercase());
             // 待展开队列：(chain, url)；每项最多 2s，失败只跳过展开
             let mut frontier: Vec<(String, String)> = ctx.nodes.iter().map(|n| (n.name.clone(), n.url.clone())).collect();
             while !frontier.is_empty() {
@@ -857,6 +925,9 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
                         continue;
                     }
                     let Some((host, port, prefix)) = parse_http_url(&url) else { continue };
+                    if !host_ok(&host) {
+                        continue;
+                    }
                     let Ok((code, _, body)) = node_get(&host, port, &format!("{prefix}/api/nodes"), &ct, 2).await else {
                         continue;
                     };
@@ -873,6 +944,10 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
                             continue;
                         }
                         let Some(curl) = ent["url"].as_str() else { continue };
+                        let Some((chost, _, _)) = parse_http_url(curl) else { continue };
+                        if !host_ok(&chost) {
+                            continue;
+                        }
                         seen.push(name.to_string());
                         let c = format!("{chain}:{name}");
                         out.push(json!({"name": name, "local": false, "url": curl, "chain": c}));
@@ -1290,6 +1365,7 @@ mod tests {
             all,
             nodes: Vec::new(),
             cluster_token: None,
+            cluster_share_content: false,
             ui: true,
         }
     }
@@ -1303,6 +1379,7 @@ mod tests {
             all,
             nodes: Vec::new(),
             cluster_token: None,
+            cluster_share_content: false,
             ui: true,
         }
     }
@@ -2436,5 +2513,123 @@ token_file = "tok.txt"
         assert_eq!(c, 200);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    /// 非回环绑定默认拒绝（需 --insecure-plain-http 显式放行）
+    #[tokio::test]
+    async fn non_loopback_bind_requires_insecure_flag() {
+        for b in ["0.0.0.0:8787", "192.168.1.10:8787", "[::]:8787"] {
+            let e = run(b, false, false, None, true, false, false).await.unwrap_err().to_string();
+            assert!(e.contains("insecure-plain-http"), "bind={b} err={e}");
+        }
+        for b in ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"] {
+            assert!(is_loopback(b), "{b}");
+        }
+        assert!(!is_loopback("192.168.1.10:8787"));
+        assert!(!is_loopback("0.0.0.0:8787"));
+    }
+
+    /// 集群 token 端点分级：默认只覆盖元数据，敏感端点（聊天正文/记忆/日志）403；--cluster-share-content 才开放
+    #[tokio::test]
+    async fn cluster_token_sensitive_endpoints() {
+        let base = mk_base("cluster-sensitive");
+        let mut ctx = mk_ctx(base.clone(), "tok-own-123456", false, false);
+        ctx.cluster_token = Some("cluster-secret-123456".to_string());
+        let addr = start_server(ctx).await;
+        let cl = "Authorization: Bearer cluster-secret-123456\r\n";
+        for p in ["/api/sessions/qq%3Ac2c%3Atest/messages", "/api/memory", "/api/logs?unit=qq"] {
+            let (c, b) = http_req(addr, "GET", p, cl, "").await;
+            assert_eq!(c, 403, "{p} body={b}");
+            assert!(b.contains("敏感端点"), "{p} body={b}");
+        }
+        // 元数据端点不受影响
+        for p in ["/api/status", "/api/sessions", "/api/usage", "/api/cron", "/api/skills", "/api/tools", "/api/nodes"] {
+            let (c, b) = http_req(addr, "GET", p, cl, "").await;
+            assert_eq!(c, 200, "{p} body={b}");
+        }
+        // 本机 token 不受影响
+        let (c, _) = http_req(addr, "GET", "/api/sessions/qq%3Ac2c%3Atest/messages", "Authorization: Bearer tok-own-123456\r\n", "").await;
+        assert_eq!(c, 200);
+
+        // 对端加 --cluster-share-content 后集群 token 可读敏感端点
+        let base2 = mk_base("cluster-share");
+        let mut ctx2 = mk_ctx(base2.clone(), "tok-own2-123456", false, false);
+        ctx2.cluster_token = Some("cluster-secret-123456".to_string());
+        ctx2.cluster_share_content = true;
+        let addr2 = start_server(ctx2).await;
+        let (c, b) = http_req(addr2, "GET", "/api/sessions/qq%3Ac2c%3Atest/messages", cl, "").await;
+        assert_eq!(c, 200, "body={b}");
+        let (c, _) = http_req(addr2, "GET", "/api/memory", cl, "").await;
+        assert_eq!(c, 200);
+        let (c, _) = http_req(addr2, "GET", "/api/logs?unit=qq", cl, "").await;
+        assert_eq!(c, 200);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    /// tree 展开只跟随"本节点已登记节点的 host 集合"，邻居上报的陌生地址不访问、不列入
+    #[tokio::test]
+    async fn tree_expansion_only_follows_known_hosts() {
+        const CL: &str = "cluster-secret-123456";
+        let cbase = mk_base("treehost-c");
+        let caddr = start_server(mk_ctx_nodes(cbase.clone(), "tok-c-123456", Some(CL), vec![])).await;
+        let bbase = mk_base("treehost-b");
+        let baddr = start_server(mk_ctx_nodes(
+            bbase.clone(),
+            "tok-b-123456",
+            Some(CL),
+            vec![
+                Node { name: "c".into(), url: format!("http://{caddr}"), token: "tok-c-123456".into() },
+                // 邻居上报的陌生 host：不应被访问/列入（防 SSRF + 防把集群 token 发给陌生地址）
+                Node { name: "evil".into(), url: "http://192.0.2.99:9".into(), token: "0123456789abcdef".into() },
+            ],
+        ))
+        .await;
+        let abase = mk_base("treehost-a");
+        let addr = start_server(mk_ctx_nodes(
+            abase.clone(),
+            "tok-a-123456",
+            Some(CL),
+            vec![Node { name: "b".into(), url: format!("http://{baddr}"), token: "tok-b-123456".into() }],
+        ))
+        .await;
+        let t0 = std::time::Instant::now();
+        let (c, b) = http_req(addr, "GET", "/api/nodes?t=tok-a-123456&tree=1", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<String> = v["nodes"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.contains(&"b".to_string()) && names.contains(&"c".to_string()), "body={b}");
+        assert!(!names.contains(&"evil".to_string()), "陌生 host 不应被列入: {b}");
+        // 也没有真的去连陌生地址（立马返回）
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+
+        for d in [&abase, &bbase, &cbase] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 代理读远端响应体有 4MB 上限：远端灌大响应会报错而不是撑爆内存
+    #[tokio::test]
+    async fn node_get_remote_body_is_capped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n").await;
+                let chunk = vec![b'x'; 65536];
+                for _ in 0..80 {
+                    if s.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let r = node_get("127.0.0.1", port, "/api/status", "tok-1234567890abcdef", 5).await;
+        assert!(r.is_err(), "应报错: {r:?}");
+        assert!(r.unwrap_err().contains("上限"), "错误应提到上限");
     }
 }

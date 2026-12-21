@@ -159,7 +159,7 @@ enum Cmd {
     /// --all 可查看其他 profile（P2，?profile= 参数）
     /// --nodes 联机只读看其它服务器（P3，nodes.toml 登记远端 dashboard，?node= 代理）
     Dashboard {
-        /// 监听地址（默认仅本机 127.0.0.1:8787）
+        /// 监听地址（默认仅本机 127.0.0.1:8787；非回环地址需 --insecure-plain-http 才放行）
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
         /// 开启写操作（pause/resume、cron 启停、记忆编辑）
@@ -171,11 +171,17 @@ enum Cmd {
         /// 联机节点注册表（默认读 <data_dir>/nodes.toml；给了路径必须存在且合法）
         #[arg(long, default_value = "")]
         nodes: String,
+        /// 明确接受明文 HTTP 的非回环绑定（默认拒绝非 127.0.0.1 监听，防 token 明文过网）
+        #[arg(long)]
+        insecure_plain_http: bool,
+        /// 允许集群 token 读取敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）；默认关闭（仅元数据）
+        #[arg(long)]
+        cluster_share_content: bool,
     },
     /// 只读节点 API（服务端角色，无 Web UI）：dashboards/其它节点经 HTTP 拉取本机只读数据；
     /// 每个 lyzbot 可同时当服务端（serve 或 dashboard）和客户端（dashboard 带 nodes.toml）
     Serve {
-        /// 监听地址（默认仅本机 127.0.0.1:8787）
+        /// 监听地址（默认仅本机 127.0.0.1:8787；非回环地址需 --insecure-plain-http 才放行）
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
         /// 列出并可查看全部 profile（默认只看当前）
@@ -184,6 +190,12 @@ enum Cmd {
         /// 联机节点注册表（默认读 <data_dir>/nodes.toml；顶层 cluster_token 为集群只读共享 token）
         #[arg(long, default_value = "")]
         nodes: String,
+        /// 明确接受明文 HTTP 的非回环绑定（默认拒绝非 127.0.0.1 监听，防 token 明文过网）
+        #[arg(long)]
+        insecure_plain_http: bool,
+        /// 允许集群 token 读取敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）；默认关闭（仅元数据）
+        #[arg(long)]
+        cluster_share_content: bool,
     },
 }
 
@@ -695,23 +707,27 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
-        Cmd::Dashboard { bind, allow_write, all, nodes } => {
+        Cmd::Dashboard { bind, allow_write, all, nodes, insecure_plain_http, cluster_share_content } => {
             dashboard::run(
                 &bind,
                 allow_write,
                 all,
                 if nodes.is_empty() { None } else { Some(nodes.as_str()) },
                 true,
+                insecure_plain_http,
+                cluster_share_content,
             )
             .await?;
         }
-        Cmd::Serve { bind, all, nodes } => {
+        Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content } => {
             dashboard::run(
                 &bind,
                 false,
                 all,
                 if nodes.is_empty() { None } else { Some(nodes.as_str()) },
                 false,
+                insecure_plain_http,
+                cluster_share_content,
             )
             .await?;
         }
