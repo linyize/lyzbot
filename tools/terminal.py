@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""terminal: 执行一条 shell 命令（Linux: bash -c；Windows: powershell -NoProfile -Command），返回合并输出；支持后台执行。
-args: {"command": "ls -l", "timeout": 30, "cwd": "~"(可选), "background": false(可选)}
+"""terminal: 执行一条 shell 命令，返回合并输出；支持后台执行。
+- Linux/macOS: 默认用登录 shell（$SHELL -lc，加载 .zprofile/.bash_profile 里的 PATH）；
+  args.login_shell=false 时退化为 -c（更快，不加载 profile）。
+- Windows: powershell -NoProfile -Command。
+args: {"command": "ls -l", "timeout": 30, "cwd": "~"(可选), "background": false(可选), "login_shell": true(可选)}
 - 前台：stdout+stderr 合并返回；超 8000 字符裁剪中段；非零退出码附在末尾。
-- 会话状态持久化（Linux）：每次前台调用结束时保存 cwd 与导出的环境变量到 <data_dir>/terminal_state.json，
+- 会话状态持久化（POSIX）：每次前台调用结束时保存 cwd 与导出的环境变量到 <data_dir>/terminal_state.json，
   下次调用沿用（cd/export 跨调用保留）。Windows 下不持久化状态（每次从 cwd/~ 开始）。
+- 环境快照（POSIX）：首次运行时跑一次 `$SHELL -lic` 抓用户登录环境（PATH 等）缓存到 shell_env.json（7 天），
+  解决 launchd/systemd 服务里 PATH 极简（python3 指到系统版而非 conda 等）的问题。
 - background=true：脱离会话后台跑，输出写 /tmp/lyzbot_bg/<id>.log（Windows: %TEMP%\\lyzbot_bg\\），
   立即返回 pid+日志路径；退出码在 <id>.rc（进程结束才出现）。
+- 超时：SIGTERM → 等 3s → SIGKILL（杀整个进程组，避免 bash -c 的子进程残留）。
 """
-import sys, json, subprocess, shlex, os, time, tempfile
+import sys, json, subprocess, shlex, os, time, tempfile, signal
 
 WIN = os.name == "nt"
 MAX = 8000
 BGDIR = os.path.join(tempfile.gettempdir(), "lyzbot_bg") if WIN else "/tmp/lyzbot_bg"
+_INTERNAL_ENV = ("LYZ_DUMP_TMP", "LYZ_SNAP_TMP")
 
 
 def state_path():
     """会话状态文件（cwd + 环境变量），跨调用保持；按 profile 隔离"""
     prof = os.environ.get("LYZBOT_PROFILE", "").strip()
-    base = os.path.expanduser("~/.lyzbot")
+    base = os.environ.get("LYZBOT_HOME", "").strip() or os.path.expanduser("~/.lyzbot")
     if prof and prof != "default":
         base = os.path.join(base, "profiles", prof)
     return os.path.join(base, "terminal_state.json")
@@ -32,18 +39,27 @@ def load_state():
 
 
 def save_state(tmp_path):
-    """解析 bash 退出时 dump 的 cwd\\0ENV=..\\0... 文件并落盘"""
+    """解析退出时 dump 的状态文件（JSON，或旧版 NUL 分隔格式）并落盘"""
     try:
         with open(tmp_path, "rb") as f:
             raw = f.read()
-        parts = raw.split(b"\0")
-        cwd_new = parts[0].decode("utf-8", "replace").strip()
-        env_new = {}
-        for rec in parts[1:]:
-            if b"=" in rec:
-                k, v = rec.split(b"=", 1)
-                env_new[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
-        st = {"cwd": cwd_new, "env": env_new}
+        st = None
+        if raw.lstrip().startswith(b"{"):
+            try:
+                st = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                st = None
+        if st is None:
+            parts = raw.split(b"\0")
+            cwd_new = parts[0].decode("utf-8", "replace").strip()
+            env_new = {}
+            for rec in parts[1:]:
+                if b"=" in rec:
+                    k, v = rec.split(b"=", 1)
+                    env_new[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+            st = {"cwd": cwd_new, "env": env_new}
+        env_new = {k: v for k, v in (st.get("env") or {}).items() if k not in _INTERNAL_ENV}
+        st = {"cwd": st.get("cwd") or "", "env": env_new}
         os.makedirs(os.path.dirname(state_path()), exist_ok=True)
         with open(state_path(), "w", encoding="utf-8") as f:
             json.dump(st, f)
@@ -52,11 +68,92 @@ def save_state(tmp_path):
         pass
 
 
-def shell_argv(cmd):
+def default_shell():
+    """POSIX 默认 shell：$SHELL（限常见 POSIX shell）→ /bin/zsh → /bin/bash → /bin/sh"""
+    allowed = ("bash", "zsh", "sh", "dash", "ksh")
+    sh = os.environ.get("SHELL", "").strip()
+    if sh and os.path.basename(sh) in allowed and os.path.exists(sh):
+        return sh
+    for c in ("/bin/zsh", "/bin/bash", "/bin/sh"):
+        if os.path.exists(c):
+            return c
+    return "/bin/sh"
+
+
+def shell_argv(cmd, login=True):
     """把一条命令包装成对应平台的 shell 调用"""
     if WIN:
         return ["powershell", "-NoProfile", "-Command", cmd]
-    return ["bash", "-c", cmd]
+    return [default_shell(), "-lc" if login else "-c", cmd]
+
+
+def snapshot_path():
+    return os.path.join(os.path.dirname(state_path()), "shell_env.json")
+
+
+def load_snapshot():
+    """登录 shell 环境快照（PATH 等）。首次调用跑 `$SHELL -lic` 抓环境落盘，缓存 7 天；失败返回 {}。
+    注意必须在 spawn 前做（-i 交互 shell 可能有噪声/延迟，最多等 8 秒）。"""
+    p = snapshot_path()
+    try:
+        if os.path.exists(p) and time.time() - os.path.getmtime(p) < 7 * 86400:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.tmp.{os.getpid()}"
+        envc = dict(os.environ)
+        envc["LYZ_SNAP_TMP"] = tmp
+        script = (
+            'import os,json;open(os.environ["LYZ_SNAP_TMP"],"w",encoding="utf-8")'
+            '.write(json.dumps(dict(os.environ)))'
+        )
+        argv = [default_shell(), "-lic", f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}"]
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=8, env=envc)
+        if os.path.exists(tmp):
+            with open(tmp, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            os.replace(tmp, p)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _kill_group(p, sig):
+    try:
+        os.killpg(p.pid, sig)
+    except Exception:
+        try:
+            p.send_signal(sig)
+        except Exception:
+            pass
+
+
+def run_capture(argv, timeout, cwd, env):
+    """跑命令并收输出；超时按 SIGTERM → 3s → SIGKILL 杀整个进程组。返回 (rc, out, err, timed_out, partial)"""
+    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out or "", err or "", False, ""
+    except subprocess.TimeoutExpired:
+        _kill_group(p, signal.SIGTERM)
+        try:
+            out, err = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            _kill_group(p, signal.SIGKILL)
+            try:
+                out, err = p.communicate(timeout=5)
+            except Exception:
+                out, err = "", ""
+        return p.returncode, out or "", err or "", True, out or ""
 
 
 # Windows 后台执行器：独立进程里跑 powershell，输出落日志，结束后写 rc 文件
@@ -78,13 +175,21 @@ def main():
         return {"type": "result", "ok": False, "text": "command 不能为空"}
     timeout = int(args.get("timeout") or 30)
     timeout = max(1, min(timeout, 600))
+    login = args.get("login_shell", True) is not False
     st = load_state()
     cwd = args.get("cwd") or (st.get("cwd") if not WIN else None) or os.path.expanduser("~")
     if not os.path.isdir(cwd):
         cwd = os.path.expanduser("~")
+    snap = {} if WIN else load_snapshot()
     env = dict(os.environ)
+    if snap.get("PATH"):
+        env["PATH"] = snap["PATH"]  # 登录环境 PATH 优先（覆盖 launchd/systemd 的极简 PATH）
+    if snap.get("LANG"):
+        env.setdefault("LANG", snap["LANG"])
+    if not env.get("LANG") and not env.get("LC_ALL"):
+        env["LANG"] = "en_US.UTF-8"
     for k, v in (st.get("env") or {}).items():
-        env[k] = v
+        env[k] = v  # 上次 cd/export 的状态最后覆盖
 
     if args.get("background"):
         os.makedirs(BGDIR, exist_ok=True)
@@ -102,7 +207,7 @@ def main():
             else:
                 # 外层把 stdout+stderr 重定向到日志，结束后写退出码文件
                 script = f"( {cmd} ) > {shlex.quote(log)} 2>&1; echo $? > {shlex.quote(rc)}"
-                p = subprocess.Popen(["bash", "-c", script], cwd=cwd,
+                p = subprocess.Popen(shell_argv(script, login=login), cwd=cwd,
                                      start_new_session=True, stdin=subprocess.DEVNULL)
         except Exception as e:
             return {"type": "result", "ok": False, "text": f"后台启动失败: {e}"}
@@ -131,31 +236,33 @@ def main():
         except Exception as e:
             return {"type": "result", "ok": False, "text": f"执行失败: {e}"}
     else:
-        # 状态持久化：命令结束时 EXIT trap 把 pwd 和全量 env（NUL 分隔）dump 到 tmp，再落盘
+        # 状态持久化：命令结束时 EXIT trap 把 cwd 和全量 env dump 到 tmp（python 写 JSON，跨 bash/zsh，不依赖 GNU env -0）
         try:
             os.makedirs(os.path.dirname(state_path()), exist_ok=True)
         except Exception:
             pass
         tmp = f"{state_path()}.tmp.{os.getpid()}"
+        dumpscript = (
+            'import os,json;open(os.environ["LYZ_DUMP_TMP"],"w",encoding="utf-8")'
+            '.write(json.dumps({"cwd":os.getcwd(),"env":dict(os.environ)},ensure_ascii=False))'
+        )
         dump = (
-            "__lyz_dump() { ( cd -P . >/dev/null 2>&1; pwd | tr -d '\\n'; printf '\\0'; env -0 ) > "
-            + shlex.quote(tmp)
+            "__lyz_dump() { "
+            + shlex.quote(sys.executable) + " -c " + shlex.quote(dumpscript)
             + " 2>/dev/null; }; trap __lyz_dump EXIT; "
         )
+        env["LYZ_DUMP_TMP"] = tmp
         try:
-            p = subprocess.run(["bash", "-c", dump + cmd], capture_output=True, text=True,
-                               timeout=timeout, cwd=cwd, env=env)
-            out = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
-            rc = p.returncode
+            rc, out, err, timed_out, partial = run_capture(shell_argv(dump + cmd, login=login), timeout, cwd, env)
+            if timed_out:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+                return {"type": "result", "ok": False,
+                        "text": f"超时 {timeout}s。部分输出:\n{partial[-2000:]}"}
+            out = out + (("\n[stderr]\n" + err) if err else "")
             save_state(tmp)
-        except subprocess.TimeoutExpired as e:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-            out = (e.stdout or "") if isinstance(e.stdout, str) else ""
-            return {"type": "result", "ok": False,
-                    "text": f"超时 {timeout}s。部分输出:\n{out[-2000:]}"}
         except Exception as e:
             try:
                 os.unlink(tmp)

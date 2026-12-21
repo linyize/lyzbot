@@ -1,6 +1,6 @@
-name: release-windows
+name: release-windows-macos
 
-# 推送 v* tag（或手动 run workflow）→ 跑单测 → Windows runner 编译 → 打包 zip → 发 GitHub Release
+# 推送 v* tag（或手动 run workflow）→ 跑单测 → Windows runner 编译 + macOS universal 编译 → 打包 zip → 发 GitHub Release
 # 用法: git tag v0.1.4 && git push origin v0.1.4
 on:
   push:
@@ -86,6 +86,80 @@ jobs:
           $ver = "${{ steps.ver.outputs.version }}"
           $zip = "dist\lyzbot-windows-x64-$ver.zip"
           gh release create "${{ github.ref_name }}" $zip `
-            --title "lyzbot ${{ github.ref_name }} (Windows x64)" `
+            --title "lyzbot ${{ github.ref_name }}" `
             --generate-notes
           Write-Host "release created: ${{ github.ref_name }}"
+
+  # macOS：x86_64 + arm64 分别编译再 lipo 成 universal 二进制（macos-latest 是 arm64 机，但能交叉编 x86_64）
+  build-macos:
+    needs: [test, build-windows]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: |
+          ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version = $ver"
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "${{ steps.ver.outputs.version }}" ]; then
+            echo "tag v$tag != Cargo.toml version ${{ steps.ver.outputs.version }}（请先 bump Cargo.toml version 再打 tag）"
+            exit 1
+          fi
+          echo "tag 与 Cargo.toml version 一致: $tag"
+
+      - name: Build universal binary (x86_64 + arm64 → lipo)
+        shell: bash
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          export MACOSX_DEPLOYMENT_TARGET=12.0
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p dist/lyzbot-macos-universal
+          lipo -create -output dist/lyzbot-macos-universal/lyzbot \
+            target/x86_64-apple-darwin/release/lyzbot \
+            target/aarch64-apple-darwin/release/lyzbot
+          chmod +x dist/lyzbot-macos-universal/lyzbot
+          file dist/lyzbot-macos-universal/lyzbot
+          dist/lyzbot-macos-universal/lyzbot --version
+
+      - name: Package zip (universal 二进制 + 工具/模板/文档 + 升级脚本)
+        shell: bash
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          dist=dist/lyzbot-macos-universal
+          cp INSTALL-macos.md README.md "$dist/"
+          mkdir -p "$dist/scripts" "$dist/tools" "$dist/templates" "$dist/examples"
+          cp scripts/upgrade-macos.sh "$dist/scripts/"
+          cp tools/*.py "$dist/tools/"
+          cp -R templates/. "$dist/templates/"
+          cp -R examples/. "$dist/examples/"
+          "$dist/lyzbot" --version > "$dist/VERSION.txt"
+          (cd dist && zip -qr "lyzbot-macos-universal-$ver.zip" lyzbot-macos-universal)
+          ls -la "dist/lyzbot-macos-universal-$ver.zip"
+          unzip -l "dist/lyzbot-macos-universal-$ver.zip" | head -30
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyzbot-macos-universal-${{ steps.ver.outputs.version }}
+          path: dist/lyzbot-macos-universal-${{ steps.ver.outputs.version }}.zip
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          gh release upload "${{ github.ref_name }}" "dist/lyzbot-macos-universal-$ver.zip" --clobber
+          echo "macOS zip uploaded to release ${{ github.ref_name }}"

@@ -14,6 +14,7 @@ mod memory;
 mod model;
 mod plugins;
 mod qqbind;
+mod service;
 mod skills;
 mod steer;
 mod store;
@@ -136,6 +137,44 @@ enum Cmd {
     Approve {
         #[command(subcommand)]
         sub: ApproveCmd,
+    },
+    /// macOS LaunchAgent 常驻服务管理（install / uninstall / status / logs）
+    Service {
+        #[command(subcommand)]
+        sub: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// 生成 ~/Library/LaunchAgents/com.lyzbot.<name>.plist 并启动（launchctl bootstrap）
+    Install {
+        /// 通道：qq / wecom / weixin
+        #[arg(long, default_value = "wecom")]
+        channel: String,
+        /// profile 名（默认 default；非 default 时 service 名默认 <channel>-<profile>）
+        #[arg(long, default_value = "")]
+        profile: String,
+        /// 自定义服务名（label = com.lyzbot.<name>）
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 停止并删除 LaunchAgent（保留日志）
+    Uninstall {
+        #[arg(long, default_value = "wecom")]
+        name: String,
+    },
+    /// 查看 LaunchAgent 状态（不给 --name 则列出全部 com.lyzbot.*）
+    Status {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 看 stdout/stderr 日志尾部
+    Logs {
+        #[arg(long, default_value = "wecom")]
+        name: String,
+        #[arg(long, default_value_t = 60)]
+        lines: usize,
     },
 }
 
@@ -507,6 +546,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     println!("❌ 配置加载失败: {e}");
                 }
             }
+            doctor_macos();
             if problems == 0 {
                 println!("✅ 体检完成：没有发现问题");
             } else {
@@ -612,6 +652,12 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
+        Cmd::Service { sub } => match sub {
+            ServiceCmd::Install { channel, profile, name } => service::install(&channel, &profile, name.as_deref())?,
+            ServiceCmd::Uninstall { name } => service::uninstall(&name)?,
+            ServiceCmd::Status { name } => service::status(name.as_deref())?,
+            ServiceCmd::Logs { name, lines } => service::logs(&name, lines)?,
+        },
         Cmd::Qq { sub } => {
             if let Some(QqCmd::Bind) = sub {
                 return qqbind::bind().await;
@@ -2498,6 +2544,61 @@ fn split_media(text: &str) -> (String, Vec<String>) {
         kept.push(line);
     }
     (kept.join("\n").trim().to_string(), paths)
+}
+
+/// doctor 的 macOS 专项体检（非 macOS 直接跳过）：LaunchAgent 状态 / 二进制签名 / PATH / 日志目录
+fn doctor_macos() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    // 1) LaunchAgent
+    let agents = service::installed_agents();
+    if agents.is_empty() {
+        println!("ℹ️ LaunchAgent: 未安装（可用 `lyzbot service install --channel wecom` 生成并启动）");
+    } else {
+        for (label, _p, running, st) in agents {
+            if running {
+                println!("✅ LaunchAgent {label}: {st}");
+            } else {
+                println!("⚠️ LaunchAgent {label}: 已安装但未运行（{st}）");
+            }
+        }
+    }
+    // 2) 二进制签名（TCC 按签名身份记权限；ad-hoc 每次重编都变）
+    if let Ok(exe) = std::env::current_exe() {
+        match std::process::Command::new("codesign").args(["-dv", "--verbose=2"]).arg(&exe).output() {
+            Ok(o) if o.status.success() => {
+                let txt = String::from_utf8_lossy(&o.stderr);
+                let sig = txt
+                    .lines()
+                    .find(|l| l.starts_with("Signature="))
+                    .unwrap_or("已签名");
+                let auth = txt.lines().find(|l| l.starts_with("Authority=")).unwrap_or("");
+                println!("✅ 二进制签名: {sig} {auth}（{}）", exe.display());
+            }
+            Ok(_) => println!(
+                "⚠️ 二进制未签名（{}）：TCC（完全磁盘访问/自动化/录屏）按签名+路径记权限，未签名或每次重编会反复弹窗（见 INSTALL-macos.md）",
+                exe.display()
+            ),
+            Err(_) => {}
+        }
+    }
+    // 3) PATH 是否含常见 Homebrew / 本地 bin
+    let path = std::env::var("PATH").unwrap_or_default();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if path.split(':').any(|p| p == d) {
+            println!("✅ PATH 含 {d}");
+        } else if std::path::Path::new(d).exists() {
+            println!("⚠️ 当前 PATH 缺 {d}（launchd 下服务靠 plist 的 PATH，终端里检查 shell 配置）");
+        }
+    }
+    // 4) 日志目录
+    let ld = service::logs_dir();
+    if ld.exists() {
+        println!("ℹ️ 日志目录: {}", ld.display());
+    } else {
+        println!("ℹ️ 日志目录不存在（安装 service 后自动创建）: {}", ld.display());
+    }
 }
 
 #[cfg(test)]

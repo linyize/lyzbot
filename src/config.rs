@@ -408,12 +408,20 @@ pub fn profile() -> String {
     valid_profile_name(&std::env::var("LYZBOT_PROFILE").unwrap_or_default()).unwrap_or_default()
 }
 
-/// 给定 profile 的数据目录：default = ~/.lyzbot；其余 = ~/.lyzbot/profiles/<name>
+/// 基础数据目录：$LYZBOT_HOME（非空）优先，否则 ~/.lyzbot
+pub fn home_dir_default() -> PathBuf {
+    match std::env::var("LYZBOT_HOME") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => home().join(".lyzbot"),
+    }
+}
+
+/// 给定 profile 的数据目录：default = <base>；其余 = <base>/profiles/<name>
 fn data_dir_for(profile: &str) -> PathBuf {
     if profile.is_empty() {
-        home().join(".lyzbot")
+        home_dir_default()
     } else {
-        home().join(".lyzbot").join("profiles").join(profile)
+        home_dir_default().join("profiles").join(profile)
     }
 }
 
@@ -484,6 +492,12 @@ mod tests {
         std::env::set_var("LYZBOT_PROFILE", "work");
         assert_eq!(data_dir(), base.join("profiles").join("work"));
         std::env::remove_var("LYZBOT_PROFILE");
+        // LYZBOT_HOME 覆盖基础目录（profile 仍按子目录拼）
+        std::env::set_var("LYZBOT_HOME", "/tmp/custom-lyzbot-home");
+        assert_eq!(data_dir_for(""), std::path::PathBuf::from("/tmp/custom-lyzbot-home"));
+        assert_eq!(data_dir_for("work"), std::path::PathBuf::from("/tmp/custom-lyzbot-home/profiles/work"));
+        std::env::remove_var("LYZBOT_HOME");
+        assert_eq!(data_dir_for(""), base);
     }
 
     #[test]
