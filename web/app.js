@@ -376,6 +376,7 @@
       $("sess-list").classList.remove("hidden");
       showTab(curTab);
       loadStatus().catch(() => {});
+      restartSSE();
     });
   }
 
@@ -422,13 +423,15 @@
   $("log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
 
   // ---------------- SSE ----------------
+  let es = null;
   function startSSE() {
-    let es;
+    let conn;
     try {
-      es = new EventSource("/api/events");
+      conn = new EventSource(withProfile("/api/events"));
     } catch (e) {
       return;
     }
+    es = conn;
     let lastId = -1;
     es.onopen = () => {
       const p = $("pill-live");
@@ -459,6 +462,15 @@
       if (curTab === "sessions" && !curSession) loadSessions().catch(() => {});
       if (curTab === "overview") loadStatus().catch(() => {});
     };
+  }
+
+  // 切 profile 后重连 SSE（快照跟着 profile 走）
+  function restartSSE() {
+    if (es) {
+      es.close();
+      es = null;
+    }
+    startSSE();
   }
 
   // 首屏（支持 #tab=sessions 之类深链；hash 带 nosse 时不连 SSE，截图/离线调试用）

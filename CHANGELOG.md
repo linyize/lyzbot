@@ -4,7 +4,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- **dashboard `--all` 现为真正的门禁**：此前只影响 UI，未开 `--all` 时 token 持有者仍可 `?profile=<其他>` 读写其他 profile（实测可跨 profile pause/cron toggle/memory 编辑）。现在 `prof_dir` 统一拒绝：跨 profile 读写和 SSE 一律 403（`未开启 --all`），非法名仍 400；`/api/profiles` 未开 `--all` 只返回当前 profile；SSE `/api/events` 支持 `?profile=`（`--all` 时快照跟随所选 profile，UI 切 profile 会重连 SSE）
+
 ### Added
+- dashboard 测试补齐（dashboard 模块 5→12 个用例）：`--all` 门禁（读/写/SSE 双方向 + cron/memory 库内状态不变断言）、`--all` 跨 profile 写隔离（pause/resume/cron toggle/memory 只动目标 profile）、HTTP 协议边界（`?t=` Set-Cookie 属性、Cookie/Bearer 鉴权、错误 cookie 401、HEAD 无 body、405/404、无 token POST 401、超 `MAX_BODY` 413、写端点参数校验 400/404、多行中文 content 往返、非 JSON body 的 pause）、`/api/usage` 聚合与 `days` 限制、messages `limit/offset` 分页、`/api/skills`、`/api/tools`、`/api/logs` 非法 unit 400 / 合法 200、无 db/config 的 profile 返回 `db_error/config_error` 而非 500、SSE 走真 HTTP（401 无 token、首帧快照、`?profile=` 换 profile）
 - **dashboard P1（写操作，`--allow-write` 才开）**：`POST /api/pause`、`/api/resume`（写/删 PAUSED 标记）、`/api/cron/<id>/toggle`（cron 启停）、`/api/memory/<id>`（改记忆内容）；POST 必须带 `X-Requested-With: lyzbot-dashboard`（配合 SameSite=Strict cookie 防 CSRF），只读模式下 403；UI 增加头部 暂停/恢复 按钮、Cron 启停按钮、记忆行内编辑（textarea + 保存/取消）
 - **dashboard P2（多 profile / 子代理看板 / 记忆编辑）**：`--all` + `?profile=<name>` 贯通所有只读/写端点（`default`/`wecom`/`weixin`…切换，非法名 400 防穿越）、`/api/profiles` 汇总（model/messages/sessions/paused/DB 大小）、`/api/subagents` 子代理看板（id/session/状态/目标/结果）、UI 顶栏 profile 下拉
 - **`lyzbot dashboard`（P0 只读 Web 控制台）**：零依赖（tokio TcpListener + 手写 HTTP/1.1 GET + SSE，不引 axum），数据用 `SQLITE_OPEN_READ_ONLY` 打开；内嵌单页（`web/index.html`+`app.css`+`app.js`，CSP `default-src 'self'`，无 CDN）

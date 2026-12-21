@@ -125,16 +125,34 @@ fn valid_prof(p: &str) -> bool {
         || (p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
+fn cur_prof(ctx: &Ctx) -> &str {
+    if ctx.current.is_empty() { "default" } else { ctx.current.as_str() }
+}
+
 /// profile（""/"default" = 根目录）→ 数据目录；非法名返回 None（防穿越）
+/// 未开 --all 时只允许访问当前 profile（其余返回 None）
 fn prof_dir(ctx: &Ctx, prof: &str) -> Option<PathBuf> {
     if !valid_prof(prof) {
         return None;
     }
-    Some(if prof.is_empty() || prof == "default" {
+    let norm = if prof.is_empty() { "default" } else { prof };
+    if !ctx.all && norm != cur_prof(ctx) {
+        return None;
+    }
+    Some(if norm == "default" {
         ctx.base.clone()
     } else {
-        ctx.base.join("profiles").join(prof)
+        ctx.base.join("profiles").join(norm)
     })
+}
+
+/// prof_dir 返回 None 时给前端的状态码：非法名 400；未开 --all 的跨 profile 403
+fn prof_reject(prof: &str) -> Resp {
+    if !valid_prof(prof) {
+        Resp::err(400, "profile 名非法")
+    } else {
+        Resp::err(403, "未开启 --all：只能访问当前 profile")
+    }
 }
 
 fn prof_param(ctx: &Ctx, q: &[(String, String)]) -> String {
@@ -378,7 +396,13 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
             }
         }
     } else if path == "/api/events" {
-        handle_sse(sock, ctx).await;
+        let prof = prof_param(&ctx, &q);
+        if prof_dir(&ctx, &prof).is_none() {
+            let r = prof_reject(&prof);
+            let _ = write_resp(&mut sock, &r, true).await;
+            return;
+        }
+        handle_sse(sock, ctx, prof).await;
         return;
     } else {
         route(&path, &q, &ctx)
@@ -471,7 +495,7 @@ fn read_cfg_light(dir: &Path) -> Result<Value, String> {
 fn api_status(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let prof = prof_param(ctx, q);
     let Some(dir) = prof_dir(ctx, &prof) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof);
     };
     let mut out = json!({});
     out["profile"] = json!(if prof.is_empty() { "default".to_string() } else { prof.clone() });
@@ -522,6 +546,10 @@ fn api_profiles(ctx: &Ctx) -> Resp {
     }
     names.sort();
     names.dedup();
+    if !ctx.all {
+        // 未开 --all：不列出/统计其它 profile
+        names.retain(|n| n == cur_prof(ctx));
+    }
     let mut out: Vec<Value> = Vec::new();
     for n in names {
         let dir = prof_dir(ctx, &n).unwrap_or_else(|| ctx.base.clone());
@@ -546,7 +574,7 @@ fn api_profiles(ctx: &Ctx) -> Resp {
 
 fn api_sessions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -581,7 +609,7 @@ fn api_sessions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 
 fn api_messages(ctx: &Ctx, q: &[(String, String)], key: &str) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -613,7 +641,7 @@ fn api_messages(ctx: &Ctx, q: &[(String, String)], key: &str) -> Resp {
 
 fn api_usage(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -650,7 +678,7 @@ fn api_usage(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 
 fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -684,7 +712,7 @@ fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 
 fn api_memory(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -705,7 +733,7 @@ fn api_memory(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 
 fn api_subagents(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
@@ -762,7 +790,7 @@ fn api_logs(q: &[(String, String)]) -> Resp {
 
 fn api_skills(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     let list = crate::skills::index(&dir.join("skills"));
     let rows: Vec<Value> = list
@@ -774,7 +802,7 @@ fn api_skills(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 
 fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof_param(ctx, q));
     };
     match crate::tools::ToolRegistry::discover(&dir.join("tools")) {
         Ok(reg) => {
@@ -796,7 +824,7 @@ fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Resp {
     let prof = prof_param(ctx, q);
     let Some(dir) = prof_dir(ctx, &prof) else {
-        return Resp::err(400, "profile 名非法");
+        return prof_reject(&prof);
     };
     let bv: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match path {
@@ -904,7 +932,7 @@ pub fn events_snapshot(ctx: &Ctx) -> Value {
     snapshot_for(ctx, &ctx.current)
 }
 
-async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>) {
+async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>, prof: String) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
     if sock.write_all(head.as_bytes()).await.is_err() {
         return;
@@ -912,7 +940,7 @@ async fn handle_sse(mut sock: TcpStream, ctx: Arc<Ctx>) {
     let mut last_id: i64 = -1;
     let mut last_ping = tokio::time::Instant::now();
     loop {
-        let snap = snapshot_for(&ctx, &ctx.current);
+        let snap = snapshot_for(&ctx, &prof);
         let mid = snap["max_message_id"].as_i64().unwrap_or(0);
         if mid != last_id {
             last_id = mid;
@@ -936,6 +964,10 @@ mod tests {
 
     fn mk_ctx(base: PathBuf, token: &str, write: bool, all: bool) -> Ctx {
         Ctx { base, current: String::new(), token: token.to_string(), write, all }
+    }
+
+    fn mk_ctx_cur(base: PathBuf, token: &str, write: bool, all: bool, current: &str) -> Ctx {
+        Ctx { base, current: current.to_string(), token: token.to_string(), write, all }
     }
 
     #[test]
@@ -988,8 +1020,19 @@ mod tests {
         let ctx = mk_ctx(PathBuf::from("/base"), "t", false, false);
         assert_eq!(prof_dir(&ctx, "").unwrap(), PathBuf::from("/base"));
         assert_eq!(prof_dir(&ctx, "default").unwrap(), PathBuf::from("/base"));
-        assert_eq!(prof_dir(&ctx, "work").unwrap(), PathBuf::from("/base/profiles/work"));
+        assert!(prof_dir(&ctx, "work").is_none(), "未开 --all 不能访问其它 profile");
         assert!(prof_dir(&ctx, "../x").is_none());
+        // --all 才允许看别的 profile
+        let ctx_all = mk_ctx(PathBuf::from("/base"), "t", false, true);
+        assert_eq!(prof_dir(&ctx_all, "work").unwrap(), PathBuf::from("/base/profiles/work"));
+        assert!(prof_dir(&ctx_all, "../x").is_none());
+        // 当前 profile 是 work 时，未开 --all 也只允许 work
+        let ctx_w = mk_ctx_cur(PathBuf::from("/base"), "t", false, false, "work");
+        assert_eq!(prof_dir(&ctx_w, "work").unwrap(), PathBuf::from("/base/profiles/work"));
+        assert!(prof_dir(&ctx_w, "default").is_none());
+        // 长度边界
+        assert!(valid_prof(&"a".repeat(64)));
+        assert!(!valid_prof(&"a".repeat(65)));
     }
 
     #[test]
@@ -1225,6 +1268,380 @@ mod tests {
         let snap = events_snapshot(&ctx);
         assert_eq!(snap["max_message_id"], 2);
         assert_eq!(snap["last"]["session"], "qq:c2c:test");
+
+        // SSE 走真 HTTP 且能吃 ?profile=（--all）：work 的快照与 default 不同
+        let txt = sse_first_data(addr, &format!("/api/events?{tok}&profile=work")).await;
+        assert!(txt.contains("text/event-stream"), "{txt}");
+        let fd = txt.split("data: ").nth(1).unwrap_or("").lines().next().unwrap_or("");
+        let snap_w: Value = serde_json::from_str(fd).unwrap();
+        assert_eq!(snap_w["max_message_id"], 1);
+        assert_eq!(snap_w["messages"], 1);
+        assert_eq!(snap_w["paused"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---------------- 补齐：--all 门禁 / 跨 profile 写隔离 / 协议边界 / 其余端点 ----------------
+
+    fn seed_work_profile(base: &Path) -> PathBuf {
+        let work = base.join("profiles").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let st = crate::store::Store::open(&work.join("lyzbot.db")).unwrap();
+        st.add_message("wecom:single:u", "user", "hi work").unwrap();
+        {
+            let c = rusqlite::Connection::open(work.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','w','local',1,'')", []).unwrap();
+            c.execute("INSERT INTO memories(content,ts,store) VALUES('work 旧内容',1,'memory')", []).unwrap();
+        }
+        work
+    }
+
+    #[tokio::test]
+    async fn without_all_other_profiles_are_forbidden() {
+        let base = mk_base("noall");
+        let work = seed_work_profile(&base);
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','hi','local',1,'')", []).unwrap();
+        }
+        // write=true 但 all=false：跨 profile 读写都应 403
+        let addr = start_server(mk_ctx(base.clone(), "tok-n-123456", true, false)).await;
+        let tok = "t=tok-n-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        for ep in ["/api/status", "/api/sessions", "/api/cron", "/api/memory", "/api/subagents"] {
+            let (c, b) = http_req(addr, "GET", &format!("{ep}?{tok}&profile=work"), "", "").await;
+            assert_eq!(c, 403, "{ep} body={b}");
+            assert!(b.contains("--all"), "{ep} body={b}");
+        }
+
+        let (c, _) = http_req(addr, "POST", &format!("/api/pause?{tok}&profile=work"), csrf, "{}").await;
+        assert_eq!(c, 403);
+        assert!(!work.join("PAUSED").exists(), "跨 profile 的 pause 不得落盘");
+
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/cron/1/toggle?{tok}&profile=work"),
+            csrf,
+            r#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(c, 403);
+        let wc = rusqlite::Connection::open(work.join("lyzbot.db")).unwrap();
+        let en: i64 = wc.query_row("SELECT enabled FROM cron WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(en, 1, "跨 profile 的 cron toggle 不得生效");
+
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/memory/1?{tok}&profile=work"),
+            csrf,
+            r#"{"content":"改 work"}"#,
+        )
+        .await;
+        assert_eq!(c, 403);
+        let content: String = wc.query_row("SELECT content FROM memories WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(content, "work 旧内容");
+
+        // 非法名仍是 400（区别于 403）
+        let (c, _) = http_req(addr, "GET", &format!("/api/sessions?{tok}&profile=../etc"), "", "").await;
+        assert_eq!(c, 400);
+
+        // 显式 profile=default 与不带 profile 都 200
+        let (c, _) = http_req(addr, "GET", &format!("/api/sessions?{tok}&profile=default"), "", "").await;
+        assert_eq!(c, 200);
+
+        // SSE 也吃 --all 门禁
+        let txt = raw_req(addr, &format!("GET /api/events?{tok}&profile=work HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+        assert!(txt.starts_with("HTTP/1.1 403"), "{txt}");
+
+        // /api/profiles 未开 --all 只返回当前 profile
+        let (c, b) = http_req(addr, "GET", &format!("/api/profiles?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<&str> = v["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["default"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn with_all_writes_are_isolated_per_profile() {
+        let base = mk_base("isolation");
+        let work = seed_work_profile(&base);
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','hi','local',1,'')", []).unwrap();
+            c.execute("INSERT INTO memories(content,ts,store) VALUES('base 旧内容',1,'memory')", []).unwrap();
+        }
+        let addr = start_server(mk_ctx(base.clone(), "tok-i-123456", true, true)).await;
+        let tok = "t=tok-i-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // pause 写到 work 目录，base 不受影响
+        let (c, _) = http_req(addr, "POST", &format!("/api/pause?{tok}&profile=work"), csrf, "{}").await;
+        assert_eq!(c, 200);
+        assert!(work.join("PAUSED").exists());
+        assert!(!base.join("PAUSED").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/resume?{tok}&profile=work"), csrf, "{}").await;
+        assert_eq!(c, 200);
+        assert!(!work.join("PAUSED").exists());
+
+        // cron toggle 只动 work
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/cron/1/toggle?{tok}&profile=work"),
+            csrf,
+            r#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(c, 200);
+        let wc = rusqlite::Connection::open(work.join("lyzbot.db")).unwrap();
+        let bc = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+        assert_eq!(wc.query_row::<i64, _, _>("SELECT enabled FROM cron WHERE id=1", [], |r| r.get(0)).unwrap(), 0);
+        assert_eq!(bc.query_row::<i64, _, _>("SELECT enabled FROM cron WHERE id=1", [], |r| r.get(0)).unwrap(), 1);
+
+        // memory edit 只动 work
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/memory/1?{tok}&profile=work"),
+            csrf,
+            r#"{"content":"改 work"}"#,
+        )
+        .await;
+        assert_eq!(c, 200);
+        assert_eq!(wc.query_row::<String, _, _>("SELECT content FROM memories WHERE id=1", [], |r| r.get(0)).unwrap(), "改 work");
+        assert_eq!(bc.query_row::<String, _, _>("SELECT content FROM memories WHERE id=1", [], |r| r.get(0)).unwrap(), "base 旧内容");
+
+        // 读回 work cron 是停用状态
+        let (_, b) = http_req(addr, "GET", &format!("/api/cron?{tok}&profile=work"), "", "").await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["cron"][0]["enabled"], false);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn raw_req(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// 连 SSE，读到首帧 data 事件为止（拿到文本原样返回）
+    async fn sse_first_data(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), s.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if String::from_utf8_lossy(&buf).contains("data: ") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[tokio::test]
+    async fn http_protocol_edges_and_cookie() {
+        let base = mk_base("edge");
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO cron(cron,prompt,target,enabled,script) VALUES('0 9 * * *','hi','local',1,'')", []).unwrap();
+            c.execute("INSERT INTO memories(content,ts,store) VALUES('旧',1,'memory')", []).unwrap();
+        }
+        let addr = start_server(mk_ctx(base.clone(), "tok-e-123456", true, false)).await;
+        let tok = "tok-e-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // ?t= 换 cookie
+        let txt = raw_req(addr, &format!("GET /?t={tok} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).await;
+        assert!(txt.starts_with("HTTP/1.1 200"), "{txt}");
+        let head = txt.split("\r\n\r\n").next().unwrap();
+        assert!(
+            head.contains(&format!("Set-Cookie: lyzbot_dash={tok}; HttpOnly; SameSite=Strict; Path=/")),
+            "head={head}"
+        );
+
+        // 只带 cookie → 200；错误 cookie → 401
+        let (c, _) = http_req(addr, "GET", "/api/status", &format!("Cookie: a=1; lyzbot_dash={tok}; b=2\r\n"), "").await;
+        assert_eq!(c, 200);
+        let (c, _) = http_req(addr, "GET", "/api/status", "Cookie: lyzbot_dash=wrong\r\n", "").await;
+        assert_eq!(c, 401);
+        // Bearer 也可以用
+        let (c, _) = http_req(addr, "GET", "/api/status", &format!("Authorization: Bearer {tok}\r\n"), "").await;
+        assert_eq!(c, 200);
+
+        // HEAD：有头无 body
+        let (c, b) = http_req(addr, "HEAD", &format!("/api/status?t={tok}"), "", "").await;
+        assert_eq!(c, 200);
+        assert!(b.is_empty(), "HEAD 不应有 body: {b}");
+
+        // 405 / 404
+        let (c, _) = http_req(addr, "DELETE", &format!("/api/status?t={tok}"), "", "").await;
+        assert_eq!(c, 405);
+        let (c, _) = http_req(addr, "GET", &format!("/api/nope?t={t}", t = tok), "", "").await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", &format!("/api/nope?t={tok}"), csrf, "{}").await;
+        assert_eq!(c, 404);
+
+        // 无 token 的 POST → 401（先于 write/CSRF 检查）
+        let (c, _) = http_req(addr, "POST", "/api/pause", csrf, "{}").await;
+        assert_eq!(c, 401);
+
+        // body 超 MAX_BODY → 413（不用真发 64KB，声明 Content-Length 即可）
+        let txt = raw_req(
+            addr,
+            &format!(
+                "POST /api/pause?t={tok} HTTP/1.1\r\nHost: x\r\n{csrf}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_BODY + 1
+            ),
+        )
+        .await;
+        assert!(txt.starts_with("HTTP/1.1 413"), "{txt}");
+
+        // 各写端点的参数校验
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/abc/toggle?t={tok}"), csrf, r#"{"enabled":true}"#).await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/1/toggle?t={tok}"), csrf, "{bad json").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/1/toggle?t={tok}"), csrf, r#"{"enabled":"yes"}"#).await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/memory/abc?t={tok}"), csrf, r#"{"content":"x"}"#).await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/memory/1?t={tok}"), csrf, r#"{"content":123}"#).await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/memory/1?t={tok}"), csrf, "{bad json").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", &format!("/api/memory/999?t={tok}"), csrf, r#"{"content":"x"}"#).await;
+        assert_eq!(c, 404);
+
+        // 多行/中文 content 原样落库
+        let (c, _) =
+            http_req(addr, "POST", &format!("/api/memory/1?t={tok}"), csrf, r#"{"content":"第一行\n第二行 中文"}"#).await;
+        assert_eq!(c, 200);
+        let (_, b) = http_req(addr, "GET", &format!("/api/memory?t={tok}"), "", "").await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["memories"][0]["content"], "第一行\n第二行 中文");
+
+        // pause 的 body 不是 JSON 也不炸（reason 取默认空串）
+        let (c, _) = http_req(addr, "POST", &format!("/api/pause?t={tok}"), csrf, "{oops").await;
+        assert_eq!(c, 200);
+        assert!(base.join("PAUSED").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/resume?t={tok}"), csrf, "{}").await;
+        assert_eq!(c, 200);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn usage_messages_skills_tools_status_errors_and_sse_http() {
+        let base = mk_base("misc");
+        {
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO usage(day,session,prompt,completion) VALUES('2026-12-20','qq:c2c:test',100,50)", [])
+                .unwrap();
+            c.execute("INSERT INTO usage(day,session,prompt,completion) VALUES('2026-12-21','qq:c2c:test',10,5)", [])
+                .unwrap();
+        }
+        // 一个只有目录没有 db/config 的 profile，用来验证 status 的 db_error/config_error
+        std::fs::create_dir_all(base.join("profiles").join("empty")).unwrap();
+
+        let addr = start_server(mk_ctx(base.clone(), "tok-m-123456", false, true)).await;
+        let tok = "t=tok-m-123456";
+
+        // /api/usage 聚合
+        let (c, b) = http_req(addr, "GET", &format!("/api/usage?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["days"].as_array().unwrap().len(), 2);
+        assert_eq!(v["days"][0]["day"], "2026-12-20");
+        assert_eq!(v["days"][0]["prompt"], 100);
+        assert_eq!(v["by_session"][0]["prompt"], 110);
+        assert_eq!(v["by_session"][0]["completion"], 55);
+        let (_, b) = http_req(addr, "GET", &format!("/api/usage?{tok}&days=1"), "", "").await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["days"].as_array().unwrap().len(), 1);
+
+        // messages 分页（倒序取再 reverse）
+        let (c, b) = http_req(addr, "GET", &format!("/api/sessions/qq%3Ac2c%3Atest/messages?{tok}&limit=1"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["id"], 2);
+        assert_eq!(v["messages"][0]["role"], "assistant");
+        let (_, b) = http_req(
+            addr,
+            "GET",
+            &format!("/api/sessions/qq%3Ac2c%3Atest/messages?{tok}&limit=1&offset=1"),
+            "",
+            "",
+        )
+        .await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["messages"][0]["id"], 1);
+
+        // skills / tools（空目录）
+        let (c, b) = http_req(addr, "GET", &format!("/api/skills?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert!(v["skills"].is_array());
+        let (c, b) = http_req(addr, "GET", &format!("/api/tools?{tok}"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert!(v["tools"].is_array());
+
+        // logs：非法 unit 400；合法 unit 200（journalctl 缺失也只是文本，不 500）
+        let (c, _) = http_req(addr, "GET", &format!("/api/logs?unit=..&{tok}"), "", "").await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "GET", &format!("/api/logs?unit=qq&{tok}"), "", "").await;
+        assert_eq!(c, 200);
+
+        // 不存在的 db/config：200 + db_error/config_error，不 500
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&profile=empty"), "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert!(v["db_error"].is_string(), "body={b}");
+        assert!(v["config_error"].is_string(), "body={b}");
+
+        // SSE 走真 HTTP：无 token 401
+        let txt = raw_req(addr, "GET /api/events HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(txt.starts_with("HTTP/1.1 401"), "{txt}");
+
+        // SSE 带 token：首帧 data 事件包含快照
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /api/events?{tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), s.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if String::from_utf8_lossy(&buf).contains("data: ") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let txt = String::from_utf8_lossy(&buf).to_string();
+        assert!(txt.contains("text/event-stream"), "{txt}");
+        let first_data = txt.split("data: ").nth(1).unwrap_or("").lines().next().unwrap_or("");
+        let snap: Value = serde_json::from_str(first_data).unwrap();
+        assert_eq!(snap["max_message_id"], 2);
+        assert_eq!(snap["messages"], 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }
