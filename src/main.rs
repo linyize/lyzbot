@@ -935,8 +935,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     } {
                         Some(x) => x,
                         None => {
-                            tracing::info!("退出信号/通道关闭：停止接收新消息");
-                            break;
+                            tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
+                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            std::process::exit(0);
                         }
                     };
                     let sess0 = inb.target.session_key();
@@ -1268,8 +1270,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     } {
                         Some(x) => x,
                         None => {
-                            tracing::info!("退出信号/通道关闭：停止接收新消息");
-                            break;
+                            tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
+                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            std::process::exit(0);
                         }
                     };
                     let sess0 = inb.target.session_key();
@@ -1598,8 +1602,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     } {
                         Some(x) => x,
                         None => {
-                            tracing::info!("退出信号/通道关闭：停止接收新消息");
-                            break;
+                            tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
+                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            std::process::exit(0);
                         }
                     };
                     let sess0 = inb.target.session_key();
