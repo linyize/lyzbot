@@ -72,7 +72,7 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
 | `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
 | `dashboard [--bind 127.0.0.1:8787] [--allow-write] [--all] [--nodes nodes.toml] [--insecure-plain-http] [--cluster-share-content]` | Web 控制台 + 节点 API（**客户端+服务端一体**）：概览/会话/用量/Cron/记忆/子代理/日志；默认只读；`--allow-write` 开 pause/resume、cron 启停、记忆编辑（POST 需 `X-Requested-With: lyzbot-dashboard` 防 CSRF）；`--all` 才可切其他 profile（未开时跨 profile 请求 403）；`--nodes`/`<data_dir>/nodes.toml` 联机只读看其它服务器（`?node=` 由服务端代理，远端写操作恒 403）；**非回环 bind 默认拒绝**（只有明文 HTTP，需 `--insecure-plain-http` 显式放行；推荐绑 127.0.0.1 + tailscale/WireGuard/ssh 隧道）；`--cluster-share-content` 才让集群 token 读聊天正文/记忆/日志（默认仅元数据）；token 在 `<data_dir>/dashboard_token` |
-| `serve [--bind 127.0.0.1:8787] [--all] [--nodes nodes.toml] [--insecure-plain-http] [--cluster-share-content]` | **服务端角色**（纯只读 Node API，无 Web UI）：`/api/*` 与 dashboard 相同，UI 资源 404；给别的 lyzbot 的 dashboard 拉取用；同样默认拒绝非回环 bind、集群 token 默认不含敏感端点 |
+| `serve [--bind 127.0.0.1:8787] [--all] [--nodes nodes.toml] [--insecure-plain-http] [--cluster-share-content] [--link-listen addr] [--link-to host:port --link-name n --link-token t --link-pin fp]` | **服务端角色**（纯只读 Node API，无 Web UI）：`/api/*` 与 dashboard 相同，UI 资源 404；给别的 lyzbot 的 dashboard 拉取用；同样默认拒绝非回环 bind、集群 token 默认不含敏感端点；`--link-listen` = 组网链路 hub 监听（TLS1.3），`--link-to` = 节点主动出站连 hub（断线自动重连） |
 
 ### 联机只读（多服务器组网，P3）
 
@@ -95,7 +95,7 @@ token_file = "/path/to/strix/dashboard_token"   # 或 token = "<32 hex>"
 - **`/api/nodes?tree=1`**：BFS 展开邻居的邻居（靠 cluster_token，2s/跳，失败跳过），UI 节点下拉直接列多跳节点（`c（经 b）`）。展开**只跟随本节点已登记节点的 host**（邻居上报的陌生地址不访问、也不发集群 token，防 SSRF/诱导外泄）。
 - 跨机连通走 SSH 端口转发或 chisel 反向隧道（复用 443）；写操作任何跨节点路径恒 403；SSE 仅本地；不可达 502、远端 401 透传。
 
-### 组网安全默认值
+### 联机安全默认值
 
 - **非回环 `--bind` 默认拒绝启动**（只有明文 HTTP，token 与聊天内容会明文过网）；显式 `--insecure-plain-http` 才放行（并在启动时打 ⚠️）。推荐：每台机只绑 `127.0.0.1`，跨机走 tailscale / WireGuard / `ssh -L`。
 - **集群 token 端点分级**：`cluster_token` 默认只覆盖元数据（`status/sessions/usage/cron/subagents/profiles/skills/tools/nodes`）；敏感端点 `GET /api/sessions/<k>/messages`、`/api/memory`、`/api/logs` 对集群 token 一律 **403**，对端要加 `--cluster-share-content` 才开放；本机 `dashboard_token` 不受影响。

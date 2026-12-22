@@ -62,6 +62,23 @@ pub struct Ctx {
     pub cluster_share_content: bool,
     /// 是否提供 Web UI（dashboard=true；`lyzbot serve` 服务端角色=false，只回 /api/*）
     pub ui: bool,
+    /// 组网链路：节点名 → 已建立的 TLS 长连接（hub：入站客户端；客户端：`hub`）
+    pub links: std::sync::Arc<crate::link::LinkRegistry>,
+}
+
+/// `lyzbot dashboard` / `serve` 的组网链路参数（`--link-listen`/`--link-to`/…）
+#[derive(Clone, Debug, Default)]
+pub struct LinkOpts {
+    /// hub 侧监听地址（如 0.0.0.0:8788）；TLS，客户端 --link-to 连进来
+    pub listen: Option<String>,
+    /// 客户端侧：主动连的 hub（host:port）
+    pub to: Option<String>,
+    /// 本节点在集群里的名字（--link-to 必填）
+    pub name: String,
+    /// 链路 token（默认取 nodes.toml 的 cluster_token）
+    pub token: Option<String>,
+    /// 固定 hub 证书 SHA-256 指纹（hex）；不给则 TOFU
+    pub pin: Option<String>,
 }
 
 /// 集群 token 默认不覆盖的敏感端点（内容级数据）
@@ -114,6 +131,7 @@ pub async fn run(
     ui: bool,
     insecure_plain_http: bool,
     cluster_share_content: bool,
+    link: LinkOpts,
 ) -> Result<()> {
     // 传输安全门禁：非回环绑定只有明文 HTTP，token 会明文过网 → 默认拒绝
     if !is_loopback(bind) && !insecure_plain_http {
@@ -137,6 +155,10 @@ pub async fn run(
             }
         }
     };
+    // --link-token 也可作集群 token 来源（默认仍取 nodes.toml 的 cluster_token）
+    let cluster_token = cfg.cluster_token.clone().or_else(|| {
+        link.token.clone().filter(|s| !s.is_empty())
+    });
     let ctx = Arc::new(Ctx {
         base,
         current: crate::config::profile(),
@@ -144,9 +166,10 @@ pub async fn run(
         write,
         all,
         nodes: cfg.nodes,
-        cluster_token: cfg.cluster_token,
+        cluster_token,
         cluster_share_content,
         ui,
+        links: Arc::new(crate::link::LinkRegistry::default()),
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
     if ctx.ui {
@@ -171,6 +194,42 @@ pub async fn run(
     );
     if !is_loopback(bind) {
         println!("⚠️ 绑定的是非回环地址（已 --insecure-plain-http 放行）：明文 HTTP，请自行加隧道/防火墙/TLS 反代");
+    }
+    // ---- 组网链路（TLS 长连接）----
+    if let Some(la) = link.listen.clone().filter(|s| !s.is_empty()) {
+        if ctx.cluster_token.is_none() {
+            anyhow::bail!("--link-listen 需要 cluster_token（nodes.toml 顶层 cluster_token，或 --link-token）");
+        }
+        let (cder, kder, fp) = crate::link::load_or_create_identity(&data_dir)?;
+        let ll = TcpListener::bind(&la).await.with_context(|| format!("link-listen bind {la} 失败"))?;
+        println!("link 监听 {la}（TLS1.3，自签 + 指纹固定）");
+        println!("  证书指纹 SHA-256: {fp}");
+        println!("  节点侧: lyzbot serve --link-to <本机公网:port> --link-name <节点名> --link-token <cluster_token> --link-pin {fp}");
+        let ctx2 = ctx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::link::serve_link_listener(ll, ctx2, cder, kder).await {
+                tracing::error!("link 监听退出: {e}");
+            }
+        });
+    }
+    if let Some(to) = link.to.clone().filter(|s| !s.is_empty()) {
+        if !valid_node_name(&link.name) || link.name == crate::link::HUB_NODE_NAME || link.name.is_empty() {
+            anyhow::bail!("--link-name 非法: {:?}（--link-to 时必须给，[A-Za-z0-9_-]{{1,32}}，不能叫 local/hub）", link.name);
+        }
+        let Some(tok) = ctx.cluster_token.clone() else {
+            anyhow::bail!("--link-to 需要 cluster_token（--link-token 或 nodes.toml 顶层 cluster_token）");
+        };
+        let opts = crate::link::LinkClientOpts {
+            to,
+            name: link.name.clone(),
+            token: tok,
+            pin: link.pin.clone().filter(|s| !s.is_empty()),
+        };
+        let ctx2 = ctx.clone();
+        let pin_file = data_dir.join(crate::link::PIN_FILE);
+        tokio::spawn(async move {
+            crate::link::run_link_client(opts, ctx2, pin_file).await;
+        });
     }
     serve(listener, ctx).await
 }
@@ -238,11 +297,28 @@ fn prof_reject(prof: &str) -> Resp {
 
 // ---------------- 联机只读节点（nodes.toml + GET 代理） ----------------
 
-fn valid_node_name(n: &str) -> bool {
+pub fn valid_node_name(n: &str) -> bool {
     !n.is_empty()
         && n != "local"
         && n.len() <= 32
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 节点代理（`?node=`）与链路请求共同允许的只读端点
+fn proxy_allowed(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/status"
+            | "/api/sessions"
+            | "/api/usage"
+            | "/api/cron"
+            | "/api/memory"
+            | "/api/subagents"
+            | "/api/profiles"
+            | "/api/logs"
+            | "/api/skills"
+            | "/api/tools"
+    ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"))
 }
 
 /// "http://host[:port][/prefix]" → (host, port, prefix)
@@ -411,28 +487,32 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) 
         }
     }
     let name = hops[0];
-    let Some(node) = ctx.nodes.iter().find(|n| n.name == name) else {
-        return Resp::err(404, &format!("未知节点: {name}（请在 nodes.toml 里登记）"));
-    };
-    let allowed = matches!(
-        path,
-        "/api/status"
-            | "/api/sessions"
-            | "/api/usage"
-            | "/api/cron"
-            | "/api/memory"
-            | "/api/subagents"
-            | "/api/profiles"
-            | "/api/logs"
-            | "/api/skills"
-            | "/api/tools"
-    ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"));
-    if !allowed {
+    if !proxy_allowed(path) {
         return Resp::err(400, &format!("节点代理不支持该端点: {path}"));
     }
+    let target = proxy_target(path, q, &hops);
+    // 组网链路节点（TLS 长连接）优先于 nodes.toml 里的 http 节点
+    if let Some(conn) = ctx.links.get(name) {
+        return match conn.request(&target, Duration::from_secs(5)).await {
+            Ok(r) => Resp::text(r.code, &r.ctype, r.body),
+            Err(e) => Resp::err(502, &format!("节点 {} 链路不可达: {e}", name)),
+        };
+    }
+    let Some(node) = ctx.nodes.iter().find(|n| n.name == name) else {
+        return Resp::err(404, &format!("未知节点: {name}（请在 nodes.toml 里登记，或 --link-to/--link-listen 建立链路）"));
+    };
     let Some((host, port, prefix)) = parse_http_url(&node.url) else {
         return Resp::err(500, &format!("节点 {} 的 url 非法", node.name));
     };
+    let full = format!("{prefix}{target}");
+    match node_get(&host, port, &full, &node.token, 5).await {
+        Ok((code, ctype, body)) => Resp::text(code, &ctype, body),
+        Err(e) => Resp::err(502, &format!("节点 {} 不可达: {e}", node.name)),
+    }
+}
+
+/// 把 `path` + 透传参数 + 剩余跳数（node=<rest>）拼成远端请求目标
+fn proxy_target(path: &str, q: &[(String, String)], hops: &[&str]) -> String {
     let mut parts: Vec<String> = q
         .iter()
         .filter(|(k, _)| k != "t" && k != "node")
@@ -442,11 +522,7 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) 
         parts.push(format!("node={}", q_encode(&hops[1..].join(":"))));
     }
     let qs = parts.join("&");
-    let target = format!("{prefix}{path}{}", if qs.is_empty() { String::new() } else { format!("?{qs}") });
-    match node_get(&host, port, &target, &node.token, 5).await {
-        Ok((code, ctype, body)) => Resp::text(code, &ctype, body),
-        Err(e) => Resp::err(502, &format!("节点 {} 不可达: {e}", node.name)),
-    }
+    format!("{path}{}", if qs.is_empty() { String::new() } else { format!("?{qs}") })
 }
 
 fn prof_param(ctx: &Ctx, q: &[(String, String)]) -> String {
@@ -765,6 +841,38 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
     }
 }
 
+/// 链路请求（来自对端 TLS 长连接）→ 本地只读响应
+pub fn make_link_handler(ctx: Arc<Ctx>) -> crate::link::Handler {
+    Arc::new(move |path: String| {
+        let ctx = ctx.clone();
+        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = crate::link::FrameResp> + Send>> =
+            Box::pin(async move { link_dispatch(&ctx, &path).await });
+        fut
+    })
+}
+
+/// 链路只读分派：只放行只读白名单端点；敏感端点受 --cluster-share-content 控制；
+/// `?profile=` 等其他参数照常走各 handler 的 --all 门禁
+async fn link_dispatch(ctx: &Ctx, target: &str) -> crate::link::FrameResp {
+    let (path, q) = split_target(target);
+    let resp = if path == "/api/nodes" {
+        api_nodes(&q, ctx).await
+    } else if proxy_allowed(&path) {
+        if cluster_sensitive_path(&path) && !ctx.cluster_share_content {
+            Resp::err(
+                403,
+                "集群 token 不覆盖敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）：\
+                 对端启动时加 --cluster-share-content 才开放，或用本机 dashboard_token",
+            )
+        } else {
+            route(&path, &q, ctx)
+        }
+    } else {
+        Resp::err(404, &format!("链路只读端点不支持: {path}"))
+    };
+    crate::link::FrameResp { code: resp.code, ctype: resp.ctype, body: resp.body }
+}
+
 // ---------------- DB 连接 ----------------
 
 fn ro_conn(db: &Path) -> Result<rusqlite::Connection, String> {
@@ -905,6 +1013,14 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
     for n in &ctx.nodes {
         seen.push(n.name.clone());
         out.push(json!({"name": n.name, "local": false, "url": n.url, "chain": n.name}));
+    }
+    // 组网链路节点（TLS 长连接）：hub 上是入站客户端，客户端上是 hub
+    for name in ctx.links.names() {
+        if seen.iter().any(|s| s == &name) {
+            continue;
+        }
+        seen.push(name.clone());
+        out.push(json!({"name": name, "local": false, "url": "", "chain": name, "link": true}));
     }
     if tree {
         if let Some(ct) = ctx.cluster_token.clone() {
@@ -1367,6 +1483,7 @@ mod tests {
             cluster_token: None,
             cluster_share_content: false,
             ui: true,
+            links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
         }
     }
 
@@ -1381,6 +1498,7 @@ mod tests {
             cluster_token: None,
             cluster_share_content: false,
             ui: true,
+            links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
         }
     }
 
@@ -2519,7 +2637,7 @@ token_file = "tok.txt"
     #[tokio::test]
     async fn non_loopback_bind_requires_insecure_flag() {
         for b in ["0.0.0.0:8787", "192.168.1.10:8787", "[::]:8787"] {
-            let e = run(b, false, false, None, true, false, false).await.unwrap_err().to_string();
+            let e = run(b, false, false, None, true, false, false, LinkOpts::default()).await.unwrap_err().to_string();
             assert!(e.contains("insecure-plain-http"), "bind={b} err={e}");
         }
         for b in ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"] {
@@ -2631,5 +2749,200 @@ token_file = "tok.txt"
         let r = node_get("127.0.0.1", port, "/api/status", "tok-1234567890abcdef", 5).await;
         assert!(r.is_err(), "应报错: {r:?}");
         assert!(r.unwrap_err().contains("上限"), "错误应提到上限");
+    }
+
+    /// 组网链路（TLS 长连接）：hub 监听 + 节点 --link-to → hub 经链路代答；
+    /// 覆盖：双向复用（节点也能看 hub）、/api/nodes 列链路节点、敏感端点 403、非白名单 400、
+    /// 错误 token 不注册、错误指纹连不上
+    #[tokio::test]
+    async fn link_tls_channel_roundtrip_and_auth() {
+        const CL: &str = "cluster-secret-link-123";
+        let hub_base = mk_base("link-hub");
+        let mut hub_ctx = mk_ctx(hub_base.clone(), "tok-hub-123456", false, false);
+        hub_ctx.cluster_token = Some(CL.to_string());
+        let hub_links = hub_ctx.links.clone();
+        let hub_ctx = Arc::new(hub_ctx);
+        let (cder, kder, fp) = crate::link::load_or_create_identity(&hub_base).unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        {
+            let ctx2 = hub_ctx.clone();
+            tokio::spawn(async move {
+                let _ = crate::link::serve_link_listener(tls_listener, ctx2, cder, kder).await;
+            });
+        }
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_http = http_listener.local_addr().unwrap();
+        {
+            let ctx2 = hub_ctx.clone();
+            tokio::spawn(async move {
+                let _ = serve(http_listener, ctx2).await;
+            });
+        }
+
+        // 节点（客户端）：model=m9，tokens 齐全
+        let node_base = mk_base("link-node");
+        std::fs::write(node_base.join("config.toml"), "[model]\nmodel='m9'\napi_base='https://x/v1'\n").unwrap();
+        let mut node_ctx = mk_ctx(node_base.clone(), "tok-node-123456", false, false);
+        node_ctx.cluster_token = Some(CL.to_string());
+        let node_links = node_ctx.links.clone();
+        let node_ctx = Arc::new(node_ctx);
+        {
+            let ctx2 = node_ctx.clone();
+            let pf = node_base.join(crate::link::PIN_FILE);
+            let opts = crate::link::LinkClientOpts {
+                to: tls_addr.to_string(),
+                name: "home".into(),
+                token: CL.into(),
+                pin: Some(fp.clone()),
+            };
+            tokio::spawn(async move {
+                crate::link::run_link_client(opts, ctx2, pf).await;
+            });
+        }
+        let mut up = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if hub_links.get("home").is_some() {
+                up = true;
+                break;
+            }
+        }
+        assert!(up, "hub 没等到节点 home 上线");
+
+        // hub 经链路看节点
+        let (c, b) = http_req(hub_http, "GET", "/api/status?t=tok-hub-123456&node=home", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["model"], "m9");
+
+        // /api/nodes 列出链路节点（link:true）
+        let (c, b) = http_req(hub_http, "GET", "/api/nodes?t=tok-hub-123456", "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let ent = v["nodes"].as_array().unwrap().iter().find(|e| e["name"] == "home").cloned().unwrap_or(Value::Null);
+        assert_eq!(ent["link"], true, "nodes={b}");
+
+        // 敏感端点默认 403（与集群 token 同规则）
+        let (c, b) = http_req(hub_http, "GET", "/api/memory?t=tok-hub-123456&node=home", "", "").await;
+        assert_eq!(c, 403, "body={b}");
+        assert!(b.contains("敏感端点"), "{b}");
+        // 非白名单端点 400
+        let (c, _) = http_req(hub_http, "GET", "/api/events?t=tok-hub-123456&node=home", "", "").await;
+        assert_eq!(c, 400);
+
+        // 反向：节点本地也把 hub 注册成 hub，可经同一连接看 hub
+        assert!(node_links.get(crate::link::HUB_NODE_NAME).is_some(), "节点侧没注册 hub 链路");
+        let nl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_http = nl.local_addr().unwrap();
+        {
+            let ctx2 = node_ctx.clone();
+            tokio::spawn(async move {
+                let _ = serve(nl, ctx2).await;
+            });
+        }
+        let (c, b) = http_req(node_http, "GET", "/api/status?t=tok-node-123456&node=hub", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["model"], "m1");
+
+        // 错误 token → hello 被拒，不注册
+        let bad_base = mk_base("link-bad");
+        let bad_ctx = Arc::new({
+            let mut c = mk_ctx(bad_base.clone(), "tok-bad-123456", false, false);
+            c.cluster_token = Some(CL.to_string());
+            c
+        });
+        {
+            let ctx2 = bad_ctx.clone();
+            let pf = bad_base.join(crate::link::PIN_FILE);
+            let opts = crate::link::LinkClientOpts {
+                to: tls_addr.to_string(),
+                name: "bad".into(),
+                token: "wrong-token-000000".into(),
+                pin: Some(fp.clone()),
+            };
+            tokio::spawn(async move {
+                crate::link::run_link_client(opts, ctx2, pf).await;
+            });
+        }
+        // 错误指纹 → TLS 握手失败，不注册
+        let pinbad_base = mk_base("link-pinbad");
+        let pinbad_ctx = Arc::new({
+            let mut c = mk_ctx(pinbad_base.clone(), "tok-pb-123456", false, false);
+            c.cluster_token = Some(CL.to_string());
+            c
+        });
+        {
+            let ctx2 = pinbad_ctx.clone();
+            let pf = pinbad_base.join(crate::link::PIN_FILE);
+            let opts = crate::link::LinkClientOpts {
+                to: tls_addr.to_string(),
+                name: "pinbad".into(),
+                token: CL.into(),
+                pin: Some("00".repeat(32)),
+            };
+            tokio::spawn(async move {
+                crate::link::run_link_client(opts, ctx2, pf).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(hub_links.get("bad").is_none(), "错误 token 不应注册");
+        assert!(hub_links.get("pinbad").is_none(), "错误指纹不应连上");
+
+        for d in [&hub_base, &node_base, &bad_base, &pinbad_base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// TOFU：不给 --link-pin 时首次连接记住 hub 证书指纹并落盘
+    #[tokio::test]
+    async fn link_tofu_pins_cert_on_first_connect() {
+        const CL: &str = "cluster-secret-tofu-123";
+        let hub_base = mk_base("tofu-hub");
+        let mut hub_ctx = mk_ctx(hub_base.clone(), "tok-th-123456", false, false);
+        hub_ctx.cluster_token = Some(CL.to_string());
+        let hub_links = hub_ctx.links.clone();
+        let hub_ctx = Arc::new(hub_ctx);
+        let (cder, kder, fp) = crate::link::load_or_create_identity(&hub_base).unwrap();
+        let tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tl.local_addr().unwrap();
+        {
+            let ctx2 = hub_ctx.clone();
+            tokio::spawn(async move {
+                let _ = crate::link::serve_link_listener(tl, ctx2, cder, kder).await;
+            });
+        }
+        let node_base = mk_base("tofu-node");
+        let node_ctx = Arc::new({
+            let mut c = mk_ctx(node_base.clone(), "tok-tn-123456", false, false);
+            c.cluster_token = Some(CL.to_string());
+            c
+        });
+        let pin_file = node_base.join(crate::link::PIN_FILE);
+        {
+            let ctx2 = node_ctx.clone();
+            let pf = pin_file.clone();
+            let opts = crate::link::LinkClientOpts {
+                to: tls_addr.to_string(),
+                name: "tofu".into(),
+                token: CL.into(),
+                pin: None,
+            };
+            tokio::spawn(async move {
+                crate::link::run_link_client(opts, ctx2, pf).await;
+            });
+        }
+        let mut up = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if hub_links.get("tofu").is_some() {
+                up = true;
+                break;
+            }
+        }
+        assert!(up, "TOFU 节点没上线");
+        assert_eq!(std::fs::read_to_string(&pin_file).unwrap_or_default().trim(), fp, "TOFU 落盘的指纹应与 hub 证书一致");
+        for d in [&hub_base, &node_base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

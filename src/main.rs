@@ -9,6 +9,7 @@ mod compact;
 mod config;
 mod cron;
 mod dashboard;
+mod link;
 mod exec;
 mod mcp;
 mod memory;
@@ -177,6 +178,21 @@ enum Cmd {
         /// 允许集群 token 读取敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）；默认关闭（仅元数据）
         #[arg(long)]
         cluster_share_content: bool,
+        /// 组网链路监听（hub 侧）：TLS1.3 长连接入口，如 0.0.0.0:8788；内网节点用 --link-to 主动连进来
+        #[arg(long, default_value = "")]
+        link_listen: String,
+        /// 组网链路（客户端侧）：主动连 hub，如 hub.example.com:8788（配合 --link-name；断线自动重连）
+        #[arg(long, default_value = "")]
+        link_to: String,
+        /// 本节点在集群里的名字（--link-to 必填，[A-Za-z0-9_-]{1,32}，不能叫 local/hub）
+        #[arg(long, default_value = "")]
+        link_name: String,
+        /// 链路鉴权 token（默认取 nodes.toml 的 cluster_token；两端必须一致且 >=16 字符）
+        #[arg(long, default_value = "")]
+        link_token: String,
+        /// 固定 hub 证书 SHA-256 指纹（hex，hub 启动时打印）；不给则 TOFU 首次记住并落盘 link_pin.txt
+        #[arg(long, default_value = "")]
+        link_pin: String,
     },
     /// 只读节点 API（服务端角色，无 Web UI）：dashboards/其它节点经 HTTP 拉取本机只读数据；
     /// 每个 lyzbot 可同时当服务端（serve 或 dashboard）和客户端（dashboard 带 nodes.toml）
@@ -196,6 +212,21 @@ enum Cmd {
         /// 允许集群 token 读取敏感端点（聊天正文 /api/sessions/<k>/messages、记忆 /api/memory、日志 /api/logs）；默认关闭（仅元数据）
         #[arg(long)]
         cluster_share_content: bool,
+        /// 组网链路监听（hub 侧）：TLS1.3 长连接入口，如 0.0.0.0:8788；内网节点用 --link-to 主动连进来
+        #[arg(long, default_value = "")]
+        link_listen: String,
+        /// 组网链路（客户端侧）：主动连 hub，如 hub.example.com:8788（配合 --link-name；断线自动重连）
+        #[arg(long, default_value = "")]
+        link_to: String,
+        /// 本节点在集群里的名字（--link-to 必填，[A-Za-z0-9_-]{1,32}，不能叫 local/hub）
+        #[arg(long, default_value = "")]
+        link_name: String,
+        /// 链路鉴权 token（默认取 nodes.toml 的 cluster_token；两端必须一致且 >=16 字符）
+        #[arg(long, default_value = "")]
+        link_token: String,
+        /// 固定 hub 证书 SHA-256 指纹（hex，hub 启动时打印）；不给则 TOFU 首次记住并落盘 link_pin.txt
+        #[arg(long, default_value = "")]
+        link_pin: String,
     },
 }
 
@@ -707,7 +738,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
-        Cmd::Dashboard { bind, allow_write, all, nodes, insecure_plain_http, cluster_share_content } => {
+        Cmd::Dashboard { bind, allow_write, all, nodes, insecure_plain_http, cluster_share_content, link_listen, link_to, link_name, link_token, link_pin } => {
             dashboard::run(
                 &bind,
                 allow_write,
@@ -716,10 +747,17 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 true,
                 insecure_plain_http,
                 cluster_share_content,
+                dashboard::LinkOpts {
+                    listen: if link_listen.is_empty() { None } else { Some(link_listen) },
+                    to: if link_to.is_empty() { None } else { Some(link_to) },
+                    name: link_name,
+                    token: if link_token.is_empty() { None } else { Some(link_token) },
+                    pin: if link_pin.is_empty() { None } else { Some(link_pin) },
+                },
             )
             .await?;
         }
-        Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content } => {
+        Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content, link_listen, link_to, link_name, link_token, link_pin } => {
             dashboard::run(
                 &bind,
                 false,
@@ -728,6 +766,13 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 false,
                 insecure_plain_http,
                 cluster_share_content,
+                dashboard::LinkOpts {
+                    listen: if link_listen.is_empty() { None } else { Some(link_listen) },
+                    to: if link_to.is_empty() { None } else { Some(link_to) },
+                    name: link_name,
+                    token: if link_token.is_empty() { None } else { Some(link_token) },
+                    pin: if link_pin.is_empty() { None } else { Some(link_pin) },
+                },
             )
             .await?;
         }
