@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
 - **微信离线通知补发（12-22）**：微信「会话窗口」外的主动推送会被服务端拒（实测 `ret=-2 prepare failed`，缓存的 context_token 约 1 天不用即失效，不带 token 也救不回；由此 cron/后台任务完成通知在用户久不发言时会丢）。现在 `send_proactive` 失败时落盘 `<profile>/weixin_pending.json`（同文去重、上限 50 条、warn 日志），用户下次在微信发言（新鲜 context_token）时 `flush_pending` 以「📮 N 小时前有一条通知没能及时送达…现在补发」形式补发并清空队列；测试 101→102
 - **会话审计修复批（12-22）**：① 优雅退出——SIGTERM/SIGINT 只停收新消息、等在途本轮回完再退（`install_shutdown_signal` + 三通道循环 `select!`，减少重启丢回复）；② systemd-run `--unit=<name>` 后台任务纳入完成通知（`detect_systemd_unit` 登记 rc=`unit:<name>`；watcher `bg_done_result` 轮询 `systemctl --user is-active`，完了带 Result+journal 尾巴推送；unit 型 24h 上限）；③ 审批结果语义化 `AskOutcome`（AllowOnce/AllowAlways/Denied/Timeout/NoChannel，`reason_cn()`），工具结果与日志如实说明原因（区分拒绝/超时/无通道）；④ 系统提示注入当前通道（QQ/企微/微信/本机）+ 硬规则（不许说没有工具/权限；禁止 in-turn sleep，等待用 cron 最小 1 分钟并直说做不到秒级；用户重复提问先怀疑上次没送达）；⑤ `/skills\` 等尾随反斜杠/标点容错；⑥ send_media 反幻觉 guard 文案自然化；⑦ 空 final_text 不落库（不存空 assistant 消息，兜底占位）；⑧ 单次工具输出上限 30k 字符（`cap_tool_output`，防大输出撑爆内存，曾见 45GB 峰值）；⑨ `/restart` 30 秒内重复触发忽略（防消息重放导致重启环）；测试 99→101（AskOutcome 无通道/拒绝、bg 文件 rc + systemd unit 识别 + cap_tool_output、/skills\ 容错）
@@ -102,7 +104,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/linyize/lyzbot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/linyize/lyzbot/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/linyize/lyzbot/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/linyize/lyzbot/compare/v0.2.0...v0.2.1
