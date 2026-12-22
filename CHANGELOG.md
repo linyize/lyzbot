@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **链路节点分辨（重名处理）**：hello 帧加 `host`（客户端主机名，sanitize 去除控制字符、截 48 字），`LinkConn` 带 `peer`/`host`，`/api/nodes` 链路项输出 `"peer":"ip:port"` 与 `"host":"主机名"`；hub 启动日志连接/断开都带 `peer`+`host`，同名替换时打 `link 同名节点替换: <name> 旧 … → 新 …` 警告；测试 +2（同名替换与 remove_if_same 守卫、hostname sanitize），全套 95→97
 - **组网链路（TLS 长连接，不用 ssh/第三方）**：`src/link.rs`（rustls+ring TLS1.3，自签证书 + SHA-256 指纹固定 / TOFU）——`lyzbot serve/dashboard --link-listen <addr>`（hub 侧监听，首次生成 `<data_dir>/link_cert.pem|link_key.pem` 0600 并打印指纹）+ `--link-to <host:port> --link-name <名> [--link-token <t>] [--link-pin <fp>]`（节点主动出站，断线 1s 起退避封顶 30s 重连）；协议换行 JSON 帧 hello/welcome/req/res/ping/pong（单帧 8MB 上限、20s ping/65s 判死）；hello 带 cluster_token 常数时间校验，同名重连替换旧连接、断开自动摘除；双向复用（hub `?node=<name>` 走链路代答，节点本地注册 `hub` 反向看公网端）；`/api/nodes` 链路项 `link:true`；敏感端点规则同集群 token（messages/memory/logs 默认 403，`--cluster-share-content` 开放）；`--link-token` 可作 cluster_token 来源；新增依赖 rustls/tokio-rustls/rcgen/ring；测试 +5（link.rs 单测 3 + 仪表盘 e2e 2：双向链路/敏感 403/非白名单 400/错 token 不注册/错指纹连不上/TOFU 落盘），全套 90→95；两真实进程冒烟（hub `--link-listen` + node `--link-to`）验证通过
 
 ## [0.3.0] - 2026-12-22

@@ -118,6 +118,10 @@ pub fn load_or_create_identity(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, String)>
 /// 已建立的链路（一条 TLS 连接）：可并发发起请求
 pub struct LinkConn {
     pub name: String,
+    /// 对端地址（hub 侧：客户端 x.x.x.x:port；客户端侧：hub 的 host:port）
+    pub peer: String,
+    /// 对端主机名（客户端 hello 里带上的 hostname；用来分辨同名节点）
+    pub host: String,
     /// 序列化好的帧（带换行）送写任务
     tx: mpsc::UnboundedSender<String>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
@@ -248,7 +252,7 @@ fn handle_frame(conn: &Arc<LinkConn>, v: &Value, handler: &Handler) {
 }
 
 /// 在一条已握手的流上跑帧循环。返回 (LinkConn, 读任务句柄)；读任务结束 = 连接结束
-pub fn spawn_peer<S>(stream: S, name: &str, handler: Handler) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
+pub fn spawn_peer<S>(stream: S, name: &str, peer: &str, host: &str, handler: Handler) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -263,6 +267,8 @@ where
     });
     let conn = Arc::new(LinkConn {
         name: name.to_string(),
+        peer: peer.to_string(),
+        host: host.to_string(),
         tx,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
@@ -397,25 +403,32 @@ pub async fn serve_link_listener(
                 }
             };
             // 只提前读 hello 一帧（客户端在 welcome 之前不会发别的），读完的字节不吞后续帧
-            let name = match link_hello_server(&mut stream, &token).await {
+            let (name, host) = match link_hello_server(&mut stream, &token).await {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!("link {peer}: hello 被拒: {e}");
                     return;
                 }
             };
+            let peer_s = peer.to_string();
             let handler = crate::dashboard::make_link_handler(ctx.clone());
-            let (conn, reader) = spawn_peer(stream, &name, handler);
+            let (conn, reader) = spawn_peer(stream, &name, &peer_s, &host, handler);
+            if let Some(old) = ctx.links.get(&name) {
+                tracing::warn!(
+                    "link 同名节点替换: {name} 旧 {}（host={}）→ 新 {peer_s}（host={host}）",
+                    old.peer, old.host
+                );
+            }
             ctx.links.insert(&name, conn.clone());
-            tracing::info!("link 节点已连接: {name}（{peer}）");
+            tracing::info!("link 节点已连接: {name}（{peer_s}，host={host}）");
             wait_with_heartbeat(&conn, reader).await;
             ctx.links.remove_if_same(&name, &conn);
-            tracing::info!("link 节点已断开: {name}");
+            tracing::info!("link 节点已断开: {name}（{peer_s}，host={host}）");
         });
     }
 }
 
-async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str) -> Result<String, String> {
+async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str) -> Result<(String, String), String> {
     let line = read_line(s, 64 * 1024, HELLO_TIMEOUT).await?;
     let v: Value = serde_json::from_str(&line).map_err(|_| "hello 不是 JSON".to_string())?;
     if v["t"].as_str() != Some("hello") {
@@ -433,7 +446,26 @@ async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: 
     s.write_all(format!("{}\n", json!({"t": "welcome", "ok": true})).as_bytes())
         .await
         .map_err(|e| format!("发 welcome 失败: {e}"))?;
-    Ok(name)
+    let host = sanitize_host(v["host"].as_str().unwrap_or(""));
+    Ok((name, host))
+}
+
+/// hello 里附带的 hostname：去掉控制字符/限制长度（纯展示用途，不参与鉴权）
+fn sanitize_host(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(48).collect()
+}
+
+/// 本机主机名（Linux /proc，Windows COMPUTERNAME）
+pub fn local_hostname() -> String {
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
 }
 
 // ---------------- 客户端侧 ----------------
@@ -586,7 +618,10 @@ async fn link_client_once(opts: &LinkClientOpts, ctx: &Arc<crate::dashboard::Ctx
         }
     }
     // hello
-    let hello = format!("{}\n", json!({"t": "hello", "name": opts.name, "token": opts.token}));
+    let hello = format!(
+        "{}\n",
+        json!({"t": "hello", "name": opts.name, "token": opts.token, "host": local_hostname()})
+    );
     stream.write_all(hello.as_bytes()).await.map_err(|e| anyhow!("发 hello 失败: {e}"))?;
     let line = read_line(&mut stream, 64 * 1024, HELLO_TIMEOUT).await.map_err(|e| anyhow!(e))?;
     let v: Value = serde_json::from_str(&line).map_err(|_| anyhow!("welcome 不是 JSON"))?;
@@ -595,7 +630,7 @@ async fn link_client_once(opts: &LinkClientOpts, ctx: &Arc<crate::dashboard::Ctx
     }
     tracing::info!("link 已连上 hub {}（节点名 {}）", opts.to, opts.name);
     let handler = crate::dashboard::make_link_handler(ctx.clone());
-    let (conn, reader) = spawn_peer(stream, &opts.name, handler);
+    let (conn, reader) = spawn_peer(stream, &opts.name, &opts.to, &local_hostname(), handler);
     // 本地 dashboard 也能经这条链路看 hub
     ctx.links.insert(HUB_NODE_NAME, conn.clone());
     wait_with_heartbeat(&conn, reader).await;
@@ -638,6 +673,44 @@ mod tests {
             assert_eq!(m, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_conn(name: &str, peer: &str, host: &str) -> Arc<LinkConn> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Arc::new(LinkConn {
+            name: name.into(),
+            peer: peer.into(),
+            host: host.into(),
+            tx,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            last_rx: AtomicU64::new(now_secs()),
+        })
+    }
+
+    #[test]
+    fn registry_same_name_replaces_and_remove_guard() {
+        let reg = LinkRegistry::default();
+        let a = fake_conn("home", "1.1.1.1:1", "pc-a");
+        let b = fake_conn("home", "2.2.2.2:2", "pc-b");
+        reg.insert("home", a.clone());
+        reg.insert("home", b.clone());
+        assert_eq!(reg.names(), vec!["home".to_string()]);
+        let cur = reg.get("home").unwrap();
+        assert_eq!(cur.host, "pc-b");
+        assert_eq!(cur.peer, "2.2.2.2:2");
+        // 旧连接断开时不能误删新连接
+        reg.remove_if_same("home", &a);
+        assert!(reg.get("home").is_some());
+        reg.remove_if_same("home", &b);
+        assert!(reg.get("home").is_none());
+    }
+
+    #[test]
+    fn hostname_helpers() {
+        assert_eq!(sanitize_host("pc\u{1}\n-a\t"  ), "pc-a".to_string());
+        assert_eq!(sanitize_host(&"x".repeat(100)).len(), 48);
+        assert!(!local_hostname().contains('\n'));
     }
 
     #[test]

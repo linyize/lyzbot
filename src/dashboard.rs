@@ -1020,7 +1020,11 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
             continue;
         }
         seen.push(name.clone());
-        out.push(json!({"name": name, "local": false, "url": "", "chain": name, "link": true}));
+        let (peer, host) = match ctx.links.get(&name) {
+            Some(c) => (c.peer.clone(), c.host.clone()),
+            None => (String::new(), String::new()),
+        };
+        out.push(json!({"name": name, "local": false, "url": "", "chain": name, "link": true, "peer": peer, "host": host}));
     }
     if tree {
         if let Some(ct) = ctx.cluster_token.clone() {
@@ -2821,6 +2825,9 @@ token_file = "tok.txt"
         let v: Value = serde_json::from_str(&b).unwrap();
         let ent = v["nodes"].as_array().unwrap().iter().find(|e| e["name"] == "home").cloned().unwrap_or(Value::Null);
         assert_eq!(ent["link"], true, "nodes={b}");
+        // 链路节点带 peer（对端地址）与 host（客户端主机名），同名时据此分辨
+        assert!(ent["peer"].as_str().unwrap_or("").starts_with("127.0.0.1:"), "peer 缺失: {b}");
+        assert!(ent["host"].is_string(), "host 缺失: {b}");
 
         // 敏感端点默认 403（与集群 token 同规则）
         let (c, b) = http_req(hub_http, "GET", "/api/memory?t=tok-hub-123456&node=home", "", "").await;

@@ -207,6 +207,13 @@ curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=h
 
 **多跳**：`?node=home:lab`（home 自己也能看 lab 时才通；最多 3 跳）。
 
+**重名节点怎么分辨**：
+- 节点名（`--link-name`）是集群内唯一键：**同名后连上来的会替换先连的**（日志 `link 同名节点替换: home 旧 <ip:port>(host=…) → 新 <ip:port>(host=…)`；旧节点会被动下线、需自己重连）；两个同名节点不能同时在线
+- 若确实分不出名（如多台同名主机），`/api/nodes` 的链路节点带两个分辨字段：
+  - `"peer"`：对方连进来的地址 `x.x.x.x:端口`（NAT 后是出口 IP）
+  - `"host"`：对方 hello 里自报的主机名（`/proc/sys/kernel/hostname` 或 `COMPUTERNAME`）
+- 最稳的办法还是**给每个节点起唯一名**（如 `lab-01`、`lab-02`），名字带用途/位置/编号；hub 日志里每次连接/断开都带 `peer` 和 `host`，排查时看日志即可对上号
+
 ---
 
 ## 5. 运维手册
