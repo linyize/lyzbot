@@ -1,0 +1,269 @@
+# lyzbot 组网链路部署指南（服务节点 + 客户端节点）
+
+> 适用：lyzbot **0.4.0+**（含 `--link-*` 的版本）。不需要 ssh 隧道、不需要 tailscale/frp，链路是 lyzbot 自建的 **TLS 1.3 加密长连接**（rustls + ring，自签证书 + 指纹固定）。
+> 形态：**一台公网 hub（服务节点） + N 台内网客户端节点**。客户端主动出站连 hub（NAT 后可用），一条连接双向只读互看。
+> 全链路**只读**：跨节点写操作一律不支持；聊天正文/记忆/日志默认不开放（见 §6）。
+
+---
+
+## 0. 拓扑
+
+```
+                        公网 hub（有公网 IP 的机器）
+            ┌──────────────────────────────────────────────┐
+            │  lyzbot serve                                │
+            │    --bind 127.0.0.1:8787   (只读 HTTP API)   │
+            │    --link-listen 0.0.0.0:8788 (TLS 长连接口) │
+            │  数据: ~/.lyzbot/nodes.toml: cluster_token   │
+            └───────▲──────────────▲──────────────▲────────┘
+                    │ TLS 出站     │              │
+        ┌───────────┴──┐   ┌───────┴──────┐  ┌────┴─────────┐
+        │ 内网节点 home │   │ 内网节点 lab │  │ …（N 个都行） │
+        │ serve        │   │ serve        │  │               │
+        │ --link-to    │   │ --link-to    │  │               │
+        │ --link-name  │   │ --link-name  │  │               │
+        └──────────────┘   └──────────────┘  └───────────────┘
+```
+
+- 方向固定：**客户端出站 → hub**（客户端不需要公网可达、不需要开任何入站端口）
+- 认证：`cluster_token`（两端必须一致）
+- 指纹：客户端用 `--link-pin` 固定 hub 证书 SHA-256；不给则 TOFU 首次记住
+
+---
+
+## 1. 前置条件
+
+| 项 | hub（公网） | 客户端（内网） |
+|---|---|---|
+| 网络 | 有公网 IP / 能被人连到 8788 端口 | 能出站访问 hub:8788 即可 |
+| 二进制 | lyzbot 0.4.0+ | 同左 |
+| 端口 | 打开 **8788/tcp**（若不需要跨机看，8787 不用对外） | 无 |
+| 数据 | `~/.lyzbot/`（默认 profile） | 同左 |
+
+版本核对：`lyzbot --version`；`lyzbot serve --help | grep link` 应能看到 `--link-listen/--link-to/...`。
+
+---
+
+## 2. 部署 hub（服务节点，公网机）
+
+### 2.1 生成集群 token
+
+```bash
+openssl rand -hex 16      # 32 位 hex，记下来，两端都要用同一个
+```
+
+### 2.2 写 `~/.lyzbot/nodes.toml`
+
+```bash
+mkdir -p ~/.lyzbot
+cat > ~/.lyzbot/nodes.toml <<'EOF'
+cluster_token = "把上面生成的32位hex贴这里"
+EOF
+chmod 600 ~/.lyzbot/nodes.toml
+```
+
+> 顶层 `cluster_token` 就是链路鉴权 token（≥16 字符）。也可以不写文件，直接用 `--link-token <t>` 传，效果一样。
+
+### 2.3 试跑一次，记下证书指纹
+
+```bash
+lyzbot serve --bind 127.0.0.1:8787 --link-listen 0.0.0.0:8788
+```
+
+启动输出里会有：
+
+```
+link 监听 0.0.0.0:8788（TLS1.3，自签 + 指纹固定）
+  证书指纹 SHA-256: <64位 hex ← 客户端 --link-pin 用这个>
+```
+
+- 指纹来自 `~/.lyzbot/link_cert.pem`（首次启动自动生成，**0600**，私钥 `link_key.pem` 同权限）
+- Ctrl-C 停掉，改写成 systemd 常驻 ↓
+
+### 2.4 systemd 常驻（用户级）
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/lyzbot-hub.service <<'EOF'
+[Unit]
+Description=lyzbot cluster hub (serve + link-listen)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lyzbot serve --bind 127.0.0.1:8787 --link-listen 0.0.0.0:8788
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+loginctl enable-linger $USER          # 退出 ssh 也常驻
+systemctl --user daemon-reload
+systemctl --user enable --now lyzbot-hub
+systemctl --user status lyzbot-hub --no-pager | head -12
+journalctl --user -u lyzbot-hub -n 20 --no-pager   # 看指纹 & 启动信息
+```
+
+### 2.5 防火墙 / 安全组
+
+只放行 **8788/tcp**（链路），其余（8787）只绑回环不要对外。
+
+```bash
+# ufw 示例
+sudo ufw allow 8788/tcp
+# 云服务器：在安全组里只允许 8788；如能限定来源 IP 更好
+```
+
+### 2.6 hub 侧快速验证（还在 hub 本机）
+
+```bash
+TOK=$(cat ~/.lyzbot/dashboard_token)                        # hub 本机 token
+curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
+# 期望：{"nodes":[{"name":"local","local":true,...}],"cluster":true}
+```
+
+> dashboard_token 是 hub 自己的本机 API token（`ls ~/.lyzbot/dashboard_token`）；和 `cluster_token` 不是一回事。
+
+---
+
+## 3. 配置客户端节点（内网机）
+
+### 3.1 一条命令试跑
+
+```bash
+lyzbot serve --link-to <hub公网IP或域名>:8788 \
+             --link-name home \
+             --link-token <和 hub 相同的 cluster_token> \
+             --link-pin <hub 启动时打印的 SHA-256 指纹>
+```
+
+- `--link-name`：这个节点在集群里的名字（`[A-Za-z0-9_-]{1,32}`，不能叫 `local`/`hub`；多节点别重名）
+- `--link-token`：不给就用客户端本机 `~/.lyzbot/nodes.toml` 的 `cluster_token`
+- `--link-pin`：**强烈建议给**。不给则 TOFU：首次连上记住并写 `~/.lyzbot/link_pin.txt`（0600），之后自动校验
+- 断线自动重连（1s 起指数退避，封顶 30s）
+- 这个命令同时起本地只读 HTTP API（默认 `127.0.0.1:8787`，只绑回环）——也可以只当链路客户端
+
+> 想在客户端本机看 dashboard UI：换成 `lyzbot dashboard --link-to ... --link-name ... --link-token ... --link-pin ...`
+> （dashboard = 客户端+服务端一体，界面里节点下拉会出现 `hub`）
+
+### 3.2 systemd 常驻（客户端）
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/lyzbot-link.service <<'EOF'
+[Unit]
+Description=lyzbot cluster node (serve + link-to hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lyzbot serve \
+  --link-to HUB_IP:8788 \
+  --link-name home \
+  --link-token CLUSTER_TOKEN_HERE \
+  --link-pin CERT_FINGERPRINT_HERE
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+loginctl enable-linger $USER
+systemctl --user daemon-reload
+systemctl --user enable --now lyzbot-link
+journalctl --user -u lyzbot-link -n 10 --no-pager   # 看到 "link 已连上 hub"
+```
+
+（如果这台机已经在跑 QQ/企微/微信 的 lyzbot 服务，互不影响：那是各自的 unit，链路是独立进程。）
+
+### 3.3 hub 侧验证节点上线
+
+```bash
+journalctl --user -u lyzbot-hub -n 20 --no-pager | grep link
+#   "link 节点已连接: home（x.x.x.x:端口）"
+
+curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
+#   应出现 {"name":"home","link":true,"local":false,"chain":"home","url":""}
+
+curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=home"
+#   应返回节点的 /api/status JSON（model/通道/会话数…）
+```
+
+---
+
+## 4. 日常使用
+
+**hub 的 dashboard**：`lyzbot dashboard --bind 127.0.0.1:8787`（本机开浏览器），顶栏节点下拉出现各链路节点；或者 hub 一直用 `serve`（无 UI）也完全可以，用 curl / cluster 工具即可。
+
+**cluster 工具（agent 用）**：hub 上装好 `cluster` 工具后：
+- `action=check` → 全节点可达性巡检（✅/❌ + model/cron 概况）
+- `action=status node=home` / `sessions node=home` / `usage node=home` …
+- 就是普通 `?node=` 代理，链路节点与 nodes.toml 节点统一走同一入口
+
+**反向看 hub**：客户端本机上 `curl -H "Authorization: Bearer <node自己的dashboard_token>" "http://127.0.0.1:8787/api/status?node=hub"` —— 一条链路双向。
+
+**多跳**：`?node=home:lab`（home 自己也能看 lab 时才通；最多 3 跳）。
+
+---
+
+## 5. 运维手册
+
+| 操作 | 命令/说明 |
+|---|---|
+| 看链路日志 | hub：`journalctl --user -u lyzbot-hub -f`；节点：`journalctl --user -u lyzbot-link -f`（连接/断开/拒绝原因） |
+| 节点改名 | 改 `--link-name` 重启节点即可（hub 同名自动替换旧连接） |
+| 换 token | 改 hub `nodes.toml` 的 `cluster_token`（或 `--link-token`）并重启 hub；**所有节点同步改 `--link-token` 重启**（不然 hello 被拒） |
+| 换证书 | 删 hub `~/.lyzbot/link_cert.pem`+`link_key.pem` 重启 → 指纹变；各节点更新 `--link-pin`（或删 `~/.lyzbot/link_pin.txt` 重新 TOFU） |
+| 节点掉线 | 自动重连；hub 侧 `/api/nodes` 里自动摘除该节点（日志 `link 节点已断开`） |
+| TOFU 指纹存哪 | 客户端 `~/.lyzbot/link_pin.txt` |
+| 停止 | `systemctl --user disable --now lyzbot-hub` / `lyzbot-link` |
+
+---
+
+## 6. 安全说明（默认值）
+
+- 端口只开 8788（TLS），8787 只绑 127.0.0.1；纯明文的 HTTP 端口**不要**对外（绑定非回环会被 lyzbot 默认拒绝）
+- TLS：TLS 1.3 自签证书；客户端固定指纹（防中间人）；握手后第一帧 hello 带 `cluster_token` 做常数时间校验
+- **只读**：链路只允许只读白名单端点（status/sessions/usage/cron/memory/subagents/profiles/logs/skills/tools + sessions/<k>/messages）；写操作一律不支持
+- **敏感端点默认 403**：聊天正文（messages）、记忆（memory）、日志（logs）对集群 token 一律拒绝；要开放就在**被看的那一端**启动参数加 `--cluster-share-content`（例如 hub 端 `serve --link-listen ... --cluster-share-content`，或节点端 `serve --link-to ... --cluster-share-content`）
+- 建议：`cluster_token` 只发给可信机器；`nodes.toml`/`link_key.pem` 都要 `chmod 600`（加载时会提示权限过宽）
+
+---
+
+## 7. 故障排查
+
+| 现象 | 原因/处理 |
+|---|---|
+| `--link-listen 需要 cluster_token` | hub 没配：写 `~/.lyzbot/nodes.toml` 顶层 `cluster_token` 或加 `--link-token` |
+| 节点日志 `TLS 握手失败（证书指纹不匹配？）` | `--link-pin` 与 hub 打印的指纹不一致；或 hub 删过证书没同步 |
+| 节点日志 `hub 拒绝: token 不匹配` | 两端 `cluster_token` 不一致 |
+| 节点日志 `连接 ... 超时/失败` | 8788 端口没放行/安全组/防火墙；地址写错 |
+| hub `/api/nodes` 里没有该节点 | 看节点日志是否连上；节点名是否非法（不能 `local`/`hub`）；是否跟别的节点重名互相顶替 |
+| `?node=home` 返回 502 `链路不可达` | 链路刚断正在重连（日志可见）；等几秒重试 |
+| `?node=home` 返回 403 敏感端点 | 默认不共享 messages/memory/logs；在被看端加 `--cluster-share-content` |
+| `?node=home` 返回 404 未知节点 | hub 上没这条链路（还没连上/名字写错） |
+| `服务启动报「不支持 --link-listen」` | 版本太老，需 0.4.0+ |
+
+---
+
+## 8. 附：一页速查
+
+```bash
+# hub
+openssl rand -hex 16                                    # → cluster_token
+echo 'cluster_token = "<token>"' > ~/.lyzbot/nodes.toml && chmod 600 ~/.lyzbot/nodes.toml
+lyzbot serve --bind 127.0.0.1:8787 --link-listen 0.0.0.0:8788
+#   ↑ 记下打印的 SHA-256 指纹；防火墙开 8788/tcp
+
+# 每个客户端
+lyzbot serve --link-to <hub-ip>:8788 --link-name <name> \
+             --link-token <token> --link-pin <指纹>
+
+# 验证（hub 上）
+TOK=$(cat ~/.lyzbot/dashboard_token)
+curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
+curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<name>"
+```
