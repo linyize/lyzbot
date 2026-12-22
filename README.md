@@ -102,6 +102,26 @@ token_file = "/path/to/strix/dashboard_token"   # 或 token = "<32 hex>"
 - **远端响应体上限 4MB**（`node_get` 逐块读，超限报错），防恶意/故障远端撑爆内存。
 - `nodes.toml` 权限过宽（组/其他可读）时加载会给 ⚠️ 提示（建议 `chmod 600`）。
 
+### 组网链路（TLS 长连接，不用 ssh/第三方）
+
+不依赖 ssh 隧道也能把**内网节点**挂到**公网 hub**：内网节点主动出站建一条加密长连接，hub 经这条连接只读访问它（`?node=<节点名>`）。协议、TLS 与鉴权都在 lyzbot 内实现（`src/link.rs`，rustls + ring，TLS 1.3 自签证书 + 指纹固定）。
+
+```bash
+# hub（公网机）：serve 起只读 API + 链路监听（cluster_token 必须有：nodes.toml 顶层或 --link-token）
+lyzbot serve --bind 127.0.0.1:8787 --link-listen 0.0.0.0:8788
+#   → 启动打印「证书指纹 SHA-256: <64位hex>」，节点 --link-pin 用它
+
+# 内网节点：本地只读 API + 主动连 hub（断线自动重连，1s 起退避封顶 30s）
+lyzbot serve --link-to hub.example.com:8788 --link-name home \
+             --link-token <同一个 cluster_token> --link-pin <hub 指纹>
+```
+
+- **双向**：一条连接两个方向都能发只读请求——hub 上 `?node=home` 看节点；节点本地也会把 hub 注册成 `hub`，`?node=hub` 反向看公网端
+- **鉴权**：TLS 建连后第一帧 `hello` 带 `cluster_token`（常数时间比较），对端必须持有同一 token；集群 token 的敏感端点规则不变（messages/memory/logs 默认 403，`--cluster-share-content` 才开放）
+- **证书**：hub 首次启动在 `<data_dir>/link_cert.pem`+`link_key.pem`（0600）生成自签证书并打印 SHA-256 指纹；节点用 `--link-pin` 固定，**不给 pin 则 TOFU**（首次连接记住并写 `<data_dir>/link_pin.txt`，之后指纹不符直接握手失败）
+- 链路节点在 `/api/nodes` 里带 `"link": true`、`url` 为空；同名重连自动替换旧连接；断开后自动从节点列表摘除
+- 帧格式：换行分隔 JSON（`hello`/`welcome`/`req`/`res`/`ping`/`pong`），单帧上限 8MB；每 20s ping、65s 无入站帧判死
+
 ## 工具协议（子进程 JSONL）
 
 `~/.lyzbot/tools/<name>.json`：
