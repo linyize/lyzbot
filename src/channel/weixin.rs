@@ -39,6 +39,13 @@ const ILINK_APP_CLIENT_VERSION: u32 = (1 << 16) | 0;
 const CHANNEL_VERSION: &str = "lyzbot-0.1.0";
 const BOT_AGENT: &str = "lyzbot/0.1.0";
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -789,8 +796,101 @@ impl WeixinClient {
     }
 
     /// 主动推送（cron / 后台任务 / 重启确认用；无 context_token 时用缓存的）
+    ///
+    /// 微信「会话窗口」外的主动推送会被服务端拒（实测 ret=-2 prepare failed，缓存 token
+    /// 约 1 天未刷新即失效，且不带 context_token 也救不回来）→ 落盘到离线待补发队列，
+    /// 等用户下次在微信发言（带上新鲜 context_token）时由 flush_pending 补发。
     pub async fn send_proactive(&self, target: &Target, content: &str) -> Result<()> {
-        self.respond(target, "", content).await
+        match self.respond(target, "", content).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.enqueue_pending(target.user(), content);
+                tracing::warn!("微信主动推送未送达，已存入离线待补发队列（用户下次发言时补发）: {e:#}");
+                Err(e)
+            }
+        }
+    }
+
+    fn pending_path(&self) -> PathBuf {
+        self.dir.join("weixin_pending.json")
+    }
+
+    /// 入队一条离线通知（同用户同文本去重——重启确认这类循环重试会多次调用；上限 50 条）
+    pub fn enqueue_pending(&self, to: &str, text: &str) {
+        let mut v: Vec<Value> = std::fs::read_to_string(self.pending_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if v.iter().any(|x| x["to"] == to && x["text"] == text) {
+            return;
+        }
+        v.push(json!({"to": to, "ts": unix_now(), "text": text}));
+        if v.len() > 50 {
+            let cut = v.len() - 50;
+            v.drain(0..cut);
+        }
+        if let Err(e) = self.save_pending(&v) {
+            tracing::warn!("写离线待补发队列失败: {e}");
+        }
+    }
+
+    fn save_pending(&self, v: &[Value]) -> std::io::Result<()> {
+        let p = self.pending_path();
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(v).unwrap_or_default())?;
+        std::fs::rename(&tmp, &p)
+    }
+
+    /// 用户刚发来消息（有新鲜 context_token）→ 补发离线队列里给该用户的通知。
+    /// 返回成功补发条数；中途某条失败即停（剩余留待下次）。
+    pub async fn flush_pending(&self, target: &Target, context_token: &str) -> usize {
+        if context_token.is_empty() {
+            return 0;
+        }
+        let to = target.user();
+        let items: Vec<Value> = std::fs::read_to_string(self.pending_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if items.is_empty() {
+            return 0;
+        }
+        let mut sent = 0usize;
+        let mut remaining: Vec<Value> = Vec::new();
+        let mut failed = false;
+        for item in items {
+            if failed || item["to"] != to {
+                remaining.push(item);
+                continue;
+            }
+            let text = item["text"].as_str().unwrap_or("").to_string();
+            let mins = unix_now().saturating_sub(item["ts"].as_u64().unwrap_or(0)) / 60;
+            let when = if mins < 1 {
+                "刚才".to_string()
+            } else if mins < 120 {
+                format!("{mins} 分钟前")
+            } else if mins < 2880 {
+                format!("{} 小时前", mins / 60)
+            } else {
+                format!("{} 天前", mins / 1440)
+            };
+            let msg = format!("📮 {when}有一条通知没能及时送达（微信不在会话窗口），现在补发：\n{text}");
+            match self.respond(target, context_token, &msg).await {
+                Ok(()) => sent += 1,
+                Err(e) => {
+                    tracing::warn!("离线通知补发失败（保留待下次）: {e:#}");
+                    failed = true;
+                    remaining.push(item);
+                }
+            }
+        }
+        if let Err(e) = self.save_pending(&remaining) {
+            tracing::warn!("写离线待补发队列失败: {e}");
+        }
+        if sent > 0 {
+            tracing::info!("✅ 微信离线通知补发 {sent} 条");
+        }
+        sent
     }
 
     /// 发送本地附件（图片/视频/文件）：AES-128-ECB 加密上传 CDN 后在 sendmessage 中引用
@@ -1489,6 +1589,78 @@ mod tests {
         assert_eq!(item4["type"], 4);
         assert_eq!(item4["file_item"]["file_name"], "report.pdf");
         assert_eq!(item4["file_item"]["len"], "18");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proactive_ret2_queued_then_flushed_on_next_message() {
+        // 1) 会话窗口外主动推送被服务端拒（ret=-2 prepare failed）→ 入离线待补发队列（同文去重）
+        // 2) 用户发言后 flush_pending 用新鲜 token 补发成功并清空队列
+        let fail = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let fail2 = fail.clone();
+        let mock = spawn_mock(move |_m, path, _body| {
+            let json_hdr = vec![("Content-Type".to_string(), "application/json".to_string())];
+            let j = |v: Value| (json_hdr.clone(), v.to_string().into_bytes());
+            if path.contains("sendmessage") {
+                let n = fail2.load(std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    fail2.store(n - 1, std::sync::atomic::Ordering::SeqCst);
+                    return j(json!({"ret": -2, "errmsg": "prepare failed"}));
+                }
+                return j(json!({"ret": 0, "message_id": "m-out"}));
+            }
+            j(json!({}))
+        });
+        let dir = tmp_dir("pending");
+        let cdn_base = format!("{}/c2c", mock.base);
+        let client =
+            WeixinClient::with_bases(WeixinCfg::default(), &mock.base, &cdn_base, dir.clone());
+        client.set_session_for_test(Session {
+            bot_id: "b@im.bot".into(),
+            bot_token: "tok".into(),
+            base_url: String::new(),
+            user_id: "u@im.wechat".into(),
+        });
+        let target = Target::Single("u@im.wechat".into());
+
+        // 主动推送被拒 → Err + 入队；同文重复调用只留一条
+        assert!(client.send_proactive(&target, "后台任务完成").await.is_err());
+        assert!(client.send_proactive(&target, "后台任务完成").await.is_err());
+        let pend: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("weixin_pending.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pend.as_array().unwrap().len(), 1);
+        assert_eq!(pend[0]["text"], "后台任务完成");
+
+        // 用户发言后补发：📮 前缀 + 新 context_token + 队列清空
+        let n = client.flush_pending(&target, "ctx-new").await;
+        assert_eq!(n, 1);
+        let sm = mock.find("sendmessage");
+        let last: Value = serde_json::from_slice(&sm.last().unwrap().3).unwrap();
+        assert_eq!(last["msg"]["context_token"], "ctx-new");
+        let txt = last["msg"]["item_list"][0]["text_item"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(txt.contains("📮") && txt.contains("后台任务完成"), "{txt}");
+        let pend2: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("weixin_pending.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pend2.as_array().unwrap().len(), 0);
+
+        // 空 context_token 不补发；别人的消息不消费我的队列
+        client.enqueue_pending("u@im.wechat", "另一条");
+        assert_eq!(client.flush_pending(&target, "").await, 0);
+        assert_eq!(
+            client
+                .flush_pending(&Target::Single("other@im.wechat".into()), "ctx-x")
+                .await,
+            0
+        );
+        // 正常用户发言 → 这条能被补发
+        assert_eq!(client.flush_pending(&target, "ctx-new2").await, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

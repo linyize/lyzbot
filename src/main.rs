@@ -1819,6 +1819,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 let _ = c3.respond(&inb.target, &inb.context_token, &format!("[附件发送失败: {p} — {e}]")).await;
                             }
                         }
+                        // 用户刚发言 → context_token 新鲜，补发离线期间没送达的通知（会话窗口外主动推送被拒的）
+                        let _flushed = c3.flush_pending(&inb.target, &inb.context_token).await;
                         // terminal background 任务完成 → 主动推送到会话
                         for j in bg_jobs.into_inner().unwrap() {
                             let c5 = c3.clone();
