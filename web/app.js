@@ -367,10 +367,16 @@
     const list = d.nodes || [];
     if (list.length <= 1) return; // 没配远端节点不显示选择器
     const sel = $("node-sel");
+    // 别名可重复：同名时标签附节点 id 前 6 位区分
+    const nameCount = {};
+    list.forEach((n) => {
+      if (!n.local) nameCount[n.name] = (nameCount[n.name] || 0) + 1;
+    });
     sel.innerHTML = list
       .map((n) => {
         if (n.local) return `<option value="" selected>本机</option>`;
-        const label = n.chain && n.chain.includes(":") ? `${n.name}（经 ${n.chain.split(":").slice(0, -1).join("→")}）` : n.name;
+        let label = n.chain && n.chain.includes(":") ? `${n.name}（经 ${n.chain.split(":").slice(0, -1).join("→")}）` : n.name;
+        if (n.id && nameCount[n.name] > 1) label += ` · ${String(n.id).slice(0, 6)}`;
         return `<option value="${esc(n.chain || n.name)}">${esc(label)}</option>`;
       })
       .join("");

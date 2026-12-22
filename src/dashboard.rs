@@ -62,8 +62,10 @@ pub struct Ctx {
     pub cluster_share_content: bool,
     /// 是否提供 Web UI（dashboard=true；`lyzbot serve` 服务端角色=false，只回 /api/*）
     pub ui: bool,
-    /// 组网链路：节点名 → 已建立的 TLS 长连接（hub：入站客户端；客户端：`hub`）
+    /// 组网链路：节点 id → 已建立的 TLS 长连接（hub：入站客户端；客户端：`hub`）
     pub links: std::sync::Arc<crate::link::LinkRegistry>,
+    /// 本节点唯一 id（[0-9a-f]{8,32}，仅链路启用时生成，<data_dir>/link_node_id）
+    pub node_id: String,
 }
 
 /// `lyzbot dashboard` / `serve` 的组网链路参数（`--link-listen`/`--link-to`/…）
@@ -155,10 +157,14 @@ pub async fn run(
             }
         }
     };
-    // --link-token 也可作集群 token 来源（默认仍取 nodes.toml 的 cluster_token）
+    // --link-token 也可作 cluster token 来源（默认仍取 nodes.toml 的 cluster_token）
     let cluster_token = cfg.cluster_token.clone().or_else(|| {
         link.token.clone().filter(|s| !s.is_empty())
     });
+    // 组网链路启用时生成本节点唯一 id（别名可重复，身份用 id）
+    let link_on = link.listen.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || link.to.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let node_id = if link_on { crate::link::load_or_create_node_id(&data_dir)? } else { String::new() };
     let ctx = Arc::new(Ctx {
         base,
         current: crate::config::profile(),
@@ -170,6 +176,7 @@ pub async fn run(
         cluster_share_content,
         ui,
         links: Arc::new(crate::link::LinkRegistry::default()),
+        node_id: node_id.clone(),
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
     if ctx.ui {
@@ -221,6 +228,7 @@ pub async fn run(
         };
         let opts = crate::link::LinkClientOpts {
             to,
+            id: node_id.clone(),
             name: link.name.clone(),
             token: tok,
             pin: link.pin.clone().filter(|s| !s.is_empty()),
@@ -491,12 +499,25 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) 
         return Resp::err(400, &format!("节点代理不支持该端点: {path}"));
     }
     let target = proxy_target(path, q, &hops);
-    // 组网链路节点（TLS 长连接）优先于 nodes.toml 里的 http 节点
-    if let Some(conn) = ctx.links.get(name) {
-        return match conn.request(&target, Duration::from_secs(5)).await {
-            Ok(r) => Resp::text(r.code, &r.ctype, r.body),
-            Err(e) => Resp::err(502, &format!("节点 {} 链路不可达: {e}", name)),
-        };
+    // 组网链路节点（TLS 长连接）优先于 nodes.toml 里的 http 节点；先按节点 id，再按别名（唯一才命中）
+    match ctx.links.resolve(name) {
+        crate::link::Resolved::Found(conn) => {
+            return match conn.request(&target, Duration::from_secs(5)).await {
+                Ok(r) => Resp::text(r.code, &r.ctype, r.body),
+                Err(e) => Resp::err(502, &format!("节点 {} 链路不可达: {e}", name)),
+            };
+        }
+        crate::link::Resolved::Ambiguous(list) => {
+            let cands: Vec<String> = list
+                .iter()
+                .map(|c| format!("{}（别名 {}，host {}）", c.id, c.name, c.host))
+                .collect();
+            return Resp::err(
+                400,
+                &format!("节点别名重复: {name} 有 {} 个在线，请改用节点 id（?node=<id>）: {}", list.len(), cands.join(", ")),
+            );
+        }
+        crate::link::Resolved::None => {}
     }
     let Some(node) = ctx.nodes.iter().find(|n| n.name == name) else {
         return Resp::err(404, &format!("未知节点: {name}（请在 nodes.toml 里登记，或 --link-to/--link-listen 建立链路）"));
@@ -1014,17 +1035,18 @@ async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
         seen.push(n.name.clone());
         out.push(json!({"name": n.name, "local": false, "url": n.url, "chain": n.name}));
     }
-    // 组网链路节点（TLS 长连接）：hub 上是入站客户端，客户端上是 hub
-    for name in ctx.links.names() {
-        if seen.iter().any(|s| s == &name) {
+    // 组网链路节点（TLS 长连接）：hub 上是入站客户端，客户端上是 hub。
+    // name 是别名（可重复）；id 唯一；chain=id（路由用，?node=<id>）
+    for c in ctx.links.all() {
+        if seen.iter().any(|s| s == &c.id) {
             continue;
         }
-        seen.push(name.clone());
-        let (peer, host) = match ctx.links.get(&name) {
-            Some(c) => (c.peer.clone(), c.host.clone()),
-            None => (String::new(), String::new()),
-        };
-        out.push(json!({"name": name, "local": false, "url": "", "chain": name, "link": true, "peer": peer, "host": host}));
+        seen.push(c.id.clone());
+        out.push(json!({
+            "name": c.name, "local": false, "url": "",
+            "chain": c.id, "id": c.id, "link": true,
+            "peer": c.peer, "host": c.host,
+        }));
     }
     if tree {
         if let Some(ct) = ctx.cluster_token.clone() {
@@ -1488,6 +1510,7 @@ mod tests {
             cluster_share_content: false,
             ui: true,
             links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
+            node_id: String::new(),
         }
     }
 
@@ -1503,6 +1526,7 @@ mod tests {
             cluster_share_content: false,
             ui: true,
             links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
+            node_id: String::new(),
         }
     }
 
@@ -2764,6 +2788,7 @@ token_file = "tok.txt"
         let hub_base = mk_base("link-hub");
         let mut hub_ctx = mk_ctx(hub_base.clone(), "tok-hub-123456", false, false);
         hub_ctx.cluster_token = Some(CL.to_string());
+        hub_ctx.node_id = "aaaa1111aaaa1111".to_string();
         let hub_links = hub_ctx.links.clone();
         let hub_ctx = Arc::new(hub_ctx);
         let (cder, kder, fp) = crate::link::load_or_create_identity(&hub_base).unwrap();
@@ -2796,6 +2821,7 @@ token_file = "tok.txt"
             let pf = node_base.join(crate::link::PIN_FILE);
             let opts = crate::link::LinkClientOpts {
                 to: tls_addr.to_string(),
+                id: "bbbb2222bbbb2222".into(),
                 name: "home".into(),
                 token: CL.into(),
                 pin: Some(fp.clone()),
@@ -2807,12 +2833,12 @@ token_file = "tok.txt"
         let mut up = false;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if hub_links.get("home").is_some() {
+            if hub_links.get("bbbb2222bbbb2222").is_some() {
                 up = true;
                 break;
             }
         }
-        assert!(up, "hub 没等到节点 home 上线");
+        assert!(up, "hub 没等到节点 id bbbb2222bbbb2222 上线");
 
         // hub 经链路看节点
         let (c, b) = http_req(hub_http, "GET", "/api/status?t=tok-hub-123456&node=home", "", "").await;
@@ -2825,9 +2851,14 @@ token_file = "tok.txt"
         let v: Value = serde_json::from_str(&b).unwrap();
         let ent = v["nodes"].as_array().unwrap().iter().find(|e| e["name"] == "home").cloned().unwrap_or(Value::Null);
         assert_eq!(ent["link"], true, "nodes={b}");
-        // 链路节点带 peer（对端地址）与 host（客户端主机名），同名时据此分辨
+        // 链路节点：id 唯一（chain 也是 id，路由用）；别名 name=home；带 peer/host
+        assert_eq!(ent["id"], "bbbb2222bbbb2222", "id 缺失: {b}");
+        assert_eq!(ent["chain"], "bbbb2222bbbb2222", "chain 应为节点 id: {b}");
         assert!(ent["peer"].as_str().unwrap_or("").starts_with("127.0.0.1:"), "peer 缺失: {b}");
         assert!(ent["host"].is_string(), "host 缺失: {b}");
+        // 按 id 也能路由
+        let (c, b2) = http_req(hub_http, "GET", "/api/status?t=tok-hub-123456&node=bbbb2222bbbb2222", "", "").await;
+        assert_eq!(c, 200, "按 id 路由失败: {b2}");
 
         // 敏感端点默认 403（与集群 token 同规则）
         let (c, b) = http_req(hub_http, "GET", "/api/memory?t=tok-hub-123456&node=home", "", "").await;
@@ -2837,8 +2868,8 @@ token_file = "tok.txt"
         let (c, _) = http_req(hub_http, "GET", "/api/events?t=tok-hub-123456&node=home", "", "").await;
         assert_eq!(c, 400);
 
-        // 反向：节点本地也把 hub 注册成 hub，可经同一连接看 hub
-        assert!(node_links.get(crate::link::HUB_NODE_NAME).is_some(), "节点侧没注册 hub 链路");
+        // 反向：节点本地也把 hub 注册成别名 hub（键=hub 的节点 id），可经同一连接看 hub
+        assert!(node_links.get("aaaa1111aaaa1111").is_some(), "节点侧没注册 hub 链路");
         let nl = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node_http = nl.local_addr().unwrap();
         {
@@ -2863,6 +2894,7 @@ token_file = "tok.txt"
             let pf = bad_base.join(crate::link::PIN_FILE);
             let opts = crate::link::LinkClientOpts {
                 to: tls_addr.to_string(),
+                id: "bad0bad0bad0bad0".into(),
                 name: "bad".into(),
                 token: "wrong-token-000000".into(),
                 pin: Some(fp.clone()),
@@ -2883,6 +2915,7 @@ token_file = "tok.txt"
             let pf = pinbad_base.join(crate::link::PIN_FILE);
             let opts = crate::link::LinkClientOpts {
                 to: tls_addr.to_string(),
+                id: "bad1bad1bad1bad1".into(),
                 name: "pinbad".into(),
                 token: CL.into(),
                 pin: Some("00".repeat(32)),
@@ -2892,8 +2925,8 @@ token_file = "tok.txt"
             });
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(hub_links.get("bad").is_none(), "错误 token 不应注册");
-        assert!(hub_links.get("pinbad").is_none(), "错误指纹不应连上");
+        assert!(hub_links.get("bad0bad0bad0bad0").is_none(), "错误 token 不应注册");
+        assert!(hub_links.get("bad1bad1bad1bad1").is_none(), "错误指纹不应连上");
 
         for d in [&hub_base, &node_base, &bad_base, &pinbad_base] {
             let _ = std::fs::remove_dir_all(d);
@@ -2907,6 +2940,7 @@ token_file = "tok.txt"
         let hub_base = mk_base("tofu-hub");
         let mut hub_ctx = mk_ctx(hub_base.clone(), "tok-th-123456", false, false);
         hub_ctx.cluster_token = Some(CL.to_string());
+        hub_ctx.node_id = "eeee4444eeee4444".to_string();
         let hub_links = hub_ctx.links.clone();
         let hub_ctx = Arc::new(hub_ctx);
         let (cder, kder, fp) = crate::link::load_or_create_identity(&hub_base).unwrap();
@@ -2930,6 +2964,7 @@ token_file = "tok.txt"
             let pf = pin_file.clone();
             let opts = crate::link::LinkClientOpts {
                 to: tls_addr.to_string(),
+                id: "ffff5555ffff5555".into(),
                 name: "tofu".into(),
                 token: CL.into(),
                 pin: None,
@@ -2941,7 +2976,7 @@ token_file = "tok.txt"
         let mut up = false;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if hub_links.get("tofu").is_some() {
+            if hub_links.get("ffff5555ffff5555").is_some() {
                 up = true;
                 break;
             }
@@ -2949,6 +2984,89 @@ token_file = "tok.txt"
         assert!(up, "TOFU 节点没上线");
         assert_eq!(std::fs::read_to_string(&pin_file).unwrap_or_default().trim(), fp, "TOFU 落盘的指纹应与 hub 证书一致");
         for d in [&hub_base, &node_base] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 别名可重复：两个同名节点同时在线；?node=<别名> 报 400 列 id，?node=<id> 各路由各的
+    #[tokio::test]
+    async fn link_duplicate_alias_resolved_by_id() {
+        const CL: &str = "cluster-secret-dup-1234";
+        let hub_base = mk_base("dup-hub");
+        let mut hub_ctx = mk_ctx(hub_base.clone(), "tok-dh-123456", false, false);
+        hub_ctx.cluster_token = Some(CL.to_string());
+        hub_ctx.node_id = "aaaa9999aaaa9999".to_string();
+        let hub_links = hub_ctx.links.clone();
+        let hub_ctx = Arc::new(hub_ctx);
+        let (cder, kder, fp) = crate::link::load_or_create_identity(&hub_base).unwrap();
+        let tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tl.local_addr().unwrap();
+        {
+            let ctx2 = hub_ctx.clone();
+            tokio::spawn(async move {
+                let _ = crate::link::serve_link_listener(tl, ctx2, cder, kder).await;
+            });
+        }
+        let hl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_http = hl.local_addr().unwrap();
+        {
+            let ctx2 = hub_ctx.clone();
+            tokio::spawn(async move {
+                let _ = serve(hl, ctx2).await;
+            });
+        }
+        // 两个都叫 dup 的节点（不同 id、不同 model）
+        let mut bases = Vec::new();
+        for (i, (id, model)) in [("dddd0001dddd0001", "m-dup1"), ("dddd0002dddd0002", "m-dup2")].iter().enumerate() {
+            let base = mk_base(&format!("dup-node-{i}"));
+            std::fs::write(base.join("config.toml"), format!("[model]\nmodel='{model}'\napi_base='https://x/v1'\n")).unwrap();
+            let mut nctx = mk_ctx(base.clone(), &format!("tok-dn{i}-123456"), false, false);
+            nctx.cluster_token = Some(CL.to_string());
+            let nctx = Arc::new(nctx);
+            let pf = base.join(crate::link::PIN_FILE);
+            let opts = crate::link::LinkClientOpts {
+                to: tls_addr.to_string(),
+                id: id.to_string(),
+                name: "dup".into(),
+                token: CL.into(),
+                pin: Some(fp.clone()),
+            };
+            tokio::spawn(async move {
+                crate::link::run_link_client(opts, nctx, pf).await;
+            });
+            bases.push(base);
+        }
+        let mut up = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if hub_links.get("dddd0001dddd0001").is_some() && hub_links.get("dddd0002dddd0002").is_some() {
+                up = true;
+                break;
+            }
+        }
+        assert!(up, "两个同名节点应同时在线（不同 id 不互相顶替）");
+
+        // /api/nodes 列出两条同名、id 不同
+        let (c, b) = http_req(hub_http, "GET", "/api/nodes?t=tok-dh-123456", "", "").await;
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let dups: Vec<Value> = v["nodes"].as_array().unwrap().iter().filter(|e| e["name"] == "dup").cloned().collect();
+        assert_eq!(dups.len(), 2, "应按 id 并存两条: {b}");
+
+        // 别名撞车 → 400 并列出两个 id
+        let (c, b) = http_req(hub_http, "GET", "/api/status?t=tok-dh-123456&node=dup", "", "").await;
+        assert_eq!(c, 400, "body={b}");
+        assert!(b.contains("别名重复") && b.contains("dddd0001dddd0001") && b.contains("dddd0002dddd0002"), "{b}");
+
+        // 按 id 各路由各的
+        let (c, b) = http_req(hub_http, "GET", "/api/status?t=tok-dh-123456&node=dddd0001dddd0001", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["model"], "m-dup1");
+        let (c, b) = http_req(hub_http, "GET", "/api/status?t=tok-dh-123456&node=dddd0002dddd0002", "", "").await;
+        assert_eq!(c, 200, "body={b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["model"], "m-dup2");
+
+        for d in std::iter::once(&hub_base).chain(bases.iter()) {
             let _ = std::fs::remove_dir_all(d);
         }
     }

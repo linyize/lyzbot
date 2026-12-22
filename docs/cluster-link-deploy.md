@@ -207,12 +207,15 @@ curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=h
 
 **多跳**：`?node=home:lab`（home 自己也能看 lab 时才通；最多 3 跳）。
 
-**重名节点怎么分辨**：
-- 节点名（`--link-name`）是集群内唯一键：**同名后连上来的会替换先连的**（日志 `link 同名节点替换: home 旧 <ip:port>(host=…) → 新 <ip:port>(host=…)`；旧节点会被动下线、需自己重连）；两个同名节点不能同时在线
-- 若确实分不出名（如多台同名主机），`/api/nodes` 的链路节点带两个分辨字段：
-  - `"peer"`：对方连进来的地址 `x.x.x.x:端口`（NAT 后是出口 IP）
-  - `"host"`：对方 hello 里自报的主机名（`/proc/sys/kernel/hostname` 或 `COMPUTERNAME`）
-- 最稳的办法还是**给每个节点起唯一名**（如 `lab-01`、`lab-02`），名字带用途/位置/编号；hub 日志里每次连接/断开都带 `peer` 和 `host`，排查时看日志即可对上号
+**节点身份：名称是别名（可重复），id 唯一**
+- `--link-name` 只是**别名**，可重复、仅用于展示；真正的身份是**节点 id**（`[0-9a-f]{8,32}`，首次启用链路时自动生成并持久化在 `<data_dir>/link_node_id`，0600）
+- 两个同名节点可以同时在线（不会互相顶替）；只有**同 id** 重连才会替换旧连接（日志 `link 同 id 节点重连替换: id=… 旧 … → 新 …`）
+- **寻址**：`?node=<id>` 永远可用；`?node=<别名>` 仅在该别名下只有 1 个在线节点时命中；别名撞车返回 **400** 并列出候选（id/别名/host）：
+  ```
+  {"error":"节点别名重复: dup 有 2 个在线，请改用节点 id（?node=<id>）: 5381e3fa3011eb0a（别名 dup，host TY）, ff5a9c5ce204240e（…）"}
+  ```
+- `/api/nodes` 链路节点字段：`"id"`（唯一，同时作为 `"chain"` 供路由/下拉）、`"name"`（别名）、`"host"`（客户端主机名）、`"peer"`（对端 ip:port）；dashboard 下拉在同名时自动附 id 前 6 位（`dup · 5381e3`）
+- hub 日志：`link 节点已连接: id=… 别名=…（peer，host=…）`;`断开`同格式
 
 ---
 

@@ -117,6 +117,9 @@ pub fn load_or_create_identity(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, String)>
 
 /// 已建立的链路（一条 TLS 连接）：可并发发起请求
 pub struct LinkConn {
+    /// 对端节点唯一 id（[0-9a-f]{8,32}，节点自报、<data_dir>/link_node_id 持久化）
+    pub id: String,
+    /// 对端别名（可重复，仅展示/寻址兜底）
     pub name: String,
     /// 对端地址（hub 侧：客户端 x.x.x.x:port；客户端侧：hub 的 host:port）
     pub peer: String,
@@ -172,27 +175,86 @@ pub struct LinkRegistry {
     inner: Mutex<HashMap<String, Arc<LinkConn>>>,
 }
 
+/// 链路查找结果：按 id 精确命中，或按别名唯一命中
+#[derive(Clone)]
+pub enum Resolved {
+    Found(Arc<LinkConn>),
+    /// 别名撞车：多个在线节点同别名，需改用节点 id
+    Ambiguous(Vec<Arc<LinkConn>>),
+    None,
+}
+
 impl LinkRegistry {
-    pub fn get(&self, name: &str) -> Option<Arc<LinkConn>> {
-        self.inner.lock().unwrap().get(name).cloned()
+    /// 按节点 id 精确查
+    pub fn get(&self, id: &str) -> Option<Arc<LinkConn>> {
+        self.inner.lock().unwrap().get(id).cloned()
     }
-    pub fn insert(&self, name: &str, c: Arc<LinkConn>) {
-        self.inner.lock().unwrap().insert(name.to_string(), c);
+    /// 先按 id，再按别名（唯一才命中，撞车返回 Ambiguous）
+    pub fn resolve(&self, key: &str) -> Resolved {
+        let m = self.inner.lock().unwrap();
+        if let Some(c) = m.get(key) {
+            return Resolved::Found(c.clone());
+        }
+        let hits: Vec<Arc<LinkConn>> = m.values().filter(|c| c.name == key).cloned().collect();
+        match hits.len() {
+            0 => Resolved::None,
+            1 => Resolved::Found(hits[0].clone()),
+            _ => Resolved::Ambiguous(hits),
+        }
+    }
+    /// 以连接自带的 id 为键登记（同 id 重连替换旧的）
+    pub fn insert(&self, c: Arc<LinkConn>) {
+        self.inner.lock().unwrap().insert(c.id.clone(), c);
     }
     /// 只在当前登记的就是这条连接时才移除（重连替换时不会误删新连接）
-    pub fn remove_if_same(&self, name: &str, c: &Arc<LinkConn>) {
+    pub fn remove_if_same(&self, id: &str, c: &Arc<LinkConn>) {
         let mut m = self.inner.lock().unwrap();
-        if let Some(cur) = m.get(name) {
+        if let Some(cur) = m.get(id) {
             if Arc::ptr_eq(cur, c) {
-                m.remove(name);
+                m.remove(id);
             }
         }
     }
-    pub fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.inner.lock().unwrap().keys().cloned().collect();
-        v.sort();
+    /// 全部在线链路（按 别名, id 排序）
+    pub fn all(&self) -> Vec<Arc<LinkConn>> {
+        let mut v: Vec<Arc<LinkConn>> = self.inner.lock().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| (a.name.clone(), a.id.clone()).cmp(&(b.name.clone(), b.id.clone())));
         v
     }
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().is_empty()
+    }
+}
+
+/// 节点 id 文件名（持久化在 <data_dir>）
+pub const NODE_ID_FILE: &str = "link_node_id";
+
+/// 节点 id 合法性：[0-9a-f]{8,32}
+pub fn valid_node_id(s: &str) -> bool {
+    (8..=32).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 读取或生成节点唯一 id（16 hex，0600 落盘 <data_dir>/link_node_id）
+pub fn load_or_create_node_id(dir: &Path) -> Result<String> {
+    let p = dir.join(NODE_ID_FILE);
+    if let Ok(s) = std::fs::read_to_string(&p) {
+        let s = s.trim().to_string();
+        if valid_node_id(&s) {
+            return Ok(s);
+        }
+    }
+    use rand::RngCore;
+    let mut b = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut b);
+    let id: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+    std::fs::create_dir_all(dir).ok();
+    std::fs::write(&p, &id)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(id)
 }
 
 // ---------------- 帧循环 ----------------
@@ -252,7 +314,7 @@ fn handle_frame(conn: &Arc<LinkConn>, v: &Value, handler: &Handler) {
 }
 
 /// 在一条已握手的流上跑帧循环。返回 (LinkConn, 读任务句柄)；读任务结束 = 连接结束
-pub fn spawn_peer<S>(stream: S, name: &str, peer: &str, host: &str, handler: Handler) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
+pub fn spawn_peer<S>(stream: S, id: &str, name: &str, peer: &str, host: &str, handler: Handler) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -266,6 +328,7 @@ where
         }
     });
     let conn = Arc::new(LinkConn {
+        id: id.to_string(),
         name: name.to_string(),
         peer: peer.to_string(),
         host: host.to_string(),
@@ -403,7 +466,8 @@ pub async fn serve_link_listener(
                 }
             };
             // 只提前读 hello 一帧（客户端在 welcome 之前不会发别的），读完的字节不吞后续帧
-            let (name, host) = match link_hello_server(&mut stream, &token).await {
+            let hub_id = ctx.node_id.clone();
+            let (id, name, host) = match link_hello_server(&mut stream, &token, &hub_id).await {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!("link {peer}: hello 被拒: {e}");
@@ -412,23 +476,27 @@ pub async fn serve_link_listener(
             };
             let peer_s = peer.to_string();
             let handler = crate::dashboard::make_link_handler(ctx.clone());
-            let (conn, reader) = spawn_peer(stream, &name, &peer_s, &host, handler);
-            if let Some(old) = ctx.links.get(&name) {
+            let (conn, reader) = spawn_peer(stream, &id, &name, &peer_s, &host, handler);
+            if let Some(old) = ctx.links.get(&id) {
                 tracing::warn!(
-                    "link 同名节点替换: {name} 旧 {}（host={}）→ 新 {peer_s}（host={host}）",
-                    old.peer, old.host
+                    "link 同 id 节点重连替换: id={id} 别名={name} 旧 {}（别名 {} host={}）→ 新 {peer_s}（host={host}）",
+                    old.peer, old.name, old.host
                 );
             }
-            ctx.links.insert(&name, conn.clone());
-            tracing::info!("link 节点已连接: {name}（{peer_s}，host={host}）");
+            ctx.links.insert(conn.clone());
+            tracing::info!("link 节点已连接: id={id} 别名={name}（{peer_s}，host={host}）");
             wait_with_heartbeat(&conn, reader).await;
-            ctx.links.remove_if_same(&name, &conn);
-            tracing::info!("link 节点已断开: {name}（{peer_s}，host={host}）");
+            ctx.links.remove_if_same(&id, &conn);
+            tracing::info!("link 节点已断开: id={id} 别名={name}（{peer_s}，host={host}）");
         });
     }
 }
 
-async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str) -> Result<(String, String), String> {
+async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    token: &str,
+    hub_id: &str,
+) -> Result<(String, String, String), String> {
     let line = read_line(s, 64 * 1024, HELLO_TIMEOUT).await?;
     let v: Value = serde_json::from_str(&line).map_err(|_| "hello 不是 JSON".to_string())?;
     if v["t"].as_str() != Some("hello") {
@@ -436,18 +504,23 @@ async fn link_hello_server<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: 
     }
     let name = v["name"].as_str().unwrap_or("").to_string();
     if !crate::dashboard::valid_node_name(&name) || name == HUB_NODE_NAME {
-        return Err(format!("节点名非法: {name:?}（[A-Za-z0-9_-]{{1,32}}，不能叫 local/hub）"));
+        return Err(format!("节点别名非法: {name:?}（[A-Za-z0-9_-]{{1,32}}，不能叫 local/hub；别名可重复，唯一身份用 id）"));
+    }
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    if !valid_node_id(&id) {
+        return Err(format!("节点 id 非法: {id:?}（[0-9a-f]{{8,32}}）"));
     }
     let got = v["token"].as_str().unwrap_or("");
     if !ct_eq(got, token) {
         let _ = s.write_all(format!("{}\n", json!({"t": "err", "msg": "token 不匹配"})).as_bytes()).await;
         return Err("token 不匹配".into());
     }
-    s.write_all(format!("{}\n", json!({"t": "welcome", "ok": true})).as_bytes())
+    let welcome = json!({"t": "welcome", "ok": true, "id": hub_id, "host": local_hostname()});
+    s.write_all(format!("{}\n", welcome).as_bytes())
         .await
         .map_err(|e| format!("发 welcome 失败: {e}"))?;
     let host = sanitize_host(v["host"].as_str().unwrap_or(""));
-    Ok((name, host))
+    Ok((id, name, host))
 }
 
 /// hello 里附带的 hostname：去掉控制字符/限制长度（纯展示用途，不参与鉴权）
@@ -473,7 +546,9 @@ pub fn local_hostname() -> String {
 pub struct LinkClientOpts {
     /// hub 的 host:port
     pub to: String,
-    /// 本节点在集群里的名字
+    /// 本节点的唯一 id（[0-9a-f]{8,32}，load_or_create_node_id 生成，持久化）
+    pub id: String,
+    /// 本节点别名（可重复，仅展示用）
     pub name: String,
     /// 集群 token
     pub token: String,
@@ -620,7 +695,7 @@ async fn link_client_once(opts: &LinkClientOpts, ctx: &Arc<crate::dashboard::Ctx
     // hello
     let hello = format!(
         "{}\n",
-        json!({"t": "hello", "name": opts.name, "token": opts.token, "host": local_hostname()})
+        json!({"t": "hello", "id": opts.id, "name": opts.name, "token": opts.token, "host": local_hostname()})
     );
     stream.write_all(hello.as_bytes()).await.map_err(|e| anyhow!("发 hello 失败: {e}"))?;
     let line = read_line(&mut stream, 64 * 1024, HELLO_TIMEOUT).await.map_err(|e| anyhow!(e))?;
@@ -628,13 +703,16 @@ async fn link_client_once(opts: &LinkClientOpts, ctx: &Arc<crate::dashboard::Ctx
     if v["t"].as_str() != Some("welcome") || v["ok"].as_bool() != Some(true) {
         return Err(anyhow!("hub 拒绝: {}", v["msg"].as_str().unwrap_or("（未知原因）")));
     }
-    tracing::info!("link 已连上 hub {}（节点名 {}）", opts.to, opts.name);
+    // welcome 里带 hub 自己的节点 id/host；旧 hub 没带 id 时退回用别名 "hub" 当键
+    let hub_id = v["id"].as_str().filter(|s| valid_node_id(s)).unwrap_or(HUB_NODE_NAME).to_string();
+    let hub_host = sanitize_host(v["host"].as_str().unwrap_or(""));
+    tracing::info!("link 已连上 hub {}（本节点 id={} 别名={}）", opts.to, opts.id, opts.name);
     let handler = crate::dashboard::make_link_handler(ctx.clone());
-    let (conn, reader) = spawn_peer(stream, &opts.name, &opts.to, &local_hostname(), handler);
-    // 本地 dashboard 也能经这条链路看 hub
-    ctx.links.insert(HUB_NODE_NAME, conn.clone());
+    let (conn, reader) = spawn_peer(stream, &hub_id, HUB_NODE_NAME, &opts.to, &hub_host, handler);
+    // 本地 dashboard 也能经这条链路看 hub（别名 hub，键是 hub 的 id）
+    ctx.links.insert(conn.clone());
     wait_with_heartbeat(&conn, reader).await;
-    ctx.links.remove_if_same(HUB_NODE_NAME, &conn);
+    ctx.links.remove_if_same(&hub_id, &conn);
     Err(anyhow!("链路断开"))
 }
 
@@ -675,9 +753,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn fake_conn(name: &str, peer: &str, host: &str) -> Arc<LinkConn> {
+    fn fake_conn(id: &str, name: &str, peer: &str, host: &str) -> Arc<LinkConn> {
         let (tx, _rx) = mpsc::unbounded_channel();
         Arc::new(LinkConn {
+            id: id.into(),
             name: name.into(),
             peer: peer.into(),
             host: host.into(),
@@ -689,21 +768,53 @@ mod tests {
     }
 
     #[test]
-    fn registry_same_name_replaces_and_remove_guard() {
+    fn registry_id_keyed_alias_resolve_and_remove_guard() {
         let reg = LinkRegistry::default();
-        let a = fake_conn("home", "1.1.1.1:1", "pc-a");
-        let b = fake_conn("home", "2.2.2.2:2", "pc-b");
-        reg.insert("home", a.clone());
-        reg.insert("home", b.clone());
-        assert_eq!(reg.names(), vec!["home".to_string()]);
-        let cur = reg.get("home").unwrap();
-        assert_eq!(cur.host, "pc-b");
-        assert_eq!(cur.peer, "2.2.2.2:2");
-        // 旧连接断开时不能误删新连接
-        reg.remove_if_same("home", &a);
-        assert!(reg.get("home").is_some());
-        reg.remove_if_same("home", &b);
-        assert!(reg.get("home").is_none());
+        let a1 = fake_conn("aaaaaaaa11111111", "home", "1.1.1.1:1", "pc-a");
+        let b1 = fake_conn("bbbbbbbb22222222", "home", "2.2.2.2:2", "pc-b");
+        let c1 = fake_conn("cccccccc33333333", "lab", "3.3.3.3:3", "pc-c");
+        reg.insert(a1.clone());
+        reg.insert(b1.clone());
+        reg.insert(c1.clone());
+        // 同名别名共存，不互相顶替
+        assert_eq!(reg.all().len(), 3);
+        assert!(matches!(reg.resolve("home"), Resolved::Ambiguous(v) if v.len() == 2));
+        assert!(matches!(reg.resolve("lab"), Resolved::Found(_)));
+        assert!(matches!(reg.get("aaaaaaaa11111111"), Some(_)));
+        assert!(matches!(reg.resolve("aaaaaaaa11111111"), Resolved::Found(_)));
+        assert!(matches!(reg.resolve("nope"), Resolved::None));
+        // 同 id 重连 → 替换；旧连接断开不能误删新连接
+        let a2 = fake_conn("aaaaaaaa11111111", "home", "1.1.1.1:9", "pc-a");
+        reg.insert(a2.clone());
+        assert_eq!(reg.all().len(), 3);
+        reg.remove_if_same("aaaaaaaa11111111", &a1);
+        assert_eq!(reg.get("aaaaaaaa11111111").unwrap().peer, "1.1.1.1:9");
+        reg.remove_if_same("aaaaaaaa11111111", &a2);
+        assert!(reg.get("aaaaaaaa11111111").is_none());
+        // 剩 1 个 home 后别名又能唯一命中
+        assert!(matches!(reg.resolve("home"), Resolved::Found(_)));
+    }
+
+    #[test]
+    fn node_id_generated_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("lyzbot-nodeid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id1 = load_or_create_node_id(&dir).unwrap();
+        let id2 = load_or_create_node_id(&dir).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(id1.len(), 16);
+        assert!(valid_node_id(&id1));
+        assert!(!valid_node_id("xyz"));
+        assert!(!valid_node_id("abc"));
+        assert!(valid_node_id("01234567"));
+        assert!(valid_node_id("deadbeefdeadbeef"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(dir.join(NODE_ID_FILE)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -119,7 +119,8 @@ lyzbot serve --link-to hub.example.com:8788 --link-name home \
 - **双向**：一条连接两个方向都能发只读请求——hub 上 `?node=home` 看节点；节点本地也会把 hub 注册成 `hub`，`?node=hub` 反向看公网端
 - **鉴权**：TLS 建连后第一帧 `hello` 带 `cluster_token`（常数时间比较），对端必须持有同一 token；集群 token 的敏感端点规则不变（messages/memory/logs 默认 403，`--cluster-share-content` 才开放）
 - **证书**：hub 首次启动在 `<data_dir>/link_cert.pem`+`link_key.pem`（0600）生成自签证书并打印 SHA-256 指纹；节点用 `--link-pin` 固定，**不给 pin 则 TOFU**（首次连接记住并写 `<data_dir>/link_pin.txt`，之后指纹不符直接握手失败）
-- 链路节点在 `/api/nodes` 里带 `"link": true`、`url` 为空；同名重连自动替换旧连接；断开后自动从节点列表摘除
+- 节点身份：`--link-name` 只是**别名（可重复）**；唯一身份是自动生成、持久化的**节点 id**（`<data_dir>/link_node_id`，`[0-9a-f]{8,32}`）。`?node=<id>` 恒可用；`?node=<别名>` 仅在别名唯一时命中，撞车返回 400 并列出候选 id
+- 链路节点在 `/api/nodes` 里带 `"link": true`、`"id"`（同 `chain`）、别名 `name`、`host`（客户端主机名）、`peer`（对端 ip:port）、`url` 为空；同 id 重连自动替换旧连接；断开后自动从节点列表摘除
 - 帧格式：换行分隔 JSON（`hello`/`welcome`/`req`/`res`/`ping`/`pong`），单帧上限 8MB；每 20s ping、65s 无入站帧判死
 
 ## 工具协议（子进程 JSONL）
