@@ -22,6 +22,7 @@
         │ serve        │   │ serve        │  │               │
         │ --link-to    │   │ --link-to    │  │               │
         │ --link-name  │   │ --link-name  │  │               │
+        │（别名，可重复）│   │（身份=自动id）│  │               │
         └──────────────┘   └──────────────┘  └───────────────┘
 ```
 
@@ -139,7 +140,8 @@ lyzbot serve --link-to <hub公网IP或域名>:8788 \
              --link-pin <hub 启动时打印的 SHA-256 指纹>
 ```
 
-- `--link-name`：这个节点在集群里的名字（`[A-Za-z0-9_-]{1,32}`，不能叫 `local`/`hub`；多节点别重名）
+- `--link-name`：这个节点的**别名**（`[A-Za-z0-9_-]{1,32}`，不能叫 `local`/`hub`）——**别名可重复**，仅展示用
+- 节点**唯一身份**是自动生成的 id（16 hex，首次启动写 `~/.lyzbot/link_node_id`，0600），不用手工指定；`?node=<id>` 随时可用（见 §4「节点身份」）
 - `--link-token`：不给就用客户端本机 `~/.lyzbot/nodes.toml` 的 `cluster_token`
 - `--link-pin`：**强烈建议给**。不给则 TOFU：首次连上记住并写 `~/.lyzbot/link_pin.txt`（0600），之后自动校验
 - 断线自动重连（1s 起指数退避，封顶 30s）
@@ -183,13 +185,15 @@ journalctl --user -u lyzbot-link -n 10 --no-pager   # 看到 "link 已连上 hub
 
 ```bash
 journalctl --user -u lyzbot-hub -n 20 --no-pager | grep link
-#   "link 节点已连接: home（x.x.x.x:端口）"
+#   "link 节点已连接: id=<16位hex> 别名=home（x.x.x.x:端口，host=主机名）"
 
 curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
-#   应出现 {"name":"home","link":true,"local":false,"chain":"home","url":""}
+#   应出现 {"name":"home","link":true,"id":"<16位hex>","chain":"<同 id>",
+#           "host":"主机名","peer":"x.x.x.x:端口","url":""}
 
-curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=home"
+curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<id>"
 #   应返回节点的 /api/status JSON（model/通道/会话数…）
+#   ?node=home（别名）在别名唯一时也通；重名时返回 400 并列出候选 id
 ```
 
 ---
@@ -224,7 +228,7 @@ curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=h
 | 操作 | 命令/说明 |
 |---|---|
 | 看链路日志 | hub：`journalctl --user -u lyzbot-hub -f`；节点：`journalctl --user -u lyzbot-link -f`（连接/断开/拒绝原因） |
-| 节点改名 | 改 `--link-name` 重启节点即可（hub 同名自动替换旧连接） |
+| 节点改名（换别名） | 改 `--link-name` 重启节点即可；别名可重复、不影响节点 id；同 id 重连才替换旧连接 |
 | 换 token | 改 hub `nodes.toml` 的 `cluster_token`（或 `--link-token`）并重启 hub；**所有节点同步改 `--link-token` 重启**（不然 hello 被拒） |
 | 换证书 | 删 hub `~/.lyzbot/link_cert.pem`+`link_key.pem` 重启 → 指纹变；各节点更新 `--link-pin`（或删 `~/.lyzbot/link_pin.txt` 重新 TOFU） |
 | 节点掉线 | 自动重连；hub 侧 `/api/nodes` 里自动摘除该节点（日志 `link 节点已断开`） |
@@ -251,7 +255,8 @@ curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=h
 | 节点日志 `TLS 握手失败（证书指纹不匹配？）` | `--link-pin` 与 hub 打印的指纹不一致；或 hub 删过证书没同步 |
 | 节点日志 `hub 拒绝: token 不匹配` | 两端 `cluster_token` 不一致 |
 | 节点日志 `连接 ... 超时/失败` | 8788 端口没放行/安全组/防火墙；地址写错 |
-| hub `/api/nodes` 里没有该节点 | 看节点日志是否连上；节点名是否非法（不能 `local`/`hub`）；是否跟别的节点重名互相顶替 |
+| hub `/api/nodes` 里没有该节点 | 看节点日志是否连上；别名是否非法（不能 `local`/`hub`，`[A-Za-z0-9_-]{1,32}`）；节点 id 是否被拷贝复用（同 id 该视为同一节点，重连会顶替旧连接，日志 `同 id 节点重连替换`） |
+| `?node=<别名>` 返回 400 `节点别名重复` | 同名节点多于 1 个：按报错里的候选改 `?node=<id>` |
 | `?node=home` 返回 502 `链路不可达` | 链路刚断正在重连（日志可见）；等几秒重试 |
 | `?node=home` 返回 403 敏感端点 | 默认不共享 messages/memory/logs；在被看端加 `--cluster-share-content` |
 | `?node=home` 返回 404 未知节点 | hub 上没这条链路（还没连上/名字写错） |
@@ -274,6 +279,6 @@ lyzbot serve --link-to <hub-ip>:8788 --link-name <name> \
 
 # 验证（hub 上）
 TOK=$(cat ~/.lyzbot/dashboard_token)
-curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
-curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<name>"
+curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes   # 记下各节点 id
+curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<id>"
 ```
