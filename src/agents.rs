@@ -226,7 +226,7 @@ impl<'a> Agent<'a> {
                             Ok(s) => s,
                             Err(e) => format!("ERROR: {e}"),
                         };
-                        (id, apply_after_tool_hook(&name, humanize_tool_error(&name, o)))
+                        (id, cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o))))
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
@@ -665,6 +665,7 @@ impl<'a> Agent<'a> {
                                     || (!hook_allow
                                         && d.needs_approval
                                         && !self.store.approve_is_allowed(&name).unwrap_or(false));
+                                let mut deny_reason = String::from("用户未确认");
                                 let allow = if need_ask {
                                     let brief: String = call_args_s.chars().take(500).collect();
                                     let hook_line = match &hook_ask {
@@ -677,26 +678,39 @@ impl<'a> Agent<'a> {
                                     );
                                     let decision = match self.approve {
                                         Some(ap) => ap.ask(&prompt).await,
-                                        None => crate::approve::Decision::Deny,
+                                        None => crate::approve::AskOutcome::NoChannel,
                                     };
                                     match decision {
-                                        crate::approve::Decision::Deny => false,
-                                        crate::approve::Decision::AllowAlways => {
+                                        crate::approve::AskOutcome::Denied => {
+                                            deny_reason = "用户点了拒绝".to_string();
+                                            false
+                                        }
+                                        crate::approve::AskOutcome::Timeout => {
+                                            deny_reason = "120 秒内未收到用户确认（超时）".to_string();
+                                            false
+                                        }
+                                        crate::approve::AskOutcome::NoChannel => {
+                                            deny_reason = "当前会话没有审批通道".to_string();
+                                            false
+                                        }
+                                        crate::approve::AskOutcome::AllowAlways => {
                                             let _ = self.store.approve_allow_add(&name);
                                             true
                                         }
-                                        crate::approve::Decision::AllowOnce => true,
+                                        crate::approve::AskOutcome::AllowOnce => true,
                                     }
                                 } else {
                                     true
                                 };
                                 if allow {
                                     match self.tools.call(&tc.id, &name, &call_args_s).await {
-                                        Ok(s) => apply_after_tool_hook(&name, s),
+                                        Ok(s) => cap_tool_output(apply_after_tool_hook(&name, s)),
                                         Err(e) => format!("ERROR: {e}"),
                                     }
                                 } else {
-                                    "ERROR: 用户未确认（拒绝或超时），未执行该工具。".to_string()
+                                    format!(
+                                        "ERROR: 工具未执行（审批未通过：{deny_reason}）。请把原因如实告知用户。"
+                                    )
                                 }
                             }
                         };
@@ -1133,22 +1147,24 @@ impl<'a> Agent<'a> {
                             tracing::info!("等待审批: {}", tc.name);
                             ap.ask(&prompt).await
                         }
-                        None => crate::approve::Decision::Deny,
+                        None => crate::approve::AskOutcome::NoChannel,
                     };
                     match decision {
-                        crate::approve::Decision::AllowOnce => {
+                        crate::approve::AskOutcome::AllowOnce => {
                             tracing::info!("审批通过(一次): {}", tc.name);
                         }
-                        crate::approve::Decision::AllowAlways => {
+                        crate::approve::AskOutcome::AllowAlways => {
                             tracing::info!("审批通过(始终允许): {} → 写入白名单", tc.name);
                             let _ = self.store.approve_allow_add(&tc.name);
                         }
-                        crate::approve::Decision::Deny => {
-                            tracing::info!("审批未通过/无通道，拒绝执行: {}", tc.name);
+                        other => {
+                            tracing::info!("审批未通过（{}），拒绝执行: {}", other.reason_cn(), tc.name);
                             msgs.push(Message::tool_result(
                                 &tc.id,
-                                "ERROR: 用户未确认（拒绝或超时），未执行该工具。请告知用户工具未执行。"
-                                    .to_string(),
+                                format!(
+                                    "ERROR: 未执行该工具——审批未通过：{}。请把这个原因如实告知用户。",
+                                    other.reason_cn()
+                                ),
                             ));
                             continue;
                         }
@@ -1163,7 +1179,7 @@ impl<'a> Agent<'a> {
                     Ok(s) => s,
                     Err(e) => format!("ERROR: {e}"),
                 };
-                let out = apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out));
+                let out = cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
                 if bg_launched {
                     let log = out.lines().find_map(|l| {
                         l.trim().strip_prefix("日志文件: ").map(|s| s.trim().to_string())
@@ -1206,6 +1222,41 @@ impl<'a> Agent<'a> {
                         self.bg_jobs.lock().unwrap().push(BgJob {
                             id,
                             pid,
+                            cmd: cmd_show,
+                            log,
+                            rc,
+                            created_at: now,
+                        });
+                    }
+                }
+                // systemd-run --unit=<name> 起的后台 unit：也登记为 bg 任务（rc="unit:<name>"），结束时推送通知
+                if tc.name == "terminal" && !bg_launched {
+                    if let Some(unit) = Self::detect_systemd_unit(&tc.arguments) {
+                        let log = out
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("日志文件: ").map(|s| s.trim().to_string()))
+                            .unwrap_or_default();
+                        let cmd_show: String = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                            .ok()
+                            .and_then(|a| a["command"].as_str().map(String::from))
+                            .unwrap_or_default()
+                            .chars()
+                            .take(80)
+                            .collect();
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let rc = format!("unit:{unit}");
+                        let id = if session.starts_with("qq:") || session.starts_with("wecom:") || session.starts_with("weixin:") {
+                            self.store.bg_add(session, &cmd_show, 0, &log, &rc, now).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        tracing::info!(%session, "登记 systemd unit 后台任务: {unit}");
+                        self.bg_jobs.lock().unwrap().push(BgJob {
+                            id,
+                            pid: 0,
                             cmd: cmd_show,
                             log,
                             rc,
@@ -1260,13 +1311,22 @@ impl<'a> Agent<'a> {
                     final_text.chars().take(80).collect::<String>()
                 );
                 final_text.push_str(
-                    "\n\n⚠️ 系统提示：本轮并未实际调用 send_media，文件没有发出去（上面的「已发送」是错误表述）。请让我重新发送一次。",
+                    "\n\n（更正：附件其实还没发出去——刚才没有真正调用发送工具，我这就补发。）",
                 );
             }
         }
 
+        if final_text.trim().is_empty() {
+            // 防御：绝不把空字符串当 assistant 消息落库（曾因重启/中断留下空消息）
+            final_text = "（本轮没有生成回复——可能刚才被重启或中断了，请重发一次。）".to_string();
+        }
         self.store.add_message(session, "assistant", &final_text)?;
         Ok(final_text)
+    }
+
+    /// 识别 terminal 命令里的 `systemd-run --user --unit=<name>`（长时间后台 unit）
+    pub fn detect_systemd_unit(arguments: &str) -> Option<String> {
+        detect_systemd_unit(arguments)
     }
 
     /// 同轮多个工具能否并行：全是普通 JSON 工具、无需审批、smart approval 钩子不表态、非后台 terminal
@@ -1648,7 +1708,7 @@ impl<'a> Agent<'a> {
                                 Ok(s) => s,
                                 Err(e) => format!("ERROR: {e}"),
                             };
-                            apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, o))
+                            cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, o)))
                         }
                     }
                 };
@@ -1688,6 +1748,24 @@ impl<'a> Agent<'a> {
         let model_name = model::effective_model(&self.cfg.model);
         p.push_str(&format!(
             "\n[关于你自己]（被问到时如实、简洁回答，不要编造）\n- 你叫 lyzbot，跑在 Rust agent harness 上；当前模型: {model_name}（用户可发 /model 查看或切换，/status 看会话状态）。\n- 能力：文件查找/读/写/改/发送（任意大小，>5MB 自动分片）、shell 与脚本执行、联网搜索与网页抓取、PDF/Word/Excel/PPT 正文提取、看图分析、语音转文字与文字转语音、定时任务、长期记忆、技能沉淀、子代理并行、按钮提问与工具审批。\n"
+        ));
+        // 当前通道 + 行为硬规则（硬事实写进提示，减少模型幻觉式自述）
+        let chan = if session.starts_with("weixin:") {
+            "微信"
+        } else if session.starts_with("wecom:") {
+            "企业微信"
+        } else if session.starts_with("qq:") {
+            "QQ"
+        } else if session.starts_with("local") {
+            "本机命令行"
+        } else {
+            "聊天会话"
+        };
+        p.push_str(&format!(
+            "- 你当前通过 {chan} 通道与用户对话（提到通道就说 {chan}，别说错）。\n\
+             - 你始终拥有本次请求 tools 里列出的全部工具；被问能力时以工具清单为准，不要说「我没有某工具/没有权限」。\n\
+             - 不要在工具里 sleep/轮询等待（会把整轮拖住）：等待类需求用 cron_manage（最小粒度 1 分钟、按分钟触发，做不到秒级）；用户要秒级延迟就直说做不到，别声称「已设定时」。\n\
+             - 用户重复问同一问题（尤其连问两三次）：先怀疑上一条回复可能没送到，直接重发要点，不要嗔怪。\n"
         ));
         // 通道格式：QQ/本地是纯文本气泡，不渲染 markdown；企微渲染 markdown
         if !session.contains("wecom") {
@@ -1980,6 +2058,47 @@ fn smart_approve_in(dir: &std::path::Path, tool: &str, args_json: &str) -> Optio
 }
 
 /// 工具执行后钩子：hooks/after_tool/*（env TOOL_NAME，stdin=JSON {tool,result}；stdout 追加到工具结果后，限 4000 字）
+/// 识别 terminal 命令里的 `systemd-run --user --unit=<name>`（长时间后台 unit）
+pub fn detect_systemd_unit(arguments: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let cmd = v["command"].as_str()?;
+    if !cmd.contains("systemd-run") {
+        return None;
+    }
+    let take_name = |rest: &str| -> Option<String> {
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        if name.is_empty() { None } else { Some(name) }
+    };
+    if let Some(pos) = cmd.find("--unit=") {
+        if let Some(n) = take_name(&cmd[pos + 7..]) {
+            return Some(n);
+        }
+    }
+    if let Some(pos) = cmd.find("--unit ") {
+        if let Some(n) = take_name(cmd[pos + 7..].trim_start()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// 单次工具输出字符上限：防大输出撑爆上下文与进程内存（曾见 45GB 内存峰值）
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
+
+/// 截断过长的工具输出（保留开头，附加说明）
+pub fn cap_tool_output(out: String) -> String {
+    let total = out.chars().count();
+    if total <= MAX_TOOL_OUTPUT_CHARS {
+        return out;
+    }
+    let keep = MAX_TOOL_OUTPUT_CHARS - 200;
+    let head: String = out.chars().take(keep).collect();
+    format!("{head}\n…（输出过长已截断：共 {total} 字符，只保留前 {keep} 字符；请用更精确的命令/查询缩小范围）")
+}
+
 fn apply_after_tool_hook(tool: &str, out: String) -> String {
     let stdin = serde_json::json!({"tool": tool, "result": out}).to_string();
     let hooks = run_hooks_ctx("after_tool", Some(&stdin), &[("TOOL_NAME", tool)]);

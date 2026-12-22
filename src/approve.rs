@@ -33,6 +33,34 @@ pub enum Prompt {
     AskMulti { question: String, options: Vec<String> },
 }
 
+/// 审批结果（区分 通过/拒绝/超时/无通道，便于给用户和日志准确的原因）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskOutcome {
+    AllowOnce,
+    AllowAlways,
+    /// 用户明确拒绝（点了拒绝按钮 / 回复否）
+    Denied,
+    /// 120s 内没有答复
+    Timeout,
+    /// 通知发不出去（没有审批通道 / 通道断了）
+    NoChannel,
+}
+
+impl AskOutcome {
+    pub fn allowed(&self) -> bool {
+        matches!(self, AskOutcome::AllowOnce | AskOutcome::AllowAlways)
+    }
+    /// 给工具结果/日志用的原因说明
+    pub fn reason_cn(&self) -> &'static str {
+        match self {
+            AskOutcome::AllowOnce | AskOutcome::AllowAlways => "已通过",
+            AskOutcome::Denied => "用户点了拒绝",
+            AskOutcome::Timeout => "120 秒内未收到确认（超时）",
+            AskOutcome::NoChannel => "当前会话没有审批通道（本地/cron）或通道已断",
+        }
+    }
+}
+
 /// 待答项类型（通道层据此决定如何消费用户的下一条文字消息）
 #[derive(Debug, Clone)]
 pub enum PendingKind {
@@ -62,8 +90,8 @@ pub struct Approver {
 }
 
 impl Approver {
-    /// 发审批卡并等用户决定；超时/通道断 = 拒绝
-    pub async fn ask(&self, prompt: &str) -> Decision {
+    /// 发审批卡并等用户决定；结果区分 通过/拒绝/超时/无通道
+    pub async fn ask(&self, prompt: &str) -> AskOutcome {
         let (done, rx) = oneshot::channel();
         self.pending.lock().await.insert(
             self.session.clone(),
@@ -76,13 +104,23 @@ impl Approver {
             .is_err()
         {
             self.pending.lock().await.remove(&self.session);
-            return Decision::Deny;
+            return AskOutcome::NoChannel;
         }
         match tokio::time::timeout(Duration::from_secs(120), rx).await {
-            Ok(Ok(Answer::Decision(d))) => d,
-            _ => {
+            Ok(Ok(Answer::Decision(Decision::AllowOnce))) => AskOutcome::AllowOnce,
+            Ok(Ok(Answer::Decision(Decision::AllowAlways))) => AskOutcome::AllowAlways,
+            Ok(Ok(Answer::Decision(Decision::Deny))) | Ok(Ok(_)) => {
+                // Deny，或异常答复类型（不应出现；按拒绝处理以免误放行）
                 self.pending.lock().await.remove(&self.session);
-                Decision::Deny
+                AskOutcome::Denied
+            }
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&self.session);
+                AskOutcome::NoChannel
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&self.session);
+                AskOutcome::Timeout
             }
         }
     }
@@ -230,6 +268,36 @@ pub fn click_to_answer(c: Click) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ask_outcome_no_channel_and_denied() {
+        // 通知通道已断 → NoChannel
+        let (tx, rx) = mpsc::channel::<Prompt>(1);
+        drop(rx);
+        let ap = Approver {
+            session: "qq:c2c:x".into(),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            notify: tx,
+        };
+        assert_eq!(ap.ask("确认?").await, AskOutcome::NoChannel);
+        assert!(!AskOutcome::NoChannel.allowed());
+        assert!(AskOutcome::NoChannel.reason_cn().contains("审批通道"));
+        // 明确拒绝 → Denied
+        let (tx, mut rx) = mpsc::channel::<Prompt>(4);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let ap = Approver { session: "qq:c2c:x".into(), pending: pending.clone(), notify: tx };
+        let p2 = pending.clone();
+        tokio::spawn(async move {
+            let _ = rx.recv().await; // 消费审批卡通知
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut m = p2.lock().await;
+            if let Some(e) = m.remove("qq:c2c:x") {
+                let _ = e.tx.send(Answer::Decision(Decision::Deny));
+            }
+        });
+        assert_eq!(ap.ask("确认?").await, AskOutcome::Denied);
+        assert!(AskOutcome::Denied.reason_cn().contains("拒绝"));
+    }
 
     #[test]
     fn parses_verdicts() {

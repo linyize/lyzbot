@@ -35,6 +35,42 @@ enum WeixinCmd {
     Login,
 }
 
+/// 收到 SIGTERM/SIGINT 后置位：通道循环停止接新消息，等在途本轮把回复发完再退出
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn shutdown_requested() {
+    while !SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+/// 装 SIGTERM/SIGINT 处理器（优雅退出：不打断在途回复）
+fn install_shutdown_signal() {
+    tokio::spawn(async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+                (Ok(mut t), Ok(mut i)) => {
+                    tokio::select! {
+                        _ = t.recv() => {}
+                        _ = i.recv() => {}
+                    }
+                }
+                _ => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!("收到退出信号：等在途本轮结束后退出（不再接新消息）");
+    });
+}
+
 #[derive(Subcommand)]
 enum ApproveCmd {
     /// 列出「始终允许」白名单工具
@@ -272,6 +308,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    install_shutdown_signal();
     let cli = Cli::parse();
     if let Some(p) = &cli.profile {
         config::set_profile(p);
@@ -891,7 +928,17 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let c2 = client.clone();
             let pend2 = pending.clone();
             tokio::spawn(async move {
-                while let Some(mut inb) = rx.recv().await {
+                loop {
+                    let mut inb = match tokio::select! {
+                        m = rx.recv() => m,
+                        _ = shutdown_requested() => None,
+                    } {
+                        Some(x) => x,
+                        None => {
+                            tracing::info!("退出信号/通道关闭：停止接收新消息");
+                            break;
+                        }
+                    };
                     let sess0 = inb.target.session_key();
                     // 内联按钮点击（INTERACTION_CREATE）→ 直接答复审批 / 选择题
                     if let Some(click) = inb.click {
@@ -1214,7 +1261,17 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let c2 = client.clone();
             let pend2 = pending.clone();
             tokio::spawn(async move {
-                while let Some(mut inb) = rx.recv().await {
+                loop {
+                    let mut inb = match tokio::select! {
+                        m = rx.recv() => m,
+                        _ = shutdown_requested() => None,
+                    } {
+                        Some(x) => x,
+                        None => {
+                            tracing::info!("退出信号/通道关闭：停止接收新消息");
+                            break;
+                        }
+                    };
                     let sess0 = inb.target.session_key();
                     // 模板卡片按钮点击（template_card_event）→ 直接答复审批 / 选择题（卡片已由通道层更新）
                     if let Some(click) = inb.click {
@@ -1534,7 +1591,17 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let c2 = client.clone();
             let pend2 = pending.clone();
             tokio::spawn(async move {
-                while let Some(mut inb) = rx.recv().await {
+                loop {
+                    let mut inb = match tokio::select! {
+                        m = rx.recv() => m,
+                        _ = shutdown_requested() => None,
+                    } {
+                        Some(x) => x,
+                        None => {
+                            tracing::info!("退出信号/通道关闭：停止接收新消息");
+                            break;
+                        }
+                    };
                     let sess0 = inb.target.session_key();
                     // 主人白名单（config.owners 非空时生效）
                     if !cfg2.owners.is_empty() && !cfg2.owners.iter().any(|o| o == &inb.sender) {
@@ -1952,7 +2019,7 @@ fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::Q
             let _ = st.bg_remove(r.id);
             continue;
         };
-        let job = agents::BgJob {
+        let job = crate::agents::BgJob {
             id: r.id,
             pid: r.pid,
             cmd: r.cmd,
@@ -1986,7 +2053,7 @@ fn respawn_bg_watchers_wecom(
             let _ = st.bg_remove(r.id);
             continue;
         };
-        let job = agents::BgJob {
+        let job = crate::agents::BgJob {
             id: r.id,
             pid: r.pid,
             cmd: r.cmd,
@@ -2009,17 +2076,15 @@ async fn watch_bg_job_qq(
     db_path: std::path::PathBuf,
 ) {
     let store = store::Store::open(&db_path).ok();
-    let deadline = job.created_at + 4 * 3600; // unix 秒：创建起 4h 内有效（重启后按创建时间续算）
+    let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 }; // unit 型 24h，普通 4h
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
-        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+        if let Some((rc, tail)) = bg_done_result(&job) {
             let msg = format!(
                 "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd,
-                rc.trim(),
-                tail_file(&job.log, 1500)
+                job.cmd, rc, tail
             );
             if let Err(e) = client.send(target, "", &msg).await {
                 tracing::error!("后台任务通知发送失败: {e}");
@@ -2063,17 +2128,15 @@ async fn watch_bg_job_wecom(
     db_path: std::path::PathBuf,
 ) {
     let store = store::Store::open(&db_path).ok();
-    let deadline = job.created_at + 4 * 3600;
+    let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 };
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
-        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+        if let Some((rc, tail)) = bg_done_result(&job) {
             let msg = format!(
                 "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd,
-                rc.trim(),
-                tail_file(&job.log, 1500)
+                job.cmd, rc, tail
             );
             if let Err(e) = client.send_proactive(target, &msg).await {
                 tracing::error!("企微后台任务通知失败: {e}");
@@ -2198,6 +2261,39 @@ async fn run_subagent_followup(
 }
 
 /// 取文件末尾 max_chars 个字符
+/// 后台任务是否完成：普通任务看 rc 文件；systemd unit 型（rc 形如 "unit:<name>"）轮询 is-active。
+/// 完成返回 (状态串, 输出尾巴)；未完成/不可用返回 None
+fn bg_done_result(job: &agents::BgJob) -> Option<(String, String)> {
+    if let Some(unit) = job.rc.strip_prefix("unit:") {
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", unit])
+            .output()
+            .ok()?;
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if state.is_empty() || matches!(state.as_str(), "active" | "activating" | "reloading" | "deactivating") {
+            return None; // 还在跑 / systemctl 不可用
+        }
+        let res = std::process::Command::new("systemctl")
+            .args(["--user", "show", "-p", "Result", "--value", unit])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let j = std::process::Command::new("journalctl")
+            .args(["--user", "-u", unit, "-n", "15", "-o", "cat"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let tail: String = j.chars().rev().take(800).collect::<Vec<_>>().into_iter().rev().collect();
+        let res_s = if res.is_empty() { "-".to_string() } else { res };
+        return Some((format!("{state}（Result={res_s}）"), tail));
+    }
+    std::fs::read_to_string(&job.rc)
+        .ok()
+        .map(|rc| (rc.trim().to_string(), tail_file(&job.log, 1500)))
+}
+
 fn tail_file(path: &str, max_chars: usize) -> String {
     match std::fs::read_to_string(path) {
         Ok(s) => {
@@ -2265,6 +2361,16 @@ fn trigger_self_restart(target: &str) -> Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let p = dir.join("restart_notify.json");
+    // 防重放：30 秒内已有一次重启通知（/restart 消息被重投/回放）→ 忽略，不重复重启
+    if let Ok(old) = std::fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&old) {
+            let pts = v["ts"].as_u64().unwrap_or(0);
+            if ts.saturating_sub(pts) < 30 {
+                tracing::warn!(%target, "30 秒内已有重启通知（ts={pts}），忽略重复 /restart");
+                return Ok(());
+            }
+        }
+    }
     std::fs::write(&p, serde_json::json!({"target": target, "ts": ts}).to_string())?;
     let unit = format!("lyzbot-selfrestart-{ts}");
     let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service lyzbot-weixin.service";
@@ -2572,7 +2678,7 @@ fn respawn_bg_watchers_weixin(
             let _ = st.bg_remove(r.id);
             continue;
         };
-        let job = agents::BgJob {
+        let job = crate::agents::BgJob {
             id: r.id,
             pid: r.pid,
             cmd: r.cmd,
@@ -2596,17 +2702,15 @@ async fn watch_bg_job_weixin(
     db_path: std::path::PathBuf,
 ) {
     let store = store::Store::open(&db_path).ok();
-    let deadline = job.created_at + 4 * 3600;
+    let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 };
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
-        if let Ok(rc) = std::fs::read_to_string(&job.rc) {
+        if let Some((rc, tail)) = bg_done_result(&job) {
             let msg = format!(
                 "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd,
-                rc.trim(),
-                tail_file(&job.log, 1500)
+                job.cmd, rc, tail
             );
             if let Err(e) = client.send_proactive(target, &msg).await {
                 tracing::error!("微信后台任务通知失败: {e}");
@@ -2853,6 +2957,49 @@ fn doctor_macos() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bg_unit_detect_cap_and_done() {
+        // detect systemd-run unit
+        assert_eq!(
+            crate::agents::detect_systemd_unit(r#"{"command":"systemd-run --user --collect --unit=hra019050-proc bash -c x"}"#),
+            Some("hra019050-proc".to_string())
+        );
+        assert_eq!(
+            crate::agents::detect_systemd_unit(r#"{"command":"systemd-run --user --unit myjob ls"}"#),
+            Some("myjob".to_string())
+        );
+        assert_eq!(crate::agents::detect_systemd_unit(r#"{"command":"ls -la"}"#), None);
+        // 普通 rc 文件型任务：bg_done_result 读文件
+        let dir = std::env::temp_dir().join(format!("bgrc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("x.rc");
+        std::fs::write(&rc, "0\n").unwrap();
+        let log = dir.join("x.log");
+        std::fs::write(&log, "hello-out\n").unwrap();
+        let job = crate::agents::BgJob {
+            id: 0,
+            pid: 1,
+            cmd: "sleep 1".into(),
+            log: log.to_string_lossy().into(),
+            rc: rc.to_string_lossy().into(),
+            created_at: 0,
+        };
+        let (status, tail) = crate::bg_done_result(&job).unwrap();
+        assert_eq!(status, "0");
+        assert!(tail.contains("hello-out"));
+        // unit 型未完成（不存在的 unit → is-active=inactive → 视为已结束不 hang）
+        let uj = crate::agents::BgJob { rc: "unit:lyzbot-nope-xyz".into(), ..job.clone() };
+        let _ = crate::bg_done_result(&uj); // 不 panic 即可
+        let _ = std::fs::remove_dir_all(&dir);
+        // cap_tool_output
+        let small = "abc".to_string();
+        assert_eq!(crate::agents::cap_tool_output(small.clone()), small);
+        let big: String = "x".repeat(40_000);
+        let capped = crate::agents::cap_tool_output(big);
+        assert!(capped.chars().count() < 31_000);
+        assert!(capped.contains("已截断"));
+    }
+
     use super::split_media;
 
     #[test]

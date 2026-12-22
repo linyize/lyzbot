@@ -107,6 +107,11 @@ pub fn session_command(
     session: &str,
 ) -> Option<String> {
     let t = content.trim();
+    // 容忍尾随反斜杠/标点（用户常手滑带出 "/skills\" 之类）——只对 / 开头的命令生效
+    let t = {
+        let stripped = t.trim_end_matches(['\\', '。', '；', ';', '，', ',']);
+        if stripped.starts_with('/') { stripped.trim() } else { t }
+    };
     let lower = t.to_ascii_lowercase();
     match lower.as_str() {
         "/new" | "/reset" | "/clear" | "新对话" | "清空对话" | "重新开始" => {
@@ -308,6 +313,9 @@ mod tests {
         assert!(u.contains("prompt=10") && u.contains("合计=15"), "usage={u}");
         // /skills /tools 空目录也有输出
         assert!(session_command("/skills", &st, &cfg, s).unwrap().contains("skill_manage"));
+        // 尾随反斜杠/标点也认（用户手滑 "/skills\" 曾导致命令没命中）
+        assert!(session_command("/skills\\", &st, &cfg, s).unwrap().contains("skill_manage"));
+        assert!(session_command("/skills。", &st, &cfg, s).unwrap().contains("skill_manage"));
         let t = session_command("/tools", &st, &cfg, s).unwrap();
         assert!(t.contains("JSON 工具") && t.contains("内置"));
         // 中文别名 + /reset 清空
