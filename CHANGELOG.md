@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- **`serve` / `dashboard` 收到 SIGTERM 不再挂住**：`install_shutdown_signal()` 对所有子命令都捕获了 SIGTERM，但 `dashboard::serve()` 的 accept 循环从不检查退出标志 → 进程吞信号空转、systemd 重启要等 `TimeoutStopSec`（默认 90s）超时 SIGKILL。新增 `serve_until(listener, ctx, shutdown)`，`serve()` 委托给它并用 `tokio::select!` 监听 `shutdown_requested()`，命中即返回（实测真进程 SIGTERM 后 215ms 退出，exit 0）；回归单测 `serve_exits_on_shutdown_signal`（102→103）。部署侧 unit 的 `TimeoutStopSec=5` 可删
+- （同上批）CHANGELOG 补记：docs 新增 §9「通过 nginx 对外提供服务」（HTTPS/SSE 反代 + 链路 stream 透传 + 只开 80/443 的 443 SNI 分流方案）；仅文档改动，随 0.4.1 一并发布
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
@@ -104,7 +110,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/linyize/lyzbot/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/linyize/lyzbot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/linyize/lyzbot/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/linyize/lyzbot/compare/v0.2.1...v0.2.2
