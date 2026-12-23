@@ -249,17 +249,35 @@ fn is_loopback(bind: &str) -> bool {
 
 /// accept 循环（测试可自己 bind 127.0.0.1:0 后调用）
 pub async fn serve(listener: TcpListener, ctx: Arc<Ctx>) -> Result<()> {
+    serve_until(listener, ctx, crate::shutdown_requested()).await
+}
+
+/// accept 循环 + 可注入的退出信号：SIGTERM/SIGINT 后立刻返回（让 systemd 立即收尸，不必等 TimeoutStopSec/SIGKILL）
+pub async fn serve_until<F: std::future::Future<Output = ()>>(
+    listener: TcpListener,
+    ctx: Arc<Ctx>,
+    shutdown: F,
+) -> Result<()> {
+    tokio::pin!(shutdown);
     loop {
-        match listener.accept().await {
-            Ok((sock, _peer)) => {
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    handle(sock, ctx).await;
-                });
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("收到退出信号：dashboard/serve 退出");
+                return Ok(());
             }
-            Err(e) => {
-                tracing::warn!("dashboard accept: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            r = listener.accept() => {
+                match r {
+                    Ok((sock, _peer)) => {
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            handle(sock, ctx).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("dashboard accept: {e}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
             }
         }
     }
@@ -1656,6 +1674,25 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
         addr
+    }
+
+    #[tokio::test]
+    async fn serve_exits_on_shutdown_signal() {
+        // 回归：SIGTERM 后 serve 必须退出（否则 systemd restart 卡到 TimeoutStopSec/SIGKILL）
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = mk_base("shutdown");
+        let ctx = Arc::new(mk_ctx(base, "tok-shutdown-123456", false, false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let h = tokio::spawn(async move {
+            let _ = serve_until(listener, ctx, async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), h).await;
+        assert!(res.is_ok(), "serve 收到退出信号后没有退出");
     }
 
     #[tokio::test]
