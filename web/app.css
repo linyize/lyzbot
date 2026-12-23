@@ -70,6 +70,19 @@ h1 { font-size: 17px; margin: 0; letter-spacing: .2px; color: var(--fg); }
 .pill.bad::before { background: var(--bad); }
 
 .controls { display: flex; align-items: center; gap: 8px; }
+.ctl { display: inline-flex; align-items: center; gap: 6px; }
+.ctl-k { color: var(--dim); font-size: 12px; }
+
+/* 远程节点查看提示条 */
+.banner {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 12px; padding: 8px 12px;
+  background: rgba(224, 168, 58, .12);
+  border: 1px solid rgba(224, 168, 58, .5);
+  border-radius: var(--radius);
+  color: var(--warn); font-size: 13px;
+}
+.banner .mini { margin-left: auto; }
 
 /* ---------- 标签页 ---------- */
 nav#tabs {

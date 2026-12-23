@@ -26,8 +26,14 @@
     <div id="write-actions" class="hidden">
       <button id="btn-pause">⏸ 暂停</button>
     </div>
-    <select id="node-sel" class="hidden" title="切换节点（远程只读）"></select>
-    <select id="profile-sel" class="hidden" title="切换配置档"></select>
+    <label id="node-wrap" class="ctl hidden">
+      <span class="ctl-k">节点</span>
+      <select id="node-sel" title="切换查看节点（远程只读）"></select>
+    </label>
+    <label id="profile-wrap" class="ctl hidden">
+      <span class="ctl-k">配置档</span>
+      <select id="profile-sel" title="切换配置档"></select>
+    </label>
   </div>
 </header>
 
@@ -42,6 +48,10 @@
 </nav>
 
 <main>
+  <div id="remote-banner" class="banner hidden">
+    <span id="remote-banner-text"></span>
+    <button id="remote-back" class="mini">← 返回本机</button>
+  </div>
   <section id="tab-overview" class="tab active">
     <h2>运行状态</h2>
     <div id="overview" class="cards"></div>

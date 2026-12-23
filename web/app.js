@@ -395,44 +395,117 @@
 
   // ---------------- 节点切换（联机只读） ----------------
   let nodesInit = false;
-  async function initNodes() {
-    if (nodesInit) return;
-    nodesInit = true;
-    let d;
-    try {
-      d = await api("/api/nodes?tree=1"); // 多跳展开（有 cluster_token 时）
-    } catch (e) {
-      return;
-    }
-    const list = d.nodes || [];
-    if (list.length <= 1) return; // 没配远端节点不显示选择器
-    const sel = $("node-sel");
-    // 别名可重复：同名时标签附节点 id 前 6 位区分
+  let nodeList = [];
+
+  // 选项标签：多跳（经 a→b）、主机名、同名别名附 id 前 6 位
+  function nodeLabel(n, nameCount) {
+    let label = n.chain && n.chain.includes(":") ? `${n.name}（经 ${n.chain.split(":").slice(0, -1).join("→")}）` : n.name;
+    if (n.host) label += ` · ${n.host}`;
+    if (n.id && nameCount[n.name] > 1) label += ` · ${String(n.id).slice(0, 6)}`;
+    return label;
+  }
+
+  function renderNodeOptions(sel, list, value) {
     const nameCount = {};
     list.forEach((n) => {
       if (!n.local) nameCount[n.name] = (nameCount[n.name] || 0) + 1;
     });
     sel.innerHTML = list
-      .map((n) => {
-        if (n.local) return `<option value="" selected>本机</option>`;
-        let label = n.chain && n.chain.includes(":") ? `${n.name}（经 ${n.chain.split(":").slice(0, -1).join("→")}）` : n.name;
-        if (n.id && nameCount[n.name] > 1) label += ` · ${String(n.id).slice(0, 6)}`;
-        return `<option value="${esc(n.chain || n.name)}">${esc(label)}</option>`;
-      })
+      .map((n) =>
+        n.local
+          ? `<option value="">本机</option>`
+          : `<option value="${esc(n.chain || n.name)}">${esc(nodeLabel(n, nameCount))}</option>`
+      )
       .join("");
-    sel.classList.remove("hidden");
-    sel.addEventListener("change", () => {
-      CUR_NODE = sel.value;
-      CUR_PROFILE = "";
-      $("profile-sel").classList.add("hidden");
-      loadedTabs = {}; // 换节点后所有标签重新拉
-      curSession = null;
-      $("sess-view").classList.add("hidden");
-      $("sess-list").classList.remove("hidden");
-      showTab(curTab);
-      loadStatus().catch(() => {});
-      restartSSE();
+    sel.value = value || "";
+    return sel.value === (value || "");
+  }
+
+  function nodeDisplay(val) {
+    const n = nodeList.find((x) => !x.local && (x.chain || x.name) === val);
+    return n ? (n.host ? `${n.name}（${n.host}）` : n.name) : val;
+  }
+
+  function updateRemoteBanner() {
+    const b = $("remote-banner");
+    if (!CUR_NODE) {
+      b.classList.add("hidden");
+      return;
+    }
+    $("remote-banner-text").textContent = `👀 正在查看远程节点「${nodeDisplay(CUR_NODE)}」——只读（不能暂停/改配置/改记忆）`;
+    b.classList.remove("hidden");
+  }
+
+  function applyNode(val, opts) {
+    CUR_NODE = val || "";
+    try {
+      sessionStorage.setItem("lyzbot_node", CUR_NODE);
+    } catch (e) {}
+    CUR_PROFILE = "";
+    $("profile-wrap").classList.add("hidden");
+    loadedTabs = {}; // 换节点后所有标签重新拉
+    curSession = null;
+    $("sess-view").classList.add("hidden");
+    $("sess-list").classList.remove("hidden");
+    updateRemoteBanner();
+    if (!opts || !opts.silent) {
+      toast(CUR_NODE ? `已切换到远程节点「${nodeDisplay(CUR_NODE)}」（只读）` : "已切回本机");
+    }
+    showTab(curTab);
+    loadStatus().catch(() => {});
+    restartSSE();
+  }
+
+  async function initNodes() {
+    if (nodesInit) return;
+    nodesInit = true;
+    try {
+      const d = await api("/api/nodes?tree=1"); // 多跳展开（有 cluster_token 时）
+      nodeList = d.nodes || [];
+    } catch (e) {
+      return;
+    }
+    if (nodeList.length <= 1) return; // 没配远端节点不显示选择器
+    const sel = $("node-sel");
+    // 恢复上次所选节点：hash #node=... 优先，其次 sessionStorage（刷新页面不丢）
+    let want = "";
+    const hm = location.hash.match(/node=([A-Za-z0-9_%:.\-]+)/);
+    if (hm) {
+      try {
+        want = decodeURIComponent(hm[1]);
+      } catch (e) {
+        want = hm[1];
+      }
+    }
+    if (!want) {
+      try {
+        want = sessionStorage.getItem("lyzbot_node") || "";
+      } catch (e) {}
+    }
+    if (want && !nodeList.some((n) => !n.local && (n.chain || n.name) === want)) want = "";
+    renderNodeOptions(sel, nodeList, want);
+    $("node-wrap").classList.remove("hidden");
+    sel.addEventListener("change", () => applyNode(sel.value));
+    // 展开下拉前刷新一次节点列表：新上线节点能立即出现；当前远程节点下线就自动退回本机
+    sel.addEventListener("focus", async () => {
+      try {
+        const d = await api("/api/nodes?tree=1");
+        if (!d.nodes || d.nodes.length <= 1) return;
+        nodeList = d.nodes;
+        const cur = CUR_NODE;
+        renderNodeOptions(sel, nodeList, cur);
+        if (cur && !nodeList.some((n) => !n.local && (n.chain || n.name) === cur)) {
+          applyNode("");
+        }
+      } catch (e) {}
     });
+    if (want) {
+      CUR_NODE = want;
+      updateRemoteBanner();
+      loadedTabs = {};
+      showTab(curTab);
+      restartSSE();
+    }
   }
 
   // ---------------- 配置档切换（--all） ----------------
@@ -457,7 +530,7 @@
           } 条${p.paused ? " · 已暂停" : ""}）</option>`
       )
       .join("");
-    sel.classList.remove("hidden");
+    $("profile-wrap").classList.remove("hidden");
     sel.addEventListener("change", () => {
       CUR_PROFILE = sel.value === "default" ? "" : sel.value;
       loadedTabs = {}; // 切配置档后所有标签重新拉
@@ -507,6 +580,11 @@
     } catch (e) {
       toast(String(e));
     }
+  });
+  $("remote-back").addEventListener("click", () => {
+    const sel = $("node-sel");
+    if (sel) sel.value = "";
+    applyNode("");
   });
   $("log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(String(e))));
   $("log-unit").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
