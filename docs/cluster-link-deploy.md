@@ -282,3 +282,137 @@ TOK=$(cat ~/.lyzbot/dashboard_token)
 curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes   # 记下各节点 id
 curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<id>"
 ```
+
+---
+
+## 9. 通过 nginx 对外提供服务（HTTPS 反代 + 链路长连接）
+
+> 适用：lyzbot **0.4.0+**。**不需要改代码**——dashboard/serve 绑定回环，nginx 在前台做 TLS 终止（HTTP/SSE）与 TCP 透传（链路）。
+> 两条对外通道的接入方式不同：**HTTP/SSE 由 nginx 终止 TLS 后反代**；**组网链路必须原样透传**（协议自带 TLS1.3 + 证书指纹固定，nginx 不能终止它的 TLS）。
+
+拓扑：
+
+```
+                                  nginx（公网 443 / 8443）
+ 内网节点 ──TLS长连接(指纹固定)──▶ 8443/tcp ──TCP透传──▶ 127.0.0.1:8788  (lyzbot --link-listen)
+ 浏览器/脚本 ──HTTPS──▶          443 ──反代──▶ 127.0.0.1:8787 (lyzbot dashboard/serve --bind)
+```
+
+服务节点启动（都绑回环，无需 `--insecure-plain-http`）：
+
+```bash
+lyzbot serve --bind 127.0.0.1:8787 --link-listen 127.0.0.1:8788
+# 需要 Web UI 用 dashboard：lyzbot dashboard --bind 127.0.0.1:8787 --link-listen 127.0.0.1:8788
+# 前提：~/.lyzbot/nodes.toml 顶层有 cluster_token（--link-listen 必须有）
+```
+
+### 9.1 nginx 反代（HTTP API + SSE 长连接）
+
+`/etc/nginx/conf.d/lyzbot.conf`：
+
+```nginx
+server {
+    listen 443 ssl;                      # ssl http2 可选
+    server_name dash.example.com;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    # 可选：再加一层 basic auth / IP 白名单
+    # auth_basic "lyzbot";
+    # auth_basic_user_file /etc/nginx/.htpasswd;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";      # 不用 upgrade：lyzbot 没有 WebSocket，只有 SSE
+
+        # ↓↓ SSE (/api/events) 长连接必须的几个设置 ↓↓
+        proxy_buffering off;                 # 不关 SSE 事件会被 nginx 攒着不下发
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 3600s;            # 默认 60s；lyzbot 每 15s 有 : ping，拉长更保险
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+要点：
+
+- **只有 `/api/events` 是长连接**（SSE），其余都是短请求；lyzbot 每个连接独立 spawn，SSE 不会阻塞其他 API。
+- 鉴权照旧：浏览器打开一次 `https://dash.example.com/?t=<dashboard_token>` 换 `lyzbot_dash` cookie（HttpOnly / SameSite=Strict）；脚本用 `Authorization: Bearer <token>`。`?t=` 会进 nginx access log——脚本访问优先用 Bearer，或对该 location 关 `access_log`。
+- 写操作（手动 `--allow-write` 才开）POST 需带 `X-Requested-With: lyzbot-dashboard`（CSRF 保护），nginx 默认透传自定义头，无需配置。
+- lyzbot 发的 cookie 不带 `Secure`（按明文 HTTP 设计）；想补上可加 `proxy_cookie_flags lyzbot_dash secure httponly samesite=strict;`（nginx ≥ 1.19.3）。
+- 安全默认值照旧：**别开 `--allow-write` / `--all` / `--cluster-share-content`**，这些都是数据暴露面。
+
+### 9.2 链路长连接透传（nginx stream 模块）
+
+链路是「rustls TLS1.3 + 自签证书 + SHA-256 指纹固定」，TLS 是**端到端**的，nginx 只能做纯 TCP 转发——**不要**配 `ssl_certificate` / `proxy_ssl`（会让指纹校验失败）。用 `stream {}` 块（在 `nginx.conf` 主上下文，不在 `http{}` 里）：
+
+```nginx
+stream {
+    server {
+        listen 8443;                    # 对外端口
+        proxy_pass 127.0.0.1:8788;
+        proxy_connect_timeout 5s;
+        proxy_timeout 5m;               # 链路 20s 一次 ping，不会空闲触发
+        proxy_socket_keepalive on;
+    }
+}
+```
+
+- 前提：nginx 带 stream 模块（`nginx -V 2>&1 | grep -- --with-stream`；Debian/Ubuntu 可 `apt install libnginx-mod-stream`）。
+- **不要开 `proxy_protocol`**（lyzbot 不解析 PROXY protocol）。
+- 客户端不变：`lyzbot serve --link-to dash.example.com:8443 --link-name home --link-token <cluster_token> --link-pin <hub打印的指纹>`。指纹仍取 hub 启动时打印的 `证书指纹 SHA-256`（透传不影响）。
+- 防火墙只放 443 / 8443；8787 / 8788 只监听 127.0.0.1。
+- 说明：hub 日志里的 `peer` 会显示 nginx 的 `127.0.0.1:端口`（正常现象，不影响功能；节点身份由 hello 帧的 host/id 决定）。
+
+### 9.3 进阶：链路复用 443（按 SNI 分流）
+
+链路客户端固定 SNI=`lyzbot-link`（`src/link.rs` 写死），可用 `ssl_preread` 按 SNI 分流，链路走 443、Web 挪到内部端口：
+
+```nginx
+stream {
+    map $ssl_preread_server_name $backend {
+        lyzbot-link  127.0.0.1:8788;    # 链路：TLS 透传
+        default      127.0.0.1:9443;    # 其余走 nginx 自己的 HTTPS server
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $backend;
+        proxy_timeout 5m;
+    }
+}
+http {
+    server { listen 127.0.0.1:9443 ssl; server_name dash.example.com; ...9.1 的反代配置... }
+}
+```
+
+代价是所有站点都要挪进该内部端口并按 SNI 分发；只服务 lyzbot 一个站点时直接用 8443 更省事。
+
+### 9.4 验证
+
+```bash
+# HTTPS API（Bearer）
+curl -sS -H "Authorization: Bearer $(cat ~/.lyzbot/dashboard_token)" https://dash.example.com/api/status
+# SSE 长连接：应持续输出 data: 帧 + 空闲 : ping
+curl -N -H "Authorization: Bearer $TOKEN" https://dash.example.com/api/events
+# 链路：hub 日志有连接记录（带 peer/host），hub /api/nodes 里该节点 link:true
+journalctl --user -u lyzbot-hub -n 20 -o cat
+curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/api/nodes
+```
+
+### 9.5 排查
+
+| 现象 | 原因/处理 |
+|---|---|
+| SSE 打开后一直空白/不更新 | nginx 没关 `proxy_buffering`（或开了 gzip）→ 照 9.1 配置 |
+| SSE 一两分钟就断 | `proxy_read_timeout` 太短或被上层 LB 掐；调到 3600s 并检查中间云 LB 的空闲超时 |
+| 链路握手失败/日志 `TLS 握手失败（证书指纹不匹配？）` | nginx 在 stream 里配了 `proxy_ssl`/`ssl_certificate` 终止了 TLS → 删掉，保持纯 TCP 透传 |
+| 链路节点连不上（超时） | stream 模块没加载 / 8443 防火墙没开 / 地址写错 |
+| `?t=` 在日志里泄露 token | 改用 `Authorization: Bearer`，或对该 location 设 `access_log off;` |
+| dashboard 起不来：`拒绝绑定非回环地址` | 绑 `127.0.0.1:8787`（nginx 同机反代时不需要对外绑） |
