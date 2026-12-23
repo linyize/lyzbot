@@ -370,29 +370,96 @@ stream {
 - 防火墙只放 443 / 8443；8787 / 8788 只监听 127.0.0.1。
 - 说明：hub 日志里的 `peer` 会显示 nginx 的 `127.0.0.1:端口`（正常现象，不影响功能；节点身份由 hello 帧的 host/id 决定）。
 
-### 9.3 进阶：链路复用 443（按 SNI 分流）
+### 9.3 只允许 80/443 时：单 443 同时跑 HTTPS + 链路（SNI 分流，推荐）
 
-链路客户端固定 SNI=`lyzbot-link`（`src/link.rs` 写死），可用 `ssl_preread` 按 SNI 分流，链路走 443、Web 挪到内部端口：
+问题：nginx 的 `http` server 已占用 443，链路的 TLS 又必须端到端透传，一个端口不能同时给两个 TCP 监听器。
+解法：**nginx `stream` 块接管 443**，用 `ssl_preread` 读 ClientHello 里的 SNI 分流——
+SNI 是 `lyzbot-link` 的走链路透传，其余全部转给 nginx 自己的 HTTPS server（挪到回环内部端口）。
+对外只有 **443**（80 照旧做 http→https 跳转），不需要任何额外端口。
+
+原理：lyzbot 链路客户端固定发 SNI=`lyzbot-link`（`src/link.rs` 写死），
+其余浏览器访问带的是你的域名（如 `dash.example.com`），互不冲突。
+`ssl_preread` 只看明文 ClientHello，不终止 TLS，链路证书指纹校验端到端不受影响。
+
+`/etc/nginx/nginx.conf`（在**主上下文**里加 stream 块，与 http 块并列）：
 
 ```nginx
 stream {
-    map $ssl_preread_server_name $backend {
-        lyzbot-link  127.0.0.1:8788;    # 链路：TLS 透传
-        default      127.0.0.1:9443;    # 其余走 nginx 自己的 HTTPS server
+    map $ssl_preread_server_name $lyzbot_backend {
+        lyzbot-link   127.0.0.1:8788;   # lyzbot 组网链路：TLS 原样透传
+        default       127.0.0.1:9443;   # 其余（所有浏览器 HTTPS）交给 nginx http 层
     }
     server {
         listen 443;
         ssl_preread on;
-        proxy_pass $backend;
-        proxy_timeout 5m;
+        proxy_pass $lyzbot_backend;
+        proxy_connect_timeout 5s;       # 链路侧要求
+        proxy_timeout 5m;               # 链路 20s 一次 ping，不会空闲触发
+        proxy_socket_keepalive on;
     }
-}
-http {
-    server { listen 127.0.0.1:9443 ssl; server_name dash.example.com; ...9.1 的反代配置... }
 }
 ```
 
-代价是所有站点都要挪进该内部端口并按 SNI 分发；只服务 lyzbot 一个站点时直接用 8443 更省事。
+http 层：把现有的 `listen 443 ssl` server 改到回环内部端口，其它配置（证书/反代/SSE）不变：
+
+```nginx
+# 80 留给跳转（可选）
+server {
+    listen 80;
+    server_name dash.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 127.0.0.1:9443 ssl;          # ← 由 stream 的 default 转发进来
+    http2 on;                           # nginx >= 1.25.1；老版本写 listen ... ssl http2;
+    server_name dash.example.com;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";
+        proxy_buffering off;            # SSE
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+要点 / 注意事项：
+
+- **该 nginx 上所有 `listen 443` 的 vhost 都要挪到 `127.0.0.1:9443`**（stream 独占 443）。SNI 分流对浏览器无感，域名/证书不用动。
+- nginx 需带 `ngx_stream` 与 `ngx_stream_ssl_preread_module`（`nginx -V 2>&1 | grep -- --with-stream`；Debian/Ubuntu 若为动态模块需 `load_module modules/ngx_stream_module.so;`）。
+- 客户端节点连接地址写 443：`lyzbot serve --link-to dash.example.com:443 --link-name home --link-token <cluster_token> --link-pin <hub指纹>`（`--link-pin` 仍是 hub 启动时打印的 SHA-256 指纹）。
+- 想让 nginx access log 记到真实客户端 IP（stream 转发后 http 层看到的是 127.0.0.1）：在 stream server 加 `proxy_protocol on;`，http server 改 `listen 127.0.0.1:9443 ssl proxy_protocol;` 并加 `set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;`（lyzbot 自身不用 client IP，纯日志用，可选）。
+- 别在 stream 里加 `proxy_ssl on` / `ssl_certificate`（那是终止 TLS，会破坏链路指纹校验）。
+
+**另一条路（更土但更简单）：链路放 80。** 链路是「TLS over 任意 TCP 端口」，不要求 443：
+`stream { server { listen 80; proxy_pass 127.0.0.1:8788; } }`（或 hub 直接 `--link-listen 0.0.0.0:80`），
+节点 `--link-to hub:80`；443 完全留给 HTTPS 不变。缺点：占掉 80 的 http 跳转/ACME 验证，
+且个别网络对"80 端口上跑 TLS"有审计/中间盒干扰。**首选还是 9.3 的 443 SNI 分流。**
+
+### 9.3.1 验证 443 分流
+
+```bash
+# ① 链路 SNI → 应看到 lyzbot 自签证书（subject/issuer 含 lyzbot link，和 hub 打印的指纹一致）
+openssl s_client -connect dash.example.com:443 -servername lyzbot-link </dev/null 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256 -subject
+# ② 正常 HTTPS（域名 SNI）→ 应看到你的正式证书
+openssl s_client -connect dash.example.com:443 -servername dash.example.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject
+# ③ HTTPS API
+curl -sS -H "Authorization: Bearer $(cat ~/.lyzbot/dashboard_token)" https://dash.example.com/api/status
+# ④ 链路：节点日志连上（或 hub journal 有 'link ... 上线' 记录），hub /api/nodes 里 link:true
+```
 
 ### 9.4 验证
 
