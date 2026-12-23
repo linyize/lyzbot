@@ -3,49 +3,96 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lyzbot dashboard</title>
+<meta name="color-scheme" content="dark">
+<title>lyzbot 控制台</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<header>
-  <h1>lyzbot</h1>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">L</span>
+    <div class="brand-text">
+      <h1>lyzbot</h1>
+      <span class="sub">控制台</span>
+    </div>
+  </div>
   <div id="pills">
-    <span id="pill-model" class="pill">…</span>
-    <span id="pill-chan" class="pill">…</span>
+    <span id="pill-model" class="pill">模型 …</span>
+    <span id="pill-chan" class="pill">通道 …</span>
     <span id="pill-pause" class="pill">…</span>
-    <span id="pill-live" class="pill">live: 连接中</span>
+    <span id="pill-live" class="pill">实时：连接中</span>
   </div>
-  <div id="write-actions" class="hidden">
-    <button id="btn-pause">⏸ 暂停</button>
+  <div class="controls">
+    <div id="write-actions" class="hidden">
+      <button id="btn-pause">⏸ 暂停</button>
+    </div>
+    <select id="node-sel" class="hidden" title="切换节点（远程只读）"></select>
+    <select id="profile-sel" class="hidden" title="切换配置档"></select>
   </div>
-  <select id="node-sel" class="hidden" title="切换节点（联机只读）"></select>
-  <select id="profile-sel" class="hidden" title="切换 profile"></select>
 </header>
+
 <nav id="tabs">
   <button data-tab="overview" class="active">概览</button>
   <button data-tab="sessions">会话</button>
   <button data-tab="usage">用量</button>
-  <button data-tab="cron">Cron</button>
+  <button data-tab="cron">定时任务</button>
   <button data-tab="memory">记忆</button>
   <button data-tab="subagents">子代理</button>
   <button data-tab="logs">日志</button>
 </nav>
+
 <main>
-  <section id="tab-overview" class="tab active"><div id="overview" class="cards"></div><div id="skills-tools"></div></section>
-  <section id="tab-sessions" class="tab"><div id="sess-list"></div><div id="sess-view" class="hidden"></div></section>
-  <section id="tab-usage" class="tab"><div id="usage-days"></div><div id="usage-sess"></div></section>
-  <section id="tab-cron" class="tab"><div id="cron-list"></div></section>
-  <section id="tab-memory" class="tab"><div id="mem-list"></div></section>
-  <section id="tab-subagents" class="tab"><div id="sub-list"></div></section>
+  <section id="tab-overview" class="tab active">
+    <h2>运行状态</h2>
+    <div id="overview" class="cards"></div>
+    <div id="skills-tools" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-sessions" class="tab">
+    <div id="sess-list" class="table-scroll"></div>
+    <div id="sess-view" class="hidden"></div>
+  </section>
+
+  <section id="tab-usage" class="tab">
+    <div id="usage-days"></div>
+    <div id="usage-sess" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-cron" class="tab">
+    <div id="cron-list" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-memory" class="tab">
+    <div id="mem-list"></div>
+  </section>
+
+  <section id="tab-subagents" class="tab">
+    <div id="sub-list" class="table-scroll"></div>
+  </section>
+
   <section id="tab-logs" class="tab">
     <div class="row">
-      <label>unit <select id="log-unit"><option value="wecom">wecom</option><option value="qq">qq</option><option value="weixin">weixin</option></select></label>
-      <label>行数 <select id="log-lines"><option>60</option><option selected>120</option><option>300</option><option>600</option></select></label>
+      <label>服务
+        <select id="log-unit">
+          <option value="wecom">企微通道</option>
+          <option value="qq">QQ 通道</option>
+          <option value="weixin">微信通道</option>
+        </select>
+      </label>
+      <label>行数
+        <select id="log-lines">
+          <option>60</option>
+          <option selected>120</option>
+          <option>300</option>
+          <option>600</option>
+        </select>
+      </label>
       <button id="log-refresh">刷新</button>
     </div>
     <pre id="log-out"></pre>
   </section>
 </main>
+
 <div id="toast" class="hidden"></div>
 <script src="/app.js"></script>
 </body>

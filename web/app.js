@@ -1,4 +1,4 @@
-/* lyzbot dashboard —— 控制台（vanilla JS，无外部依赖；P0 只读 + P1 写操作 + P2 多 profile/子代理） */
+/* lyzbot 控制台（vanilla JS，无外部依赖；只读 + 可写操作 + 多配置档/子代理/组网只读） */
 (function () {
   "use strict";
 
@@ -10,7 +10,27 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
-  // 运行时状态：当前 profile（--all 时可切）、当前节点（联机只读）、是否允许写
+  // 中文映射（角色 / 服务状态）
+  const ROLE_ZH = { user: "用户", assistant: "助手", system: "系统", tool: "工具" };
+  const roleZh = (r) => ROLE_ZH[r] || r;
+  const STATE_ZH = {
+    active: "运行中",
+    running: "运行中",
+    inactive: "已停止",
+    failed: "启动失败",
+    activating: "启动中",
+    deactivating: "停止中",
+    reloading: "重载中",
+  };
+  // 服务状态：已知状态给中文；未知时返回原文（附在卡片里做兜底）
+  function stateKnown(st) {
+    return !!STATE_ZH[String(st || "").split("/")[0]];
+  }
+  // 通道名友好中文显示（值保留原始名）
+  const CHAN_ZH = { qq: "QQ", wecom: "企业微信", weixin: "微信" };
+  const chanZh = (c) => CHAN_ZH[c] || c;
+
+  // 运行时状态：当前配置档（--all 时可切）、当前节点（联机只读）、是否允许写
   let CUR_PROFILE = "";
   let CUR_NODE = "";
   let WRITE = false;
@@ -81,7 +101,7 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
   }
 
-  // loadStatus 并发去重：其它标签（cron 按钮/记忆编辑）依赖 WRITE 标志，先等一次 status 回来
+  // loadStatus 并发去重：其它标签（定时任务按钮/记忆编辑）依赖 WRITE 标志，先等一次 status 回来
   let statusInFlight = null;
   function ensureStatus() {
     if (!statusInFlight) {
@@ -95,13 +115,14 @@
   // ---------------- 概览 ----------------
   async function loadStatus() {
     const d = await api("/api/status");
-    $("pill-model").textContent = "model: " + (d.model || "?");
-    const ch = (d.channels || []).join(" ") || "无";
+    $("pill-model").textContent = "模型：" + (d.model || "?");
+    const chList = (d.channels || []).map(chanZh);
+    const ch = chList.join(" / ");
     const p = $("pill-chan");
-    p.textContent = "通道: " + ch;
-    p.className = "pill " + (ch === "无" ? "warn" : "ok");
+    p.textContent = "通道：" + (ch || "无");
+    p.className = "pill " + (ch ? "ok" : "warn");
     const pp = $("pill-pause");
-    pp.textContent = d.paused ? "⏸ 已暂停" : "▶️ 运行中";
+    pp.textContent = d.paused ? "已暂停" : "运行中";
     pp.className = "pill " + (d.paused ? "warn" : "ok");
 
     // 写模式：暂停/恢复按钮（远端节点只读，不给写按钮）
@@ -117,7 +138,7 @@
     }
     // 联机节点选择器（nodes.toml 有远端节点才显示）
     initNodes().catch(() => {});
-    // 多 profile 选择器
+    // 多配置档选择器
     ALL = !!d.all;
     if (ALL && !CUR_NODE) initProfiles(d.profile || "default").catch(() => {});
     if (!CUR_PROFILE && d.profile && d.profile !== "default") CUR_PROFILE = d.profile;
@@ -125,26 +146,33 @@
     const cards = [
       ["会话", d.sessions],
       ["消息", d.messages],
-      ["cron", `${d.cron_enabled ?? "?"}/${d.cron ?? "?"} 启用`],
+      ["定时任务", `${d.cron_enabled ?? "?"}/${d.cron ?? "?"} 启用`],
       ["工具", d.tools],
       ["技能", d.skills],
-      ["DB", (d.db_size_mb != null ? d.db_size_mb.toFixed(2) : "?") + " MB"],
-      ["profile", d.profile || "default"],
-      ["api_base", (d.api_base || "").replace(/^https?:\/\//, "")],
+      ["数据库", (d.db_size_mb != null ? d.db_size_mb.toFixed(2) : "?") + " MB"],
+      ["配置档", d.profile === "default" || !d.profile ? "默认" : d.profile],
+      ["模型接口", (d.api_base || "").replace(/^https?:\/\//, "")],
     ];
     let html = cards
-      .map(([k, v]) => `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`)
+      .map(
+        ([k, v]) =>
+          `<div class="card${k === "模型接口" ? " wide" : ""}"><div class="k">${esc(k)}</div><div class="v${
+            k === "模型接口" ? " small" : ""
+          }">${esc(v)}</div></div>`
+      )
       .join("");
     const svc = (d.services || [])
       .map(
         (s) =>
-          `<div class="card"><div class="k">服务 ${esc(s.unit)}</div><div class="v small">${
-            s.running ? "✅ running" : "⚠️ 未运行"
-          } <span class="dim">${esc(s.state || "")}</span></div></div>`
+          `<div class="card ${s.running ? "ok" : "bad"}"><div class="k">服务 · ${esc(s.unit)}</div><div class="v small">${
+            s.running ? "✅ 运行中" : "⚠️ 未运行"
+          }${
+            stateKnown(s.state) ? "" : ` <span class="dim">${esc(s.state || "")}</span>`
+          }</div></div>`
       )
       .join("");
-    if (d.db_error) html += `<div class="card"><div class="k">db</div><div class="v small">${esc(d.db_error)}</div></div>`;
-    if (d.config_error) html += `<div class="card"><div class="k">config</div><div class="v small">${esc(d.config_error)}</div></div>`;
+    if (d.db_error) html += `<div class="card bad"><div class="k">数据库</div><div class="v small">${esc(d.db_error)}</div></div>`;
+    if (d.config_error) html += `<div class="card bad"><div class="k">配置</div><div class="v small">${esc(d.config_error)}</div></div>`;
     $("overview").innerHTML = html + svc;
   }
 
@@ -162,8 +190,12 @@
       .map((t) => `<tr><td class="mono">${esc(t.name)}</td><td class="dim">${esc(t.description)}</td></tr>`)
       .join("");
     $("skills-tools").innerHTML =
-      `<h2>技能 (${(sk.skills || []).length})</h2><table><tr><th>名称</th><th>描述</th></tr>${skHtml}</table>` +
-      `<h2>工具 (${(tl.tools || []).length})</h2><table><tr><th>名称</th><th>描述</th></tr>${tlHtml}</table>`;
+      `<h2>技能（${(sk.skills || []).length}）</h2><table><tr><th>名称</th><th>描述</th></tr>${
+        skHtml || '<tr><td colspan="2" class="empty">（暂无技能）</td></tr>'
+      }</table>` +
+      `<h2>工具（${(tl.tools || []).length}）</h2><table><tr><th>名称</th><th>描述</th></tr>${
+        tlHtml || '<tr><td colspan="2" class="empty">（暂无工具）</td></tr>'
+      }</table>`;
   }
 
   // ---------------- 会话 ----------------
@@ -179,7 +211,9 @@
           )}</td><td>${fmtTime(s.last_ts)}</td><td class="dim">${esc(s.preview)}</td></tr>`
       )
       .join("");
-    $("sess-list").innerHTML = `<table><tr><th>session</th><th>条数</th><th>最后活动</th><th>最后消息</th></tr>${rows}</table>`;
+    $("sess-list").innerHTML = `<table><tr><th>会话</th><th>条数</th><th>最后活动</th><th>最后消息</th></tr>${
+      rows || '<tr><td colspan="4" class="empty">（暂无会话）</td></tr>'
+    }</table>`;
     document.querySelectorAll("#sess-list tr.clickable").forEach((tr) => {
       tr.addEventListener("click", () => openSession(tr.dataset.session));
     });
@@ -191,15 +225,15 @@
     const msgs = (d.messages || [])
       .map(
         (m) =>
-          `<div class="msg role-${esc(m.role)}"><div class="meta">${esc(m.role)} · ${fmtTime(m.ts)} · #${esc(
+          `<div class="msg role-${esc(m.role)}"><div class="meta">${esc(roleZh(m.role))} · ${fmtTime(m.ts)} · #${esc(
             m.id
           )}</div><div class="content">${esc(m.content)}</div></div>`
       )
       .join("");
-    const sum = d.summary ? `<h2>摘要</h2><div class="mem-item">${esc(d.summary)}</div>` : "";
+    const sum = d.summary ? `<h2>会话摘要</h2><div class="mem-item">${esc(d.summary)}</div>` : "";
     $("sess-view").innerHTML =
       `<div class="head"><span class="key">${esc(key)}</span><span class="dim">${(d.messages || []).length} 条（最近 200）</span>` +
-      `<button id="sess-back">← 返回列表</button></div>${sum}${msgs || '<div class="dim">（无消息）</div>'}`;
+      `<button id="sess-back">← 返回列表</button></div>${sum}${msgs || '<div class="empty">（暂无消息）</div>'}`;
     $("sess-list").classList.add("hidden");
     $("sess-view").classList.remove("hidden");
     $("sess-back").addEventListener("click", () => {
@@ -224,7 +258,9 @@
         )} + ${fmtNum(x.completion)}</span></div>`;
       })
       .join("");
-    $("usage-days").innerHTML = `<h2>近 30 天（prompt + completion）</h2>${bars || '<div class="dim">（无用量记录）</div>'}`;
+    $("usage-days").innerHTML = `<h2>近 30 天用量（输入 + 输出 tokens）</h2>${
+      bars || '<div class="empty">（暂无用量记录）</div>'
+    }`;
     // CSP 禁 inline style 属性，宽度用 CSSOM 赋（允许）
     $("usage-days")
       .querySelectorAll(".bar-fill")
@@ -239,17 +275,19 @@
           )}</td></tr>`
       )
       .join("");
-    $("usage-sess").innerHTML = `<h2>按会话 Top 20</h2><table><tr><th>session</th><th>prompt</th><th>completion</th><th>合计</th></tr>${rows}</table>`;
+    $("usage-sess").innerHTML = `<h2>按会话用量（前 20）</h2><table><tr><th>会话</th><th>输入</th><th>输出</th><th>合计</th></tr>${
+      rows || '<tr><td colspan="4" class="empty">（暂无记录）</td></tr>'
+    }</table>`;
   }
 
-  // ---------------- Cron ----------------
+  // ---------------- 定时任务 ----------------
   async function loadCron() {
     await ensureStatus().catch(() => {});
     const d = await api("/api/cron");
     const rows = (d.cron || [])
       .map(
         (c) =>
-          `<tr><td>${esc(c.id)}</td><td class="mono">${esc(c.cron)}</td><td>${c.enabled ? "✅" : "⛔"}</td><td class="mono">${esc(
+          `<tr><td>${esc(c.id)}</td><td class="mono">${esc(c.cron)}</td><td>${c.enabled ? "✅ 启用" : "⛔ 停用"}</td><td class="mono">${esc(
             c.target
           )}</td><td>${fmtTime(c.last_run)}</td><td>${esc(c.script)}</td><td class="dim">${esc(c.prompt)}</td>` +
           (WRITE
@@ -260,15 +298,15 @@
           `</tr>`
       )
       .join("");
-    $("cron-list").innerHTML = `<table><tr><th>id</th><th>cron</th><th>启用</th><th>target</th><th>上次触发</th><th>script</th><th>prompt</th>${
+    $("cron-list").innerHTML = `<table><tr><th>编号</th><th>计划（cron）</th><th>状态</th><th>目标</th><th>上次触发</th><th>脚本</th><th>提示词</th>${
       WRITE ? "<th>操作</th>" : ""
-    }</tr>${rows || `<tr><td colspan="${WRITE ? 8 : 7}" class="dim">（无定时任务）</td></tr>`}</table>`;
+    }</tr>${rows || `<tr><td colspan="${WRITE ? 8 : 7}" class="empty">（暂无定时任务）</td></tr>`}</table>`;
     document.querySelectorAll(".cron-toggle").forEach((b) =>
       b.addEventListener("click", async () => {
         const en = b.dataset.en !== "1";
         try {
           await post(`/api/cron/${b.dataset.id}/toggle`, { enabled: en });
-          toast(`cron #${b.dataset.id} 已${en ? "启用" : "停用"}`);
+          toast(`定时任务 #${b.dataset.id} 已${en ? "启用" : "停用"}`);
           loadCron();
         } catch (e) {
           toast(String(e));
@@ -291,9 +329,9 @@
             (WRITE ? `<button class="mini mem-edit" data-id="${esc(m.id)}">✏️ 编辑</button>` : "") +
             `</div>`
         )
-        .join("") || '<div class="dim">（空）</div>';
+        .join("") || '<div class="empty">（暂无记录）</div>';
     $("mem-list").innerHTML =
-      `<h2>memory（助手笔记）</h2>${group("memory")}<h2>user（用户画像）</h2>${group("user")}`;
+      `<h2>助手笔记（memory）</h2>${group("memory")}<h2>用户画像（user）</h2>${group("user")}`;
     // 编辑：把内容换成 textarea + 保存/取消
     document.querySelectorAll(".mem-edit").forEach((b) =>
       b.addEventListener("click", () => {
@@ -330,18 +368,20 @@
   // ---------------- 子代理 ----------------
   async function loadSubagents() {
     const d = await api("/api/subagents");
+    const stText = (st) =>
+      st === "running" ? "⏳ 运行中" : st === "done" ? "✅ 已完成" : "⛔ " + esc(st);
     const rows = (d.subagents || [])
       .map(
         (s) =>
-          `<tr><td class="mono">${esc(s.id)}</td><td class="mono">${esc(s.session)}</td><td>${
-            s.state === "running" ? "⏳ running" : s.state === "done" ? "✅ done" : "⛔ " + esc(s.state)
-          }</td><td>${fmtTime(s.updated_at)}</td><td class="dim">${esc(s.goal)}</td><td class="dim">${esc(
+          `<tr><td class="mono">${esc(s.id)}</td><td class="mono">${esc(s.session)}</td><td>${stText(
+            s.state
+          )}</td><td>${fmtTime(s.updated_at)}</td><td class="dim">${esc(s.goal)}</td><td class="dim">${esc(
             s.result
           )}</td></tr>`
       )
       .join("");
-    $("sub-list").innerHTML = `<table><tr><th>id</th><th>session</th><th>状态</th><th>更新</th><th>目标</th><th>结果</th></tr>${
-      rows || '<tr><td colspan="6" class="dim">（无子代理记录）</td></tr>'
+    $("sub-list").innerHTML = `<table><tr><th>编号</th><th>会话</th><th>状态</th><th>更新时间</th><th>目标</th><th>结果</th></tr>${
+      rows || '<tr><td colspan="6" class="empty">（暂无子代理记录）</td></tr>'
     }</table>`;
   }
 
@@ -395,7 +435,7 @@
     });
   }
 
-  // ---------------- profile 切换（--all） ----------------
+  // ---------------- 配置档切换（--all） ----------------
   let profInit = false;
   async function initProfiles(cur) {
     if (profInit) return;
@@ -408,19 +448,19 @@
     }
     const sel = $("profile-sel");
     const list = d.profiles || [];
-    if (list.length <= 1) return; // 只有一个 profile 不显示选择器
+    if (list.length <= 1) return; // 只有一个配置档不显示选择器
     sel.innerHTML = list
       .map(
         (p) =>
           `<option value="${esc(p.name)}"${p.name === cur ? " selected" : ""}>${esc(p.name)}（${
             p.messages ?? "?"
-          } 条${p.paused ? " · 暂停" : ""}）</option>`
+          } 条${p.paused ? " · 已暂停" : ""}）</option>`
       )
       .join("");
     sel.classList.remove("hidden");
     sel.addEventListener("change", () => {
       CUR_PROFILE = sel.value === "default" ? "" : sel.value;
-      loadedTabs = {}; // 切 profile 后所有标签重新拉
+      loadedTabs = {}; // 切配置档后所有标签重新拉
       curSession = null;
       $("sess-view").classList.add("hidden");
       $("sess-list").classList.remove("hidden");
@@ -461,7 +501,7 @@
         toast("▶️ 已恢复");
       } else {
         await post("/api/pause", { reason: "dashboard" });
-        toast("⏸ 已暂停（新消息与 cron 不执行）");
+        toast("⏸ 已暂停（新消息与定时任务不执行）");
       }
       loadStatus().catch(() => {});
     } catch (e) {
@@ -485,12 +525,12 @@
     let lastId = -1;
     es.onopen = () => {
       const p = $("pill-live");
-      p.textContent = "live: ✅";
+      p.textContent = "实时：已连接";
       p.className = "pill ok";
     };
     es.onerror = () => {
       const p = $("pill-live");
-      p.textContent = "live: 重连中";
+      p.textContent = "实时：重连中";
       p.className = "pill warn";
     };
     es.onmessage = (ev) => {
@@ -504,7 +544,7 @@
       const prev = lastId;
       lastId = d.max_message_id;
       if (prev >= 0 && d.last) {
-        toast(`新消息 [${d.last.session}] ${d.last.role}: ${d.last.preview}`);
+        toast(`新消息 [${d.last.session}] ${roleZh(d.last.role)}：${d.last.preview}`);
       }
       if (curTab === "sessions" && curSession && d.last && d.last.session === curSession) {
         openSession(curSession).catch(() => {});
@@ -514,7 +554,7 @@
     };
   }
 
-  // 切 profile/节点后重连 SSE（快照跟着走；远端节点不做 SSE）
+  // 切配置档/节点后重连 SSE（快照跟着走；远端节点不做 SSE）
   function restartSSE() {
     if (es) {
       es.close();
@@ -522,7 +562,7 @@
     }
     if (CUR_NODE) {
       const p = $("pill-live");
-      p.textContent = "live: 远端只读";
+      p.textContent = "实时：远程只读";
       p.className = "pill warn";
       return;
     }
