@@ -4545,6 +4545,8 @@ mod tests {
                 reasoning_effort: None,
                 web_tools: false,
                 fallback: vec![],
+                providers: vec![],
+                name: None,
             },
             qq: None,
             wecom: None,

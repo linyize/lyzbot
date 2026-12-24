@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added
+- **多供应商配置 + `/model` 热切换**（外部 API 与本机模型服务皆可，无需重启）：
+  - 新配置段 `[[model.providers]]`（`name` + `api_base` + `api_key` + `model` + 可选 `reasoning_effort`/`web_tools`，api_key 允许空串以适配本机 llama-server/Ollama）
+  - `/model` 无参：显示当前模型、来源（config 默认 / 模型名切换 / 供应商切换）并列出全部可用供应商
+  - `/model <供应商名>`：整端点切换 → 写 `<data_dir>/model_override.json`（api_base/api_key/model/reasoning_effort/web_tools）；模型调用时 `resolve_model_cfg` 叠加覆盖（优先于旧的只换名字 `model_override.txt`）；带 `name` 匹配大小写不敏感
+  - `/model <模型名>`（非供应商名）：沿用当前端点只换模型名（已有 json 覆盖则改其 model 字段，否则写 txt）
+  - `/model reset`：删除两个覆盖文件回 config 默认；`effective_model`（/status、[关于你自己]）同步认 json 优先
+  - `/help` 的 /model 行更新；单测 150→152（`provider_override_resolution`、`model_cmd_switches_provider_and_model`）；e2e `tests/verify_batch18.sh`（/model 列表→切 mockb→后续对话确实走 mockb 端点、主端点 0 请求）
+
 ## [0.5.0] - 2026-12-25
 
 ### Changed

@@ -2508,32 +2508,121 @@ async fn compress_command(cfg: &Arc<config::Config>, session: &str) -> String {
     }
 }
 
-/// /model 命令：查看/切换模型（写 ~/.lyzbot/model_override.txt，模型调用时优先读它）
+/// /model 命令：查看/切换模型或供应商
+/// - `/model <供应商名>`：写 model_override.json（整端点切换：api_base/api_key/model…）
+/// - `/model <模型名>`：只在当前端点换模型名（有 json 覆盖则改 json，否则写 model_override.txt）
+/// - `/model reset`：删两个覆盖文件，回 config 默认
 fn model_command(content: &str, cfg: &config::Config) -> Option<String> {
+    model_command_in(&config::data_dir(), content, cfg)
+}
+
+/// 同 model_command，data_dir 可注（单测用）
+fn model_command_in(base: &std::path::Path, content: &str, cfg: &config::Config) -> Option<String> {
     let t = content.trim();
     let lower = t.to_ascii_lowercase();
     if !(lower == "/model" || lower.starts_with("/model ")) {
         return None;
     }
-    let path = config::data_dir().join("model_override.txt");
-    let cur = std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.model.model.clone());
+    let txt_path = base.join("model_override.txt");
+    let json_path = base.join("model_override.json");
+    let cur = {
+        // 与 model::effective_model 相同优先级，但读的是 base（便于单测注入）
+        if let Some(o) = std::fs::read_to_string(json_path.clone()).ok().and_then(|s| serde_json::from_str::<crate::model::ModelOverride>(&s).ok()) {
+            if !o.model.trim().is_empty() { o.model } else { cfg.model.model.clone() }
+        } else if let Ok(s) = std::fs::read_to_string(&txt_path) {
+            let t = s.trim();
+            if t.is_empty() { cfg.model.model.clone() } else { t.to_string() }
+        } else {
+            cfg.model.model.clone()
+        }
+    };
+    let cur_src = if json_path.exists() {
+        "供应商切换"
+    } else if txt_path.exists() {
+        "模型名切换"
+    } else {
+        "config 默认"
+    };
+    let provs: Vec<&config::ModelCfg> = cfg
+        .model
+        .providers
+        .iter()
+        .filter(|p| p.name.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+        .collect();
     let arg = t[6..].trim();
     if arg.is_empty() {
-        return Some(format!(
-            "当前模型: {cur}（config 默认: {}）\n用法: /model <模型名> 切换，/model reset 恢复默认",
-            cfg.model.model
-        ));
+        let mut s = format!(
+            "当前模型: {cur}（{cur_src}；config 默认: {} @ {}）\n用法: /model <供应商名|模型名> 切换，/model reset 恢复默认",
+            cfg.model.model, cfg.model.api_base
+        );
+        if !provs.is_empty() {
+            s.push_str(&format!("\n可用供应商（{} 个）:", provs.len()));
+            for p in &provs {
+                s.push_str(&format!(
+                    "\n- {}：{} @ {}",
+                    p.name.as_deref().unwrap_or(""),
+                    p.model,
+                    p.api_base
+                ));
+            }
+        }
+        return Some(s);
     }
     if arg == "reset" {
-        let _ = std::fs::remove_file(&path);
-        return Some(format!("已恢复默认模型: {}", cfg.model.model));
+        let _ = std::fs::remove_file(&txt_path);
+        let _ = std::fs::remove_file(&json_path);
+        return Some(format!(
+            "已恢复默认模型: {} @ {}",
+            cfg.model.model, cfg.model.api_base
+        ));
     }
-    Some(match std::fs::write(&path, arg) {
-        Ok(_) => format!("已切换模型为: {arg}（后续对话生效；/model reset 可恢复）"),
+    // 1) 供应商名 → 整端点切换
+    if let Some(p) = provs
+        .iter()
+        .find(|p| p.name.as_deref().map(|n| n.trim().eq_ignore_ascii_case(arg)).unwrap_or(false))
+    {
+        let o = crate::model::ModelOverride {
+            api_base: p.api_base.clone(),
+            api_key: p.api_key.clone(),
+            model: p.model.clone(),
+            reasoning_effort: p.reasoning_effort.clone(),
+            web_tools: p.web_tools,
+        };
+        return Some(match serde_json::to_string_pretty(&o)
+            .map_err(|e| e.to_string())
+            .and_then(|js| std::fs::write(&json_path, js).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&txt_path);
+                format!(
+                    "已切换到供应商「{}」: {} @ {}（后续对话生效；/model reset 可恢复）",
+                    p.name.as_deref().unwrap_or(""),
+                    p.model,
+                    p.api_base
+                )
+            }
+            Err(e) => format!("写入失败: {e}"),
+        });
+    }
+    // 2) 只换模型名：沿用当前生效端点（有供应商覆盖就改 json 的 model 字段）
+    if let Some(mut o) = std::fs::read_to_string(&json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<crate::model::ModelOverride>(&s).ok())
+    {
+        o.model = arg.to_string();
+        return Some(match serde_json::to_string_pretty(&o)
+            .map_err(|e| e.to_string())
+            .and_then(|js| std::fs::write(&json_path, js).map_err(|e| e.to_string()))
+        {
+            Ok(_) => format!(
+                "已切换模型为: {arg}（沿用当前供应商端点 {}；/model reset 可恢复）",
+                o.api_base
+            ),
+            Err(e) => format!("写入失败: {e}"),
+        });
+    }
+    Some(match std::fs::write(&txt_path, arg) {
+        Ok(_) => format!("已切换模型为: {arg}（沿用当前端点 {}；/model reset 可恢复）", cfg.model.api_base),
         Err(e) => format!("写入失败: {e}"),
     })
 }
@@ -3765,6 +3854,8 @@ mod tests {
                 reasoning_effort: None,
                 web_tools: false,
                 fallback: vec![],
+                providers: vec![],
+                name: None,
             },
             qq: None,
             wecom: None,
@@ -4027,6 +4118,58 @@ mod tests {
         // 不同 id 独立成文件
         let p2 = crate::append_cron_local_output(&dir, 8, "* * * * *", "x").unwrap();
         assert!(p2.is_file() && p2 != p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_cmd_switches_provider_and_model() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_modelcmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_cfg = test_cfg(&dir, 1);
+        let mut cfg = (*base_cfg).clone();
+        cfg.model.api_base = "https://api.deepseek.com/v1".into();
+        cfg.model.api_key = "sk-main".into();
+        cfg.model.model = "deepseek-flash".into();
+        cfg.model.providers = vec![crate::config::ModelCfg {
+            api_base: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "local-qwen".into(),
+            reasoning_effort: None,
+            web_tools: false,
+            fallback: vec![],
+            providers: vec![],
+            name: Some("local".into()),
+        }];
+        // 无参：列出当前模型 + 可用供应商
+        let out = crate::model_command_in(&dir, "/model", &cfg).unwrap();
+        assert!(out.contains("当前模型: deepseek-flash"), "{out}");
+        assert!(out.contains("- local：local-qwen @ http://127.0.0.1:8080/v1"), "{out}");
+        // 切供应商：写 json（整端点）
+        let out = crate::model_command_in(&dir, "/model local", &cfg).unwrap();
+        assert!(out.contains("已切换到供应商「local」"), "{out}");
+        let js: crate::model::ModelOverride =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("model_override.json")).unwrap()).unwrap();
+        assert_eq!(js.api_base, "http://127.0.0.1:8080/v1");
+        assert_eq!(js.model, "local-qwen");
+        assert_eq!(js.api_key, "");
+        assert!(crate::model_command_in(&dir, "/model", &cfg).unwrap().contains("当前模型: local-qwen（供应商切换"));
+        // 换模型名：沿用供应商端点 → 改 json 的 model
+        let out = crate::model_command_in(&dir, "/model qwen-big", &cfg).unwrap();
+        assert!(out.contains("已切换模型为: qwen-big（沿用当前供应商端点"), "{out}");
+        let js: crate::model::ModelOverride =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("model_override.json")).unwrap()).unwrap();
+        assert_eq!(js.model, "qwen-big");
+        assert_eq!(js.api_base, "http://127.0.0.1:8080/v1");
+        // reset：删两个覆盖
+        let out = crate::model_command_in(&dir, "/model reset", &cfg).unwrap();
+        assert!(out.contains("已恢复默认模型: deepseek-flash"), "{out}");
+        assert!(!dir.join("model_override.json").exists());
+        assert!(!dir.join("model_override.txt").exists());
+        // 纯模型名（无 json 时）→ txt，不改 api_base
+        let out = crate::model_command_in(&dir, "/model deepseek-reasoner", &cfg).unwrap();
+        assert!(out.contains("deepseek-reasoner"), "{out}");
+        assert_eq!(std::fs::read_to_string(dir.join("model_override.txt")).unwrap().trim(), "deepseek-reasoner");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

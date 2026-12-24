@@ -123,6 +123,12 @@ pub struct ModelCfg {
     /// 兜底模型列表：主模型失败（重试耗尽）后按顺序尝试；每项同 [model] 结构（api_base/api_key/model 必填）
     #[serde(default)]
     pub fallback: Vec<ModelCfg>,
+    /// 命名供应商档案：[[model.providers]] name/api_base/api_key/model（/model <name> 整端点热切换）
+    #[serde(default)]
+    pub providers: Vec<ModelCfg>,
+    /// 供应商名字（仅 providers 条目用；对 [model]/fallback 无意义）
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// QQ 开放平台机器人通道配置。app_id/client_secret 必填，其余可选（不写 = 官方/Hermes qqbot 插件同款值）。

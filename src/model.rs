@@ -66,8 +66,13 @@ pub struct Reply {
     pub reasoning: Option<String>,
 }
 
-/// 生效模型名：~/.lyzbot/model_override.txt（/model 命令写入）非空则用它，否则用 config 的
+/// 生效模型名（/status、[关于你自己] 显示用）：model_override.json > model_override.txt > config
 pub fn effective_model(cfg: &ModelCfg) -> String {
+    if let Some(o) = read_override_json(&crate::config::data_dir()) {
+        if !o.model.trim().is_empty() {
+            return o.model;
+        }
+    }
     if let Ok(s) = std::fs::read_to_string(crate::config::data_dir().join("model_override.txt")) {
         let t = s.trim();
         if !t.is_empty() {
@@ -75,6 +80,56 @@ pub fn effective_model(cfg: &ModelCfg) -> String {
         }
     }
     cfg.model.clone()
+}
+
+/// `/model <供应商名>` 写入的整端点覆盖（`model_override.json`；区别于只换模型名的 `model_override.txt`）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq)]
+pub struct ModelOverride {
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub web_tools: bool,
+}
+
+fn read_override_json(base: &std::path::Path) -> Option<ModelOverride> {
+    let s = std::fs::read_to_string(base.join("model_override.json")).ok()?;
+    let o: ModelOverride = serde_json::from_str(&s).ok()?;
+    if o.api_base.trim().is_empty() || o.model.trim().is_empty() {
+        return None;
+    }
+    // api_key 允许空串（本地 llama-server / Ollama 类服务常忽略 key）
+    Some(o)
+}
+
+/// 解析本次调用真正用的端点配置：叠加 `model_override.json`（整端点切换，优先）
+/// 或旧 `model_override.txt`（仅换模型名）。返回的 cfg 已清空 fallback/providers（调用方另取）。
+pub fn resolve_model_cfg_in(base_dir: &std::path::Path, cfg: &ModelCfg) -> ModelCfg {
+    let mut out = cfg.clone();
+    out.providers.clear();
+    out.fallback.clear();
+    if let Some(o) = read_override_json(base_dir) {
+        out.api_base = o.api_base;
+        out.api_key = o.api_key;
+        out.model = o.model;
+        out.reasoning_effort = o.reasoning_effort;
+        out.web_tools = o.web_tools;
+        return out;
+    }
+    if let Ok(s) = std::fs::read_to_string(base_dir.join("model_override.txt")) {
+        let t = s.trim();
+        if !t.is_empty() {
+            out.model = t.to_string();
+        }
+    }
+    out
+}
+
+/// 同 resolve_model_cfg_in，base_dir 取当前 profile 的 data_dir
+pub fn resolve_model_cfg(cfg: &ModelCfg) -> ModelCfg {
+    resolve_model_cfg_in(&crate::config::data_dir(), cfg)
 }
 
 /// hooks/before_model：请求发出前拦截变换（stdin=完整请求体 JSON，env REQUEST_KIND=chat/stream）。
@@ -258,9 +313,10 @@ async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Respon
 }
 
 pub async fn chat(cfg: &ModelCfg, messages: &[Message], tools: Vec<Value>) -> Result<Reply> {
-    // 主模型失败（重试耗尽）后依次尝试 cfg.fallback 里的兜底模型
+    // 主模型（叠加 /model 覆盖后）失败（重试耗尽）后依次尝试 cfg.fallback 里的兜底模型
+    let base = resolve_model_cfg(cfg);
     let mut last: Option<anyhow::Error> = None;
-    for (i, c) in std::iter::once(cfg).chain(cfg.fallback.iter()).enumerate() {
+    for (i, c) in std::iter::once(&base).chain(cfg.fallback.iter()).enumerate() {
         match chat_one(c, messages, &tools, i == 0).await {
             Ok(r) => return Ok(r),
             Err(e) => {
@@ -276,13 +332,10 @@ async fn chat_one(
     cfg: &ModelCfg,
     messages: &[Message],
     tools: &[Value],
-    allow_override: bool,
+    _allow_override: bool,
 ) -> Result<Reply> {
-    let model = if allow_override {
-        effective_model(cfg)
-    } else {
-        cfg.model.clone()
-    };
+    // 覆盖解析已在 chat() 的 resolve_model_cfg 里做过，这里直接用传入的 model
+    let model = cfg.model.clone();
     let mut body = json!({ "model": model, "messages": messages });
     if let Some(e) = &cfg.reasoning_effort {
         body["reasoning_effort"] = json!(e);
@@ -341,9 +394,10 @@ use futures_util::StreamExt;
 
 /// 流式请求：逐行解析 `data: {...}`，累积 delta.content 和 delta.tool_calls
 pub async fn chat_stream(cfg: &ModelCfg, messages: &[Message], tools: Vec<Value>) -> Result<Reply> {
-    // 主模型失败（重试耗尽）后依次尝试 cfg.fallback 里的兜底模型
+    // 主模型（叠加 /model 覆盖后）失败（重试耗尽）后依次尝试 cfg.fallback 里的兜底模型
+    let base = resolve_model_cfg(cfg);
     let mut last: Option<anyhow::Error> = None;
-    for (i, c) in std::iter::once(cfg).chain(cfg.fallback.iter()).enumerate() {
+    for (i, c) in std::iter::once(&base).chain(cfg.fallback.iter()).enumerate() {
         match chat_stream_one(c, messages, &tools, i == 0).await {
             Ok(r) => return Ok(r),
             Err(e) => {
@@ -359,13 +413,10 @@ async fn chat_stream_one(
     cfg: &ModelCfg,
     messages: &[Message],
     tools: &[Value],
-    allow_override: bool,
+    _allow_override: bool,
 ) -> Result<Reply> {
-    let model = if allow_override {
-        effective_model(cfg)
-    } else {
-        cfg.model.clone()
-    };
+    // 覆盖解析已在 chat_stream() 的 resolve_model_cfg 里做过
+    let model = cfg.model.clone();
     let mut body = json!({ "model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true} });
     if let Some(e) = &cfg.reasoning_effort {
         body["reasoning_effort"] = json!(e);
@@ -553,6 +604,60 @@ mod tests {
         assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1445412480));
         assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784111777));
         assert!(parse_http_date("not a date").is_none());
+    }
+
+    #[test]
+    fn provider_override_resolution() {
+        let base = std::env::temp_dir().join(format!("lyzbot_mo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = ModelCfg {
+            api_base: "https://main/v1".into(),
+            api_key: "k1".into(),
+            model: "main-model".into(),
+            reasoning_effort: Some("low".into()),
+            web_tools: false,
+            fallback: vec![],
+            providers: vec![],
+            name: None,
+        };
+        // 无覆盖 → 原样
+        let r = resolve_model_cfg_in(&base, &cfg);
+        assert_eq!(r.model, "main-model");
+        assert_eq!(r.api_base, "https://main/v1");
+        // 旧 txt：只换模型名、端点不变
+        std::fs::write(base.join("model_override.txt"), "other-model\n").unwrap();
+        let r = resolve_model_cfg_in(&base, &cfg);
+        assert_eq!(r.model, "other-model");
+        assert_eq!(r.api_base, "https://main/v1");
+        // json：整端点覆盖，且优先于 txt（api_key 允许空串）
+        let o = ModelOverride {
+            api_base: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "local-qwen".into(),
+            reasoning_effort: None,
+            web_tools: true,
+        };
+        std::fs::write(base.join("model_override.json"), serde_json::to_string(&o).unwrap()).unwrap();
+        let r = resolve_model_cfg_in(&base, &cfg);
+        assert_eq!(r.api_base, "http://127.0.0.1:8080/v1");
+        assert_eq!(r.model, "local-qwen");
+        assert_eq!(r.api_key, "");
+        assert!(r.web_tools);
+        assert!(r.reasoning_effort.is_none());
+        // 坏 json（空 api_base）→ 忽略 → 回落 txt
+        std::fs::write(
+            base.join("model_override.json"),
+            r#"{"api_base":"","api_key":"","model":"x"}"#,
+        )
+        .unwrap();
+        let r = resolve_model_cfg_in(&base, &cfg);
+        assert_eq!(r.model, "other-model");
+        assert_eq!(r.api_base, "https://main/v1");
+        // 序列化往返
+        let back: ModelOverride = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
