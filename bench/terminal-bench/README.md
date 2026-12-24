@@ -6,33 +6,37 @@
 ## 依赖
 
 1. **Harbor**：`uv tool install harbor`（本机已装 0.31.0，`~/.local/bin/harbor`）
-2. **Docker**（默认 sandbox 运行时）——需要 `sudo`：
+2. **Docker + docker compose v2**（默认 sandbox 运行时；本机已装 `docker.io` + `docker-compose-v2`）：
    ```bash
-   sudo apt-get update && sudo apt-get install -y docker.io
-   sudo usermod -aG docker $USER        # 重新登录后生效；或全程 sudo 跑 harbor
+   sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2
+   sudo usermod -aG docker $USER        # 重新登录后生效
    sudo systemctl enable --now docker
    ```
-3. **模型 key**：默认走 DeepSeek（`export DEEPSEEK_API_KEY=sk-...`，可在
-   `~/.lyzbot/config.toml` 的 `api_key` 里找回）。也可 `LYZBOT_API_KEY` + `LYZBOT_BASE_URL`
-   指向任意 OpenAI 兼容端点（如本机 llama-server：`LYZBOT_BASE_URL=http://127.0.0.1:8083/v1`，
-   模型名用 `-m openai/qwen4-35b-a3b`）。
+   国内网络要给 dockerd 配代理（`/etc/systemd/system/docker.service.d/http-proxy.conf`，
+   `HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:10809` + `NO_PROXY=localhost,127.0.0.1`），改完 `systemctl restart docker`
+3. **模型 key**：默认走 DeepSeek（`export DEEPSEEK_API_KEY=sk-...`，在 `~/.lyzbot/config.toml` 的 `api_key`）。
+   也可 `LYZBOT_API_KEY` + `LYZBOT_BASE_URL` 指向任意 OpenAI 兼容端点（如本机 llama-server：
+   `LYZBOT_BASE_URL=http://127.0.0.1:8083/v1`，`MODEL=openai/qwen4-35b-a3b`）。
+4. ⚠️ **release 版本**：默认 `LYZBOT_VERSION=0.5.0`，但 GitHub 上最新 release 还是 **v0.4.1**
+   （0.5.0 未发布，会 404）→ 现在跑请 `export LYZBOT_VERSION=0.4.1`，等 v0.5.0 发了 release 再改回默认。
 
 ## 跑
 
 ```bash
-export DEEPSEEK_API_KEY=sk-...
-# 全量 89 题，并发 4（先拉 89 个 docker 镜像，几十 GB，注意磁盘）
+export DEEPSEEK_API_KEY=sk-...  LYZBOT_VERSION=0.4.1
+# 全量 89 题，并发 4（会拉 89 个 docker 镜像，几十 GB，注意磁盘）
 bash bench/terminal-bench/run.sh
 
-# 冒烟：只跑一个本地任务目录（不用下载数据集）
-PYTHONPATH=bench/terminal-bench harbor run \
-  -t ~/.cache/harbor/tb2/terminal-bench/adaptive-rejection-sampler \
-  --agent-import-path lyzbot_agent:LyzbotAgent \
-  -m deepseek/deepseek-flash
+# 冒烟：只跑一个本地任务（fix-git，~1 分钟）——配置见 smoke.yaml
+cd bench/terminal-bench && PYTHONPATH=$PWD harbor run -c smoke.yaml
 ```
 
-`run.sh` 支持 env 覆盖：`MODEL=deepseek/deepseek-flash`、`N=4`（并发）、`ATTEMPTS=1`
-（`--n-attempts`，可靠性用 pass^k 时调大）、`OUT=./tb2-lyzbot-results`，多余参数透传给 harbor。
+注意 harbor 0.31 的任务选择方式：`-c <JobConfig.yaml>`（`tasks: [{path: ...}]` 本地任务目录，或
+`datasets: [{name: terminal-bench, version: "2.0"}]` 整套）；旧文档的 `-t/--agent-import-path` CLI 参数已不存在，
+自定义 agent 写在 YAML 的 `agents: [{import_path: lyzbot_agent:LyzbotAgent, model_name: ...}]`。
+`run.sh` 支持 env：`MODEL`、`N`（并发）、`ATTEMPTS`（n_samples，pass^k 用）、`OUT`，多余参数透传给 harbor。
+
+已验证：fix-git 冒烟 **reward 1.0**（deepseek-flash + lyzbot 0.4.1，43s）。
 
 ## 适配器做了什么（`lyzbot_agent.py`）
 
