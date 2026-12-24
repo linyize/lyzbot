@@ -137,6 +137,10 @@ pub struct QqCfg {
     /// 打字提示重发间隔秒（默认 50；在 60s 过期前续上，Hermes 同款 debounce 50s）
     #[serde(default)]
     pub typing_debounce_seconds: Option<u64>,
+    /// 入站防抖毫秒（学 OpenClaw inbound debounce，默认 1200）：同一发送者窗口内连发的纯文本
+    /// 合并成一回合；0 = 关。控制命令(/开头)与带附件消息不走缓冲、直接放行
+    #[serde(default)]
+    pub debounce_ms: Option<u64>,
 }
 
 pub const QQ_DEFAULT_API_BASE: &str = "https://api.sgroup.qq.com";
@@ -181,6 +185,9 @@ impl QqCfg {
     }
     pub fn typing_debounce_seconds(&self) -> f64 {
         self.typing_debounce_seconds.unwrap_or(50).clamp(5, 600) as f64
+    }
+    pub fn debounce_ms(&self) -> u64 {
+        self.debounce_ms.unwrap_or(1200).min(10_000)
     }
 }
 

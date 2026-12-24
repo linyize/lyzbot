@@ -30,7 +30,7 @@
 **运行时能力**
 - SQLite（`~/.lyzbot/lyzbot.db`，WAL）存会话 / 摘要 / 记忆 / cron / 审批白名单 / 用量 / bg_jobs
 - **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）
-- **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆
+- **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆；工具重复循环护栏（第3次提醒/第20次拦截）；QQ 入站 msg_id 去重 + 连发防抖合并（`[qq] debounce_ms`，默认 1.2s）
 - **项目指令自动发现**：从 cwd 逐级向上读 `AGENTS.md`（最多 4 个 / 共 4000 字）注入 system prompt（学 Codex）
 - **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer）
 - **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）

@@ -155,6 +155,8 @@ impl<'a> Agent<'a> {
         let mut empty_retried = false;
         // 工具循环上限（config max_steps，默认 40）；到上限会请模型做一次总结收尾
         let max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+        // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用计数（单轮内，新消息自动重置）
+        let mut repeat_guard = RepeatGuard::new();
         // NOCA 式「未知结果不盲目重放」：本轮内超时的调用记下（工具名+规范化参数），
         // 完全相同的再次调用要重新过审批（绕过 smart approval / 始终允许），防止重复副作用
         let mut unknown_outcome: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -331,6 +333,34 @@ impl<'a> Agent<'a> {
                 break;
             }
             msgs.push(Message::assistant_raw(&reply.message));
+            // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用第 3 次 → 提醒换方法；第 20 次 → 拦截并结束本轮
+            let verdicts: Vec<RepeatVerdict> = reply
+                .tool_calls
+                .iter()
+                .map(|tc| repeat_guard.check(&tc.name, &tc.arguments))
+                .collect();
+            if let Some(i) = verdicts
+                .iter()
+                .position(|v| matches!(v, RepeatVerdict::Block(_)))
+            {
+                let n = match &verdicts[i] {
+                    RepeatVerdict::Block(n) => *n,
+                    _ => 20,
+                };
+                let tool = reply.tool_calls[i].name.clone();
+                tracing::warn!(%session, tool = %tool, n, "工具重复调用达到上限，拦截并结束本轮");
+                final_text = format!(
+                    "⚠️ 已停止本轮：模型连续 {n} 次用相同参数调用 {tool}，没有取得进展（tool_repeat_limit）。发新消息可继续。"
+                );
+                break;
+            }
+            let mut pending_nudge: Option<(String, u32)> = verdicts
+                .iter()
+                .zip(reply.tool_calls.iter())
+                .find_map(|(v, tc)| match v {
+                    RepeatVerdict::Nudge(n) => Some((tc.name.clone(), *n)),
+                    _ => None,
+                });
             // 同轮多个「普通 JSON 工具」调用 → 并行执行（内置工具/需审批/钩子要确认/后台 terminal 走顺序路径）
             let mut did_parallel = false;
             // 重放守卫命中的调用不走并行路径（要顺序进审批）
@@ -1668,6 +1698,15 @@ impl<'a> Agent<'a> {
                 tracing::info!(%session, "注入中途补充: {}", s.chars().take(60).collect::<String>());
                 inject_steer(&mut msgs, &s);
             }
+            // 工具循环护栏：连续第 n 次相同调用 → 提醒模型换方法
+            if let Some((tool, n)) = pending_nudge.take() {
+                msgs.push(Message::text(
+                    "user",
+                    &format!(
+                        "（系统提示：你已连续 {n} 次用相同的参数调用 {tool}，没有取得新进展。请换个方法或参数，或直接向用户说明当前情况。）"
+                    ),
+                ));
+            }
         }
 
         // 工具循环跑满上限仍无最终文本（模型一直发 tool_calls 未收尾）→ 学 Hermes：先请模型做一次总结（不带工具，杜绝继续调工具）
@@ -2638,6 +2677,51 @@ fn tc_finish(store: &Store, row: Option<i64>, ok: bool, dur_ms: u64, result: &st
 /// 「同一次调用」的重放键：工具名 + 规范化参数
 fn replay_key_for(name: &str, args_json: &str) -> String {
     format!("{name}\u{1}{}", canonical_args(args_json))
+}
+
+/// 工具循环护栏（学 OpenClaw loop-detection）：模型连续用相同参数调用同一工具，
+/// 第 3 次提示换方法，第 20 次直接拦截并结束本轮（tool_repeat_limit）。
+/// 只在单轮内计数（新消息自动重置）；结果无论成败都计。
+pub struct RepeatGuard {
+    last: Option<String>,
+    count: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RepeatVerdict {
+    Ok,
+    /// 连续第 n 次（3..20）：调用照跑，但给模型加一条「换方法」提示
+    Nudge(u32),
+    /// 连续第 n 次（≥20）：调用被拦截，本轮终止
+    Block(u32),
+}
+
+impl RepeatGuard {
+    pub fn new() -> Self {
+        Self { last: None, count: 0 }
+    }
+    pub fn check(&mut self, name: &str, args_json: &str) -> RepeatVerdict {
+        // 轮询型工具按设计会重复（等价 OpenClaw 豁免的 process poll / subagents list）
+        if matches!(name, "bg_manage") {
+            self.last = None;
+            self.count = 0;
+            return RepeatVerdict::Ok;
+        }
+        let key = replay_key_for(name, args_json);
+        if self.last.as_deref() == Some(key.as_str()) {
+            self.count += 1;
+        } else {
+            self.last = Some(key);
+            self.count = 1;
+        }
+        if self.count >= 20 {
+            RepeatVerdict::Block(self.count)
+        } else if self.count >= 3 {
+            RepeatVerdict::Nudge(self.count)
+        } else {
+            RepeatVerdict::Ok
+        }
+    }
 }
 
 /// 工具调用错误是否为「超时（已强杀，结果未知）」——重放需复核的信号
@@ -3629,6 +3713,30 @@ fn humanize_tool_error(tool: &str, out: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_guard_nudge_and_block_thresholds() {
+        let mut g = RepeatGuard::new();
+        assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Nudge(3));
+        for n in 4..20 {
+            assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Nudge(n));
+        }
+        assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Block(20));
+        assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Block(21));
+        // 换参数 → 重新计数
+        assert_eq!(g.check("terminal", r#"{"command":"pwd"}"#), RepeatVerdict::Ok);
+        // 参数排版不同但语义相同 → 仍算同一次调用（canonical_args）
+        assert_eq!(g.check("terminal", r#"{ "command" : "pwd" }"#), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", r#"{"command":"pwd"}"#), RepeatVerdict::Nudge(3));
+        // 轮询型工具豁免且重置计数
+        assert_eq!(g.check("bg_manage", r#"{"action":"list"}"#), RepeatVerdict::Ok);
+        assert_eq!(g.check("bg_manage", r#"{"action":"list"}"#), RepeatVerdict::Ok);
+        assert_eq!(g.check("bg_manage", r#"{"action":"list"}"#), RepeatVerdict::Ok);
+        // 豁免后回到普通工具重新从 1 计数
+        assert_eq!(g.check("terminal", r#"{"command":"pwd"}"#), RepeatVerdict::Ok);
+    }
 
     #[test]
     fn extracts_saved_paths_from_markers() {

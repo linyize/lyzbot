@@ -70,6 +70,12 @@
 - **群聊不注入记忆库/用户画像**（隐私，学 OpenClaw「MEMORY.md 只在主私聊注入」）：`qq:group:` / `wecom:group:` 等会话的 system prompt 跳过 [记忆]/[用户画像]
 - 单测 127→129（strict_inline_eval 命中表、split_summary_memory、memory_injected_for）；e2e `tests/verify_batch7.sh`（8 项）
 
+### Added
+- **工具循环护栏 / loop-detection**（学 OpenClaw）：模型连续用相同参数调用同一工具（canonical 参数比较），第 3 次起在工具结果后注入「换方法」提醒，第 20 次直接拦截并结束本轮（`tool_repeat_limit` 提示）；换参数/换工具清零；`bg_manage` 轮询豁免；只在单轮内计数
+- **QQ 入站去重**（学 OpenClaw inbound dedupe）：同 msg_id 20 分钟窗口内只接受一次（上限 5000 条 LRU），QQ 重连重推不再触发第二回合
+- **QQ 入站防抖**（学 OpenClaw inbound debounce）：同一发送者窗口（`[qq] debounce_ms`，默认 1200）内连发的纯文本合并成一回合、用最新 msg_id 回帖；`/` 命令和带附件消息直接放行；立即消息前先把待合并的吐掉保序；断线重连前 flush 缓冲
+- 单测 129→133（repeat_guard 阈值/重置/豁免、inbound_accept 去重、debounce 合并+msg_id、bufferable 规则）；e2e `tests/verify_batch8.sh`（6 项，含 `tests/mock_qq_gateway.py` 假 QQ 网关端到端）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

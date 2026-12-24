@@ -51,6 +51,36 @@ pub struct Inbound {
     pub click: Option<crate::approve::Click>,
 }
 
+/// 入站防抖缓冲：发送者 key → (到期时刻, 合并中的 Inbound)
+type PendingInbound = HashMap<String, (tokio::time::Instant, Inbound)>;
+
+/// 该消息是否可进防抖缓冲：控制命令（/stop 等）与带附件消息直接放行（学 OpenClaw inbound debounce）
+fn inbound_bufferable(content: &str, has_media: bool) -> bool {
+    !has_media && !content.starts_with('/')
+}
+
+fn queue_inbound(pending: &mut PendingInbound, key: String, inb: Inbound, debounce: Duration) {
+    let deadline = tokio::time::Instant::now() + debounce;
+    match pending.get_mut(&key) {
+        Some((d, prev)) => {
+            prev.content.push('\n');
+            prev.content.push_str(&inb.content);
+            prev.msg_id = inb.msg_id; // 用最新一条的 msg_id 回帖/线程
+            prev.sender = inb.sender;
+            *d = deadline;
+        }
+        None => {
+            pending.insert(key, (deadline, inb));
+        }
+    }
+}
+
+async fn flush_pending(pending: &mut PendingInbound, key: &str, tx: &Sender<Inbound>) {
+    if let Some((_, inb)) = pending.remove(key) {
+        let _ = tx.send(inb).await;
+    }
+}
+
 pub struct QqClient {
     cfg: QqCfg,
     http: reqwest::Client,
@@ -62,6 +92,9 @@ pub struct QqClient {
     typing_sent: StdMutex<HashMap<String, std::time::Instant>>,
     /// 正在处理中的 C2C 用户（后台刷新任务每 debounce 秒续发；回复时移出）
     typing_active: StdMutex<HashSet<String>>,
+    /// 入站 msg_id 去重（学 OpenClaw inbound dedupe）：QQ 重连后服务端可能重推同一条消息；
+    /// 20 分钟窗口、上限 5000 条。命中重推直接忽略，不再起第二回合。
+    inbound_seen: StdMutex<(HashSet<String>, std::collections::VecDeque<(String, std::time::Instant)>)>,
 }
 
 impl QqClient {
@@ -74,7 +107,35 @@ impl QqClient {
             typing_msg: StdMutex::new(HashMap::new()),
             typing_sent: StdMutex::new(HashMap::new()),
             typing_active: StdMutex::new(HashSet::new()),
+            inbound_seen: StdMutex::new((HashSet::new(), std::collections::VecDeque::new())),
         }
+    }
+
+    /// 入站去重：同一 msg_id 20 分钟内只接受一次（空 msg_id 不去重）。
+    fn inbound_accept(&self, msg_id: &str) -> bool {
+        if msg_id.is_empty() {
+            return true;
+        }
+        const WINDOW: Duration = Duration::from_secs(20 * 60);
+        const CAP: usize = 5000;
+        let now = std::time::Instant::now();
+        let mut g = self.inbound_seen.lock().unwrap();
+        while let Some((_, t)) = g.1.front() {
+            if now.duration_since(*t) > WINDOW || g.1.len() > CAP {
+                if let Some((id, _)) = g.1.pop_front() {
+                    g.0.remove(&id);
+                }
+            } else {
+                break;
+            }
+        }
+        if g.0.contains(msg_id) {
+            tracing::warn!(msg_id, "QQ 入站消息重推（同 msg_id），忽略");
+            return false;
+        }
+        g.0.insert(msg_id.to_string());
+        g.1.push_back((msg_id.to_string(), now));
+        true
     }
 
     async fn access_token(&self) -> Result<String> {
@@ -702,6 +763,9 @@ impl QqClient {
         let (mut write, mut read) = ws.split();
         let mut seq: Option<u64> = None;
         let mut hb: Option<tokio::time::Interval> = None;
+        // 入站防抖（学 OpenClaw inbound debounce）：同一发送者窗口内连发的纯文本合并成一回合
+        let debounce = Duration::from_millis(self.cfg.debounce_ms());
+        let mut pending: PendingInbound = HashMap::new();
 
         loop {
             let tick = async {
@@ -712,10 +776,29 @@ impl QqClient {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let next_deadline = pending.values().map(|(d, _)| *d).min();
+            let debounce_tick = async move {
+                match next_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = tick => {
                     let payload = json!({"op": 1, "d": seq});
                     write.send(WsMessage::Text(payload.to_string().into())).await?;
+                }
+                _ = debounce_tick => {
+                    // 到期：把静默窗口已到的待合并消息吐出去
+                    let now = tokio::time::Instant::now();
+                    let due: Vec<String> = pending
+                        .iter()
+                        .filter(|(_, (d, _))| *d <= now)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in due {
+                        flush_pending(&mut pending, &k, &tx).await;
+                    }
                 }
                 msg = read.next() => {
                     let Some(msg) = msg else { break; };
@@ -755,6 +838,9 @@ impl QqClient {
                                 "C2C_MESSAGE_CREATE" => {
                                     let openid = v["d"]["author"]["user_openid"].as_str().unwrap_or("").to_string();
                                     let msg_id = v["d"]["id"].as_str().unwrap_or("").to_string();
+                                    if !self.inbound_accept(&msg_id) {
+                                        continue; // 重推的同 msg_id 消息，忽略
+                                    }
                                     let mut content = clean_content(v["d"]["content"].as_str().unwrap_or(""));
                                     let media = self.collect_attachments(&v["d"]["attachments"], &msg_id).await;
                                     if !media.is_empty() {
@@ -765,13 +851,25 @@ impl QqClient {
                                     }
                                     if !openid.is_empty() && !content.is_empty() {
                                         self.typing_begin(&openid, &msg_id);
-                                        let _ = tx.send(Inbound { target: Target::C2c(openid.clone()), msg_id, content, sender: openid, click: None }).await;
+                                        let key = format!("c2c:{openid}");
+                                        let buf = !debounce.is_zero() && inbound_bufferable(&content, !media.is_empty());
+                                        let inb = Inbound { target: Target::C2c(openid.clone()), msg_id, content, sender: openid, click: None };
+                                        if buf {
+                                            queue_inbound(&mut pending, key, inb, debounce);
+                                        } else {
+                                            // 立即消息先把这个发送者待合并的吐掉，保持顺序
+                                            flush_pending(&mut pending, &key, &tx).await;
+                                            let _ = tx.send(inb).await;
+                                        }
                                     }
                                 }
                                 "GROUP_AT_MESSAGE_CREATE" => {
                                     let gid = v["d"]["group_openid"].as_str().unwrap_or("").to_string();
                                     let member = v["d"]["author"]["member_openid"].as_str().unwrap_or("").to_string();
                                     let msg_id = v["d"]["id"].as_str().unwrap_or("").to_string();
+                                    if !self.inbound_accept(&msg_id) {
+                                        continue;
+                                    }
                                     let mut content = clean_content(v["d"]["content"].as_str().unwrap_or(""));
                                     let media = self.collect_attachments(&v["d"]["attachments"], &msg_id).await;
                                     if !media.is_empty() {
@@ -781,7 +879,15 @@ impl QqClient {
                                         content.push_str(&media.join("\n"));
                                     }
                                     if !gid.is_empty() && !content.is_empty() {
-                                        let _ = tx.send(Inbound { target: Target::Group(gid), msg_id, content, sender: member, click: None }).await;
+                                        let key = format!("g:{gid}:{member}");
+                                        let buf = !debounce.is_zero() && inbound_bufferable(&content, !media.is_empty());
+                                        let inb = Inbound { target: Target::Group(gid), msg_id, content, sender: member, click: None };
+                                        if buf {
+                                            queue_inbound(&mut pending, key, inb, debounce);
+                                        } else {
+                                            flush_pending(&mut pending, &key, &tx).await;
+                                            let _ = tx.send(inb).await;
+                                        }
                                     }
                                 }
                                 "INTERACTION_CREATE" => {
@@ -835,6 +941,11 @@ impl QqClient {
                     }
                 }
             }
+        }
+        // 断线重连前把还没到期的防抖缓冲吐出去，避免消息丢失
+        let keys: Vec<String> = pending.keys().cloned().collect();
+        for k in keys {
+            flush_pending(&mut pending, &k, &tx).await;
         }
         Ok(())
     }
@@ -924,6 +1035,50 @@ fn sniff_ext(data: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_inb(content: &str, id: &str) -> Inbound {
+        Inbound {
+            target: Target::C2c("u1".into()),
+            msg_id: id.into(),
+            content: content.into(),
+            sender: "u1".into(),
+            click: None,
+        }
+    }
+
+    #[test]
+    fn inbound_dedupe_ignores_redelivered_msg_id() {
+        let cfg: QqCfg = serde_json::from_value(json!({"app_id": "a", "client_secret": "s"})).unwrap();
+        let c = QqClient::new(cfg);
+        assert!(c.inbound_accept("m1"));
+        assert!(!c.inbound_accept("m1"), "同 msg_id 重推应被忽略");
+        assert!(c.inbound_accept("m2"));
+        assert!(c.inbound_accept(""), "空 msg_id 不去重");
+        assert!(c.inbound_accept(""), "空 msg_id 不去重（重复也不拦）");
+    }
+
+    #[test]
+    fn debounce_merges_and_keeps_latest_msg_id() {
+        let mut p = PendingInbound::new();
+        queue_inbound(&mut p, "c2c:u1".into(), mk_inb("第一句", "id1"), Duration::from_millis(1200));
+        assert!(p.contains_key("c2c:u1"));
+        queue_inbound(&mut p, "c2c:u1".into(), mk_inb("第二句", "id2"), Duration::from_millis(1200));
+        let (_, merged) = p.get("c2c:u1").unwrap();
+        assert_eq!(merged.content, "第一句\n第二句");
+        assert_eq!(merged.msg_id, "id2");
+        // 不同发送者分开缓冲
+        let mut i2 = mk_inb("别人", "id3");
+        i2.sender = "u2".into();
+        queue_inbound(&mut p, "c2c:u2".into(), i2, Duration::from_millis(1200));
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn bufferable_rules_commands_and_media_pass_through() {
+        assert!(inbound_bufferable("你好", false));
+        assert!(!inbound_bufferable("/stop", false));
+        assert!(!inbound_bufferable("看图", true));
+    }
 
     #[test]
     fn ext_for_prefers_content_type_then_filename_then_magic() {
