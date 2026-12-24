@@ -9,7 +9,7 @@ WSPATH=$(python3 -c "import websockets,os;print(os.path.dirname(os.path.dirname(
 T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
 PIDS=""
 cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf $T; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 init_home() {
   local h=$1; mkdir -p $h
@@ -105,7 +105,7 @@ token_url = "http://127.0.0.1:$QPORT/token"
 gateway_url = "ws://127.0.0.1:$WSPORT/ws"
 debounce_ms = 100
 EOF
-(cd $T && HOME=$H $B qq >$T/qqB.out 2>&1) &
+(cd $T && HOME=$H exec $B qq >$T/qqB.out 2>&1) &
 PIDS="$PIDS $!"
 for i in $(seq 1 200); do grep -q '"content": "好"' $T/qqlogB.jsonl 2>/dev/null && break; sleep 0.1; done
 B_OK=$(python3 - "$T/qqlogB.jsonl" <<'PY'

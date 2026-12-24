@@ -11,7 +11,7 @@ T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
 
 PIDS=""
 cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf $T; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 $B init >/dev/null 2>&1
 mkdir -p $T/.lyzbot/tools
 cp $REALHOME/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
@@ -37,7 +37,7 @@ json.dump([item] * 20, open(sys.argv[1], "w"))
 PY
 OUT=$(run_chat $T/s1.json)
 case "$OUT" in *tool_repeat_limit*) echo "✅ A1 连续 20 次相同调用被拦截（tool_repeat_limit 提示）";; *) echo "❌ A1 未拦截: $OUT"; FAIL=1;; esac
-NUDGE=$(grep -c "你已连续 3 次用相同的参数调用" $T/req.jsonl || true)
+NUDGE=$(grep -c "你已连续 3 次用相同或几乎相同的参数调用" $T/req.jsonl || true)
 if [ "$NUDGE" -ge 1 ]; then echo "✅ A2 第 3 次起给模型注入「换方法」提醒（命中 $NUDGE 条请求）"; else echo "❌ A2 未见 nudge 提醒"; FAIL=1; fi
 
 # 换参数不受影响：同一命令重复 2 次 → 不提醒、正常答复
@@ -90,7 +90,7 @@ token_url = "http://127.0.0.1:$QPORT/token"
 gateway_url = "ws://127.0.0.1:$WSPORT/ws"
 debounce_ms = 1200
 EOF
-(cd $W && $B qq >$T2/qq.out 2>&1) &
+(cd $W && exec $B qq >$T2/qq.out 2>&1) &
 PIDS="$PIDS $!"
 # 等模型请求出现，再等 lyzbot 把回复发到 mock HTTP
 for i in $(seq 1 250); do [ -s $T/qqreq.jsonl ] && break; sleep 0.1; done

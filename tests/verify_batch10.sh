@@ -9,7 +9,7 @@ WSPATH=$(python3 -c "import websockets,os;print(os.path.dirname(os.path.dirname(
 T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
 PIDS=""
 cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf $T; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 init_home() { # init_home <home>
   local h=$1; mkdir -p $h
@@ -121,7 +121,7 @@ token_url = "http://127.0.0.1:$QPORT/token"
 gateway_url = "ws://127.0.0.1:$WSPORT/ws"
 debounce_ms = 100
 EOF
-(cd $T && HOME=$H $B qq >$T/qqC.out 2>&1) &
+(cd $T && HOME=$H exec $B qq >$T/qqC.out 2>&1) &
 PIDS="$PIDS $!"
 for i in $(seq 1 250); do grep -q '"/v2/users/u1/messages"' $T/qqlogC.jsonl 2>/dev/null && break; sleep 0.1; done
 for i in $(seq 1 100); do
@@ -166,7 +166,7 @@ token_url = "http://127.0.0.1:$QPORT/token"
 gateway_url = "ws://127.0.0.1:$WSPORT/ws"
 debounce_ms = 100
 EOF
-(cd $T && HOME=$H $B qq >$T/qqD.out 2>&1) &
+(cd $T && HOME=$H exec $B qq >$T/qqD.out 2>&1) &
 PIDS="$PIDS $!"
 for i in $(seq 1 250); do [ -f $H/.lyzbot/auto_dream.json ] && break; sleep 0.1; done
 sleep 0.3

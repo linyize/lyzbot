@@ -46,6 +46,10 @@ pub struct Config {
     /// agent 工具循环最大步数（默认 40）；到上限会请求模型做一次总结收尾（学 Hermes）
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// 单轮墙钟预算（秒）：一轮工具循环累计运行超过它 → 注入"预算用尽"提示，
+    /// 模型仍要调工具就不再执行、强制无工具总结收尾；0 = 关（默认 900 = 15 分钟）
+    #[serde(default)]
+    pub turn_max_seconds: Option<u64>,
     /// 技能生命周期维护（curator）
     #[serde(default)]
     pub curator: Option<CuratorCfg>,

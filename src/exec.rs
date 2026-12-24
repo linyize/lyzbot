@@ -370,6 +370,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            turn_max_seconds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,

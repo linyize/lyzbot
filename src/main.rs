@@ -24,6 +24,7 @@ mod sandbox;
 mod service;
 mod skills;
 mod snapshot;
+mod progress;
 mod steer;
 mod store;
 mod subagents;
@@ -1202,7 +1203,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         Some(x) => x,
                         None => {
                             tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
-                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            // 等在做/排队的在途回合收尾（最多 15s）——直接 exit 会把正在跑的回复静默杀掉
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                            while progress::any_running() && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            if progress::any_running() {
+                                tracing::warn!("仍有在途回合，15s 宽限到期，退出进程");
+                            }
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             std::process::exit(0);
                         }
@@ -1367,6 +1375,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     let exec3 = exec_rx.clone();
                     let tid = exec3.next_id();
                     let reg_session = inb.target.session_key();
+                    // 静默看门狗（学 dsh progress-updates）：长回合每 ~3 分钟无输出 → 发一条进度，避免"假卡死"
+                    {
+                        let sess_w = reg_session.clone();
+                        let c_w = c2.clone();
+                        let tgt_w = inb.target.clone();
+                        let mid_w = inb.msg_id.clone();
+                        tokio::spawn(async move {
+                            let quiet: u64 = std::env::var("LYZBOT_PROGRESS_QUIET_SECS")
+                                .ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+                            let poll = (quiet / 6).clamp(1, 15);
+                            let mut turn = None;
+                            for _ in 0..30 {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                if let Some(e) = crate::progress::get(&sess_w) {
+                                    turn = Some(e.turn);
+                                    break;
+                                }
+                            }
+                            let Some(turn) = turn else { return };
+                            let mut last = std::time::Instant::now();
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                match crate::progress::get(&sess_w) {
+                                    Some(e) if e.turn == turn => {
+                                        if last.elapsed().as_secs() >= quiet {
+                                            last = std::time::Instant::now();
+                                            let line = crate::progress::progress_line(&e);
+                                            let _ = c_w.send(&tgt_w, &mid_w, &line).await;
+                                        }
+                                    }
+                                    _ => return,
+                                }
+                            }
+                        });
+                    }
                     let jh = tokio::spawn(async move {
                         let session = inb.target.session_key();
                         let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
@@ -1553,7 +1596,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         Some(x) => x,
                         None => {
                             tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
-                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            // 等在做/排队的在途回合收尾（最多 15s）——直接 exit 会把正在跑的回复静默杀掉
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                            while progress::any_running() && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            if progress::any_running() {
+                                tracing::warn!("仍有在途回合，15s 宽限到期，退出进程");
+                            }
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             std::process::exit(0);
                         }
@@ -1707,6 +1757,40 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     let exec3 = exec_rx.clone();
                     let tid = exec3.next_id();
                     let reg_session = inb.target.session_key();
+                    // 静默看门狗（学 dsh progress-updates）：长回合每 ~3 分钟无输出 → 发一条进度，避免"假卡死"
+                    {
+                        let sess_w = reg_session.clone();
+                        let c_w = c2.clone();
+                        let rq_w = inb.req_id.clone();
+                        tokio::spawn(async move {
+                            let quiet: u64 = std::env::var("LYZBOT_PROGRESS_QUIET_SECS")
+                                .ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+                            let poll = (quiet / 6).clamp(1, 15);
+                            let mut turn = None;
+                            for _ in 0..30 {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                if let Some(e) = crate::progress::get(&sess_w) {
+                                    turn = Some(e.turn);
+                                    break;
+                                }
+                            }
+                            let Some(turn) = turn else { return };
+                            let mut last = std::time::Instant::now();
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                match crate::progress::get(&sess_w) {
+                                    Some(e) if e.turn == turn => {
+                                        if last.elapsed().as_secs() >= quiet {
+                                            last = std::time::Instant::now();
+                                            let line = crate::progress::progress_line(&e);
+                                            let _ = c_w.respond(&rq_w, &line).await;
+                                        }
+                                    }
+                                    _ => return,
+                                }
+                            }
+                        });
+                    }
                     let jh = tokio::spawn(async move {
                         let session = inb.target.session_key();
                         let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
@@ -1901,7 +1985,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         Some(x) => x,
                         None => {
                             tracing::info!("退出信号/通道关闭：停止接收新消息，退出进程");
-                            // 此时没有在途回合（回合在循环体内同步跑完才回到这里）；等日志落盘后直接退出
+                            // 等在做/排队的在途回合收尾（最多 15s）——直接 exit 会把正在跑的回复静默杀掉
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                            while progress::any_running() && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            if progress::any_running() {
+                                tracing::warn!("仍有在途回合，15s 宽限到期，退出进程");
+                            }
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             std::process::exit(0);
                         }
@@ -2035,6 +2126,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     let exec3 = exec_rx.clone();
                     let tid = exec3.next_id();
                     let reg_session = inb.target.session_key();
+                    // 静默看门狗（学 dsh progress-updates）：长回合每 ~3 分钟无输出 → 发一条进度，避免"假卡死"
+                    {
+                        let sess_w = reg_session.clone();
+                        let c_w = c2.clone();
+                        let tgt_w = inb.target.clone();
+                        let ctx_w = inb.context_token.clone();
+                        tokio::spawn(async move {
+                            let quiet: u64 = std::env::var("LYZBOT_PROGRESS_QUIET_SECS")
+                                .ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+                            let poll = (quiet / 6).clamp(1, 15);
+                            let mut turn = None;
+                            for _ in 0..30 {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                if let Some(e) = crate::progress::get(&sess_w) {
+                                    turn = Some(e.turn);
+                                    break;
+                                }
+                            }
+                            let Some(turn) = turn else { return };
+                            let mut last = std::time::Instant::now();
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                                match crate::progress::get(&sess_w) {
+                                    Some(e) if e.turn == turn => {
+                                        if last.elapsed().as_secs() >= quiet {
+                                            last = std::time::Instant::now();
+                                            let line = crate::progress::progress_line(&e);
+                                            let _ = c_w.respond(&tgt_w, &ctx_w, &line).await;
+                                        }
+                                    }
+                                    _ => return,
+                                }
+                            }
+                        });
+                    }
                     let jh = tokio::spawn(async move {
                         let session = inb.target.session_key();
                         let _reg = exec::UnregisterGuard { exec: exec3.clone(), session: session.clone(), id: tid };
@@ -3474,6 +3600,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            turn_max_seconds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,

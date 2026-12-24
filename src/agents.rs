@@ -371,6 +371,18 @@ impl<'a> Agent<'a> {
         if crate::config::is_paused() {
             return Ok("⏸ lyzbot 已暂停（新消息与定时任务都不执行）。恢复用 `lyzbot resume`。".to_string());
         }
+        // 长任务进度登记（通道层看门狗据此发进度 + 进程退出等收尾）；Drop 保证任何返回路径都清理
+        let pg_turn = crate::progress::start(session);
+        struct ProgressGuard {
+            session: String,
+            turn: u64,
+        }
+        impl Drop for ProgressGuard {
+            fn drop(&mut self) {
+                crate::progress::clear(&self.session, self.turn);
+            }
+        }
+        let _pg = ProgressGuard { session: session.to_string(), turn: pg_turn };
         // 会话空闲间隔（距上一条消息；首条/空会话 = 0）——驱动时间型清理与回归小结
         let now_secs = now_ts();
         let gap_secs: u64 = match self.store.last_message_ts(session)? {
@@ -477,6 +489,12 @@ impl<'a> Agent<'a> {
         let max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
         // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用计数（单轮内，新消息自动重置）
         let mut repeat_guard = RepeatGuard::new();
+        // 单轮墙钟预算（turn_max_seconds，默认 900s，0=关）：超时注入收尾提示；模型再要调工具就不执行、强制总结收尾
+        let turn_budget_secs = self.cfg.turn_max_seconds.unwrap_or(900);
+        let turn_started = std::time::Instant::now();
+        let mut budget_noted = false;
+        // 最近一轮的工具名（进度看门狗展示用）
+        let mut last_tool_summary = String::new();
         // NOCA 式「未知结果不盲目重放」：本轮内超时的调用记下（工具名+规范化参数），
         // 完全相同的再次调用要重新过审批（绕过 smart approval / 始终允许），防止重复副作用
         let mut unknown_outcome: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -487,6 +505,16 @@ impl<'a> Agent<'a> {
         let mut used_skills: Vec<String> = Vec::new();
 
         for _step in 0..max_steps {
+            crate::progress::update(session, pg_turn, (_step + 1) as u32, &last_tool_summary);
+            // 单轮墙钟预算：到点后提醒一次模型立即收尾（只提醒一次）
+            if turn_budget_secs > 0 && !budget_noted && turn_started.elapsed().as_secs() >= turn_budget_secs {
+                budget_noted = true;
+                tracing::warn!(%session, budget_secs = turn_budget_secs, "单轮运行超过时间预算，注入收尾提示");
+                msgs.push(Message::text(
+                    "user",
+                    "（系统提示：本轮已运行较长时间，达到本轮时间预算上限。请不要再调用新工具，立即基于已有结果给出最终答复：已完成什么、得到什么结果、还有什么没完成。）",
+                ));
+            }
             // 后台子代理完成结果 → 注入上下文让模型整合
             let finished = crate::subagents::take_finished(session);
             if !finished.is_empty() {
@@ -652,6 +680,19 @@ impl<'a> Agent<'a> {
                 }
                 break;
             }
+            // 时间预算已提醒后模型仍在请求工具 → 不执行工具、不把带 tool_calls 的 assistant 消息塞进历史，直接走总结收尾
+            if budget_noted {
+                tracing::warn!(%session, "时间预算用尽后模型仍请求工具：不执行，改为总结收尾");
+                break;
+            }
+            last_tool_summary = {
+                let mut names: Vec<&str> = reply.tool_calls.iter().map(|t| t.name.as_str()).collect();
+                names.sort();
+                names.dedup();
+                names.join("/")
+            };
+            // 工具执行期间进度也显示本轮工具名（看门狗文案用）
+            crate::progress::update(session, pg_turn, (_step + 1) as u32, &last_tool_summary);
             msgs.push(Message::assistant_raw(&reply.message));
             // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用第 3 次 → 提醒换方法；第 20 次 → 拦截并结束本轮
             let verdicts: Vec<RepeatVerdict> = reply
@@ -670,7 +711,7 @@ impl<'a> Agent<'a> {
                 let tool = reply.tool_calls[i].name.clone();
                 tracing::warn!(%session, tool = %tool, n, "工具重复调用达到上限，拦截并结束本轮");
                 final_text = format!(
-                    "⚠️ 已停止本轮：模型连续 {n} 次用相同参数调用 {tool}，没有取得进展（tool_repeat_limit）。发新消息可继续。"
+                    "⚠️ 已停止本轮：模型连续 {n} 次用相同或几乎相同的参数调用 {tool}，没有取得进展（tool_repeat_limit）。发新消息可继续。"
                 );
                 break;
             }
@@ -2036,7 +2077,7 @@ impl<'a> Agent<'a> {
                 msgs.push(Message::text(
                     "user",
                     &format!(
-                        "（系统提示：你已连续 {n} 次用相同的参数调用 {tool}，没有取得新进展。请换个方法或参数，或直接向用户说明当前情况。）"
+                        "（系统提示：你已连续 {n} 次用相同或几乎相同的参数调用 {tool}，没有取得新进展。请换个方法或参数，或直接向用户说明当前情况/结论。）"
                     ),
                 ));
             }
@@ -2044,10 +2085,10 @@ impl<'a> Agent<'a> {
 
         // 工具循环跑满上限仍无最终文本（模型一直发 tool_calls 未收尾）→ 学 Hermes：先请模型做一次总结（不带工具，杜绝继续调工具）
         if final_text.trim().is_empty() {
-            tracing::warn!(%session, "工具循环达 {} 步上限仍无最终文本，请求模型总结收尾", max_steps);
+            tracing::warn!(%session, "工具循环因步数/时间预算耗尽仍无最终文本，请求模型总结收尾 (max_steps={max_steps})");
             msgs.push(Message::text(
                 "user",
-                "（系统提示：本轮工具调用已达步数上限。请不要再调用工具，直接基于已有信息总结已完成的工作并给出最终答复。）",
+                "（系统提示：本轮的工具调用/时间预算已用尽。请不要再调用工具，直接基于已有信息总结已完成的工作、结果与未完成项，给出最终答复。）",
             ));
             let mut got = String::new();
             for attempt in 0..2 {
@@ -2064,7 +2105,7 @@ impl<'a> Agent<'a> {
                 }
             }
             final_text = if got.trim().is_empty() {
-                "⚠️ 本轮工具调用已达步数上限，且模型未能给出总结，请回复「继续」让我接着做。".to_string()
+                "⚠️ 本轮预算（步数/时间）已用尽，且模型未能给出总结，请回复「继续」让我接着做。".to_string()
             } else {
                 got
             };
@@ -2550,7 +2591,7 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论；回复长度随问题分量，默认简短，没必要的客套一律省掉。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、apply_patch（一个补丁批量增/改/删多个文件，原子，改已有文件优先用它）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n";
+        let default_base = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论；回复长度随问题分量，默认简短，没必要的客套一律省掉。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、apply_patch（一个补丁批量增/改/删多个文件，原子，改已有文件优先用它）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n17. 同一问题反复排查/试验（连续 ≥5 次工具调用仍无新信息/新结果）时：停止继续试，直接向用户交付当前结论、阻塞点与建议的下一步；不要换个数字参数重复同一个实验（如只改 mpileup 的 -d 值再跑一遍）。\n";
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
@@ -3024,32 +3065,60 @@ fn replay_key_for(name: &str, args_json: &str) -> String {
     format!("{name}\u{1}{}", canonical_args(args_json))
 }
 
-/// 工具循环护栏（学 OpenClaw loop-detection）：模型连续用相同参数调用同一工具，
-/// 第 3 次提示换方法，第 20 次直接拦截并结束本轮（tool_repeat_limit）。
+/// 工具循环护栏（学 OpenClaw loop-detection + dsh repeat-tool-reminder）：
+/// - 精确重复：连续「相同参数」调用同一工具，第 3 次提示换方法，第 20 次拦截结束本轮
+/// - 近似重复：连续「几乎相同」（canonical 后数字压成 #、去空白，前缀一致——如 -d 200000 → -d 300000
+///   只换数字重试同一实验）第 4 次提示，第 10 次拦截结束本轮
 /// 只在单轮内计数（新消息自动重置）；结果无论成败都计。
 pub struct RepeatGuard {
     last: Option<String>,
     count: u32,
+    last_fuzzy: Option<String>,
+    count_fuzzy: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RepeatVerdict {
     Ok,
-    /// 连续第 n 次（3..20）：调用照跑，但给模型加一条「换方法」提示
+    /// 连续第 n 次（精确 ≥3 / 近似 ≥4）：调用照跑，但给模型加一条「换方法」提示
     Nudge(u32),
-    /// 连续第 n 次（≥20）：调用被拦截，本轮终止
+    /// 连续第 n 次（精确 ≥20 / 近似 ≥10）：调用被拦截，本轮终止
     Block(u32),
+}
+
+/// 近似重复 key：工具名 + 参数（canonical 后连续数字压成 #、去空白、取前 120 字符）。
+pub fn fuzzy_repeat_key(tool: &str, args_json: &str) -> String {
+    let canon = canonical_args(args_json);
+    let mut norm = String::new();
+    let mut in_digit = false;
+    for c in canon.chars() {
+        if c.is_ascii_digit() {
+            if !in_digit {
+                norm.push('#');
+                in_digit = true;
+            }
+        } else if c.is_whitespace() {
+            in_digit = false;
+        } else {
+            norm.push(c);
+            in_digit = false;
+        }
+    }
+    let short: String = norm.chars().take(120).collect();
+    format!("{tool}\x01{short}")
 }
 
 impl RepeatGuard {
     pub fn new() -> Self {
-        Self { last: None, count: 0 }
+        Self { last: None, count: 0, last_fuzzy: None, count_fuzzy: 0 }
     }
     pub fn check(&mut self, name: &str, args_json: &str) -> RepeatVerdict {
         // 轮询型工具按设计会重复（等价 OpenClaw 豁免的 process poll / subagents list）
         if matches!(name, "bg_manage") {
             self.last = None;
             self.count = 0;
+            self.last_fuzzy = None;
+            self.count_fuzzy = 0;
             return RepeatVerdict::Ok;
         }
         let key = replay_key_for(name, args_json);
@@ -3059,10 +3128,20 @@ impl RepeatGuard {
             self.last = Some(key);
             self.count = 1;
         }
+        let fkey = fuzzy_repeat_key(name, args_json);
+        if self.last_fuzzy.as_deref() == Some(fkey.as_str()) {
+            self.count_fuzzy += 1;
+        } else {
+            self.last_fuzzy = Some(fkey);
+            self.count_fuzzy = 1;
+        }
+        // 拦截优先；近似重复只在「不是精确重复」时生效（精确重复已有自己的 3/20 阈值）
         if self.count >= 20 {
             RepeatVerdict::Block(self.count)
-        } else if self.count >= 3 {
-            RepeatVerdict::Nudge(self.count)
+        } else if self.count < 3 && self.count_fuzzy >= 10 {
+            RepeatVerdict::Block(self.count_fuzzy)
+        } else if self.count >= 3 || (self.count < 3 && self.count_fuzzy >= 4) {
+            RepeatVerdict::Nudge(self.count.max(self.count_fuzzy))
         } else {
             RepeatVerdict::Ok
         }
@@ -4134,6 +4213,39 @@ mod tests {
     }
 
     #[test]
+    fn repeat_guard_fuzzy_variant_args() {
+        // 同一实验只换数字参数（-d 200000 → -d 300000）：精确 key 不同，但近似 key 命中
+        let mut g = RepeatGuard::new();
+        let cmd = |d: i32| format!(r#"{{"command":"bcftools mpileup -d {d} -f ref.mt.fa mt.bam"}}"#);
+        assert_eq!(g.check("terminal", &cmd(200000)), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", &cmd(300000)), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", &cmd(400000)), RepeatVerdict::Ok);
+        assert_eq!(g.check("terminal", &cmd(500000)), RepeatVerdict::Nudge(4));
+        for n in 5..10u32 {
+            assert_eq!(g.check("terminal", &cmd(600000 + n as i32)), RepeatVerdict::Nudge(n));
+        }
+        assert_eq!(g.check("terminal", &cmd(900000)), RepeatVerdict::Block(10));
+        // 换非数字内容 → 近似链重置
+        assert_eq!(g.check("terminal", r#"{"command":"echo hello"}"#), RepeatVerdict::Ok);
+        // 数字去掉后前缀相同但工具不同 → 不串（不同工具另起链）
+        assert_eq!(g.check("read_file", &cmd(200000)), RepeatVerdict::Ok);
+        // 近似 key 基本性质
+        assert_eq!(
+            fuzzy_repeat_key("terminal", r#"{"command":"x -a 111"}"#),
+            fuzzy_repeat_key("terminal", r#"{ "command" : "x -a 222" }"#)
+        );
+        assert_ne!(
+            fuzzy_repeat_key("terminal", r#"{"command":"x -a 111"}"#),
+            fuzzy_repeat_key("terminal", r#"{"command":"x -b 111"}"#)
+        );
+        // 轮询型工具豁免并重置近似链
+        let mut g2 = RepeatGuard::new();
+        for n in 0..5 { let _ = g2.check("terminal", &cmd(n)); }
+        assert_eq!(g2.check("bg_manage", r#"{"action":"list"}"#), RepeatVerdict::Ok);
+        assert_eq!(g2.check("terminal", &cmd(7)), RepeatVerdict::Ok);
+    }
+
+    #[test]
     fn extracts_saved_paths_from_markers() {
         let dir = crate::config::data_dir().join("media").join("test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4177,6 +4289,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            turn_max_seconds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
