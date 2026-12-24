@@ -1,0 +1,316 @@
+//! 完成声明证据校验（NOCA「完成绑证据」的轻量确定性实现，不引入评估模型）
+//!
+//! 本轮做过工具调用、且最终答复看起来在宣称「完成/已修复/已创建/已上传/已保存…」时，
+//! 要求模型在答复末尾附一个证据块；harness 逐条做**确定性**校验，通过后把整块剥掉
+//! （用户看不到），不通过就打回让模型重写（最多 2 次），仍不过则如实标注后照发。
+//!
+//!     <evidence>
+//!     - 需求：把结果表格导出成 xlsx | 证据：file:/home/lyz/out/table.xlsx
+//!     - 需求：确认服务已重启 | 证据：tool:terminal
+//!     - 需求：核对计数为 42 | 证据："count=42"
+//!     </evidence>
+//!
+//! 证据只认三种形式（可一条里用「；」并列多个）：
+//! - `file:<路径>`  → 文件/目录存在
+//! - `tool:<工具名>` → 本轮该工具调用成功过（结果不是 ERROR）
+//! - `"片段"` / 「片段」 / `output:<片段>` → 片段出现在本轮某条工具输出里
+//!
+//! 设计目标：零模型成本、零误伤（只有带块才校验；缺块的打回只发生一次且仅在
+//! 「有工具调用 + 有完成措辞」时），纯函数可单测。
+
+use std::collections::HashSet;
+use std::path::Path;
+
+pub struct Context<'a> {
+    /// 本轮所有工具结果文本（role=tool 的消息内容）
+    pub tool_results: &'a [String],
+    /// 本轮成功（非 ERROR）执行过的工具名
+    pub tools_ok: &'a HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// 文本里是否带 `<evidence>` 块
+    pub found: bool,
+    /// 校验是否通过（found=false 时无意义）
+    pub ok: bool,
+    /// 剥掉证据块后的正文（给用户看的）
+    pub stripped: String,
+    /// 解析出的需求条数
+    pub count: usize,
+    /// 校验失败原因（给模型重写用）
+    pub errors: Vec<String>,
+}
+
+/// 从文本里取出 `<evidence>…</evidence>` 块；返回 (剥掉块后的文本, 块内文本)
+pub fn extract_block(text: &str) -> Option<(String, String)> {
+    const OPEN: &str = "<evidence>";
+    const CLOSE: &str = "</evidence>";
+    let start = text.find(OPEN)?;
+    let inner_start = start + OPEN.len();
+    let end_rel = text[inner_start..].find(CLOSE)?;
+    let end = inner_start + end_rel;
+    let inner = text[inner_start..end].to_string();
+    let mut stripped = String::new();
+    stripped.push_str(&text[..start]);
+    stripped.push_str(&text[end + CLOSE.len()..]);
+    Some((stripped.trim().to_string(), inner))
+}
+
+/// 看起来像「宣称完成」的文本（配合「本轮有工具调用」才触发缺块打回）
+pub fn looks_like_done_claim(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "完成", "已修复", "修复了", "已创建", "已生成", "已上传", "已保存", "已发送",
+        "已删除", "已修改", "已写好", "已装好", "已安装", "已部署", "已提交", "已处理",
+        "已更新", "已清理", "已归档", "已同步", "搞定", "做好了", "写好了", "改好了",
+        "跑完了", "跑通了", "已跑完", "已成功",
+    ];
+    WORDS.iter().any(|w| text.contains(w))
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let t: String = s.chars().take(n).collect();
+    if s.chars().count() > n { format!("{t}…") } else { t }
+}
+
+fn strip_key<'a>(part: &'a str, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(rest) = part.strip_prefix(k) {
+            return rest.trim_start_matches([':', '：']).trim();
+        }
+    }
+    part
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn quoted_fragment(s: &str) -> Option<&str> {
+    // 「…」
+    if let Some(a) = s.find('「') {
+        if let Some(b) = s[a..].find('」') {
+            return Some(&s[a + '「'.len_utf8()..a + b]);
+        }
+    }
+    // "…"
+    let c: Vec<usize> = s.match_indices('"').map(|(i, _)| i).collect();
+    if c.len() >= 2 && c[1] > c[0] + 1 {
+        return Some(&s[c[0] + 1..c[1]]);
+    }
+    // `…`
+    let c: Vec<usize> = s.match_indices('`').map(|(i, _)| i).collect();
+    if c.len() >= 2 && c[1] > c[0] + 1 {
+        return Some(&s[c[0] + 1..c[1]]);
+    }
+    None
+}
+
+fn snippet_in_results(snippet: &str, results: &[String]) -> bool {
+    let snip = snippet.trim();
+    if snip.chars().count() < 2 {
+        return false;
+    }
+    let snip_ws = collapse_ws(snip);
+    results
+        .iter()
+        .any(|r| r.contains(snip) || collapse_ws(r).contains(&snip_ws))
+}
+
+/// 校验一个证据引用
+fn validate_ref(r: &str, ctx: &Context) -> Result<(), String> {
+    let r = r.trim().trim_matches('`').trim();
+    if r.is_empty() {
+        return Err("空证据".to_string());
+    }
+    // file:路径
+    if let Some(p) = r.strip_prefix("file:").or_else(|| r.strip_prefix("file：")) {
+        let mut p = p.trim().trim_matches('`').trim_matches('"').trim();
+        let expanded: String;
+        if let Some(rest) = p.strip_prefix("~") {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+            expanded = format!("{home}{rest}");
+            p = &expanded;
+        }
+        if p.is_empty() {
+            return Err("file: 后面没给路径".to_string());
+        }
+        if Path::new(p).exists() {
+            return Ok(());
+        }
+        return Err(format!("文件不存在: {p}"));
+    }
+    // tool:工具名
+    if let Some(n) = r.strip_prefix("tool:").or_else(|| r.strip_prefix("tool：")) {
+        let name = n.trim().trim_matches('`').to_lowercase();
+        if name.is_empty() {
+            return Err("tool: 后面没给工具名".to_string());
+        }
+        if ctx.tools_ok.iter().any(|t| t.to_lowercase() == name) {
+            return Ok(());
+        }
+        return Err(format!("本轮没有成功调用过工具 {name}"));
+    }
+    // output:/输出：片段
+    if let Some(s) = r
+        .strip_prefix("output:")
+        .or_else(|| r.strip_prefix("output："))
+        .or_else(|| r.strip_prefix("输出:"))
+        .or_else(|| r.strip_prefix("输出："))
+    {
+        let snip = s.trim().trim_matches('`').trim_matches('"');
+        if snippet_in_results(snip, ctx.tool_results) {
+            return Ok(());
+        }
+        return Err(format!("片段不在本轮任何工具输出里: {}", clip(snip, 40)));
+    }
+    // "片段" / 「片段」 / `片段`
+    if let Some(snip) = quoted_fragment(r) {
+        if snippet_in_results(snip, ctx.tool_results) {
+            return Ok(());
+        }
+        return Err(format!("片段不在本轮任何工具输出里: {}", clip(snip, 40)));
+    }
+    Err(format!(
+        "证据格式无法识别: {}（只支持 file:路径 / tool:工具名 / \"输出片段\"）",
+        clip(r, 60)
+    ))
+}
+
+/// 校验整段最终答复：带块 → 解析每条「需求 | 证据」并逐条验证据；不带块 → found=false
+pub fn check(text: &str, ctx: &Context) -> Outcome {
+    let Some((stripped, inner)) = extract_block(text) else {
+        return Outcome {
+            found: false,
+            stripped: text.trim().to_string(),
+            ..Default::default()
+        };
+    };
+    let mut out = Outcome {
+        found: true,
+        ok: true,
+        stripped,
+        ..Default::default()
+    };
+    let mut n = 0usize;
+    for raw in inner.lines() {
+        let line = raw.trim().trim_start_matches(['-', '*', '•', '+']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        n += 1;
+        let parts: Vec<&str> = line.split(|c| c == '|' || c == '｜').collect();
+        if parts.len() < 2 {
+            out.ok = false;
+            out.errors
+                .push(format!("第{n}行格式不对（要「需求：… | 证据：…」）: {}", clip(line, 60)));
+            continue;
+        }
+        let need = strip_key(parts[0].trim(), &["需求", "need", "requirement"]);
+        let ev_all = parts[1..].join("|");
+        let ev = strip_key(ev_all.trim(), &["证据", "evidence"]);
+        if need.is_empty() {
+            out.ok = false;
+            out.errors.push(format!("第{n}行需求为空"));
+            continue;
+        }
+        if ev.is_empty() {
+            out.ok = false;
+            out.errors.push(format!("第{n}行缺证据（需求：{}）", clip(need, 40)));
+            continue;
+        }
+        for r in ev.split([';', '；']) {
+            let r = r.trim();
+            if r.is_empty() {
+                continue;
+            }
+            if let Err(e) = validate_ref(r, ctx) {
+                out.ok = false;
+                out.errors
+                    .push(format!("第{n}行证据不成立（{}）：{e}", clip(need, 30)));
+            }
+        }
+    }
+    out.count = n;
+    if n == 0 {
+        out.ok = false;
+        out.errors.push("证据块是空的（至少要一行「需求：… | 证据：…」）".to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx_ok() -> (HashSet<String>, Vec<String>) {
+        let mut ok = HashSet::new();
+        ok.insert("terminal".to_string());
+        ok.insert("write_text_file".to_string());
+        (ok, vec!["total 42 files\nok".to_string(), "已写入 /tmp/x".to_string()])
+    }
+
+    #[test]
+    fn valid_block_is_stripped_and_all_refs_pass() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_ev_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let (ok, results) = ctx_ok();
+        let text = format!(
+            "已完成两件事。\n<evidence>\n- 需求：统计文件数 | 证据：tool:terminal\n- 需求：写出 out.txt | 证据：file:{}\n- 需求：确认计数 42 | 证据：\"total 42\"\n</evidence>",
+            file.display()
+        );
+        let o = check(&text, &Context { tool_results: &results, tools_ok: &ok });
+        assert!(o.found && o.ok, "errors={:?}", o.errors);
+        assert_eq!(o.count, 3);
+        assert!(o.stripped.contains("已完成两件事"));
+        assert!(!o.stripped.contains("<evidence>") && !o.stripped.contains("需求"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_refs_reported() {
+        let (ok, results) = ctx_ok();
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        // 文件不存在
+        let t1 = "好了<evidence>\n- 需求：导出 | 证据：file:/no/such/file_xyz\n</evidence>";
+        let o = check(t1, &c);
+        assert!(o.found && !o.ok && o.errors[0].contains("文件不存在"));
+        // 工具本轮没成功过
+        let t2 = "好了<evidence>\n- 需求：导出 | 证据：tool:web_fetch\n</evidence>";
+        let o = check(t2, &c);
+        assert!(!o.ok && o.errors[0].contains("没有成功调用过"));
+        // 片段不在输出里
+        let t3 = "好了<evidence>\n- 需求：核对 | 证据：\"count=999\"\n</evidence>";
+        let o = check(t3, &c);
+        assert!(!o.ok && o.errors[0].contains("不在本轮"));
+        // 格式不对 / 空证据 / 空块
+        let t4 = "好了<evidence>\n这行没有分隔符\n</evidence>";
+        assert!(!check(t4, &c).ok);
+        let t5 = "好了<evidence>\n- 需求：x | 证据：\n</evidence>";
+        assert!(!check(t5, &c).ok);
+        let t6 = "好了<evidence>\n</evidence>";
+        assert!(!check(t6, &c).ok);
+        // 越界：无法识别的证据形
+        let t7 = "好了<evidence>\n- 需求：x | 证据：我觉得没问题\n</evidence>";
+        assert!(!check(t7, &c).ok);
+    }
+
+    #[test]
+    fn multiple_refs_and_missing_block() {
+        let (ok, results) = ctx_ok();
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        let t = "好的<evidence>\n- 需求：两项 | 证据：tool:terminal；\"已写入 /tmp/x\"\n</evidence>";
+        assert!(check(t, &c).ok);
+        // 不带块 → found=false，原文保留
+        let o = check("普通回答，没有块", &c);
+        assert!(!o.found && o.stripped == "普通回答，没有块");
+        // 完成措辞识别
+        assert!(looks_like_done_claim("已修复该问题"));
+        assert!(looks_like_done_claim("搞定了"));
+        assert!(!looks_like_done_claim("你好，今天天气不错"));
+        // extract_block 不配对 → None
+        assert!(extract_block("开始 <evidence> 没结束").is_none());
+    }
+}

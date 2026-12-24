@@ -19,7 +19,7 @@ cat > "$TMP/scenario.json" <<EOF
   {"text": "pong"},
   {"tool": "find_files", "arguments": {"ext": "txt", "dirs": ["$TMP"], "max": 3}, "id": "c1"},
   {"tool": "send_media", "arguments": {"path": "$TMP/sentinel.txt"}, "id": "c2"},
-  {"text": "已发送"},
+  {"text": "已发送\n<evidence>\n- 需求：发送 sentinel.txt | 证据：tool:find_files\n</evidence>"},
   {"tool": "write_text_file", "arguments": {"path": "$TMP/gen.md", "content": "# hello lyzbot"}, "id": "c3"},
   {"tool": "send_media", "arguments": {"path": "$TMP/gen.md"}, "id": "c4"},
   {"text": "生成并发送完毕"},

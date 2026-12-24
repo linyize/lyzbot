@@ -140,6 +140,9 @@ impl<'a> Agent<'a> {
         // NOCA 式「未知结果不盲目重放」：本轮内超时的调用记下（工具名+规范化参数），
         // 完全相同的再次调用要重新过审批（绕过 smart approval / 始终允许），防止重复副作用
         let mut unknown_outcome: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // NOCA 式「完成绑证据」：本轮成功执行过的工具名 + 打回计数
+        let mut tools_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut evidence_retries: u32 = 0;
 
         for _step in 0..max_steps {
             // 后台子代理完成结果 → 注入上下文让模型整合
@@ -184,6 +187,57 @@ impl<'a> Agent<'a> {
                         "⚠️ 模型返回了空回复，请再试一次（或换个说法）。".to_string()
                     };
                 }
+                // NOCA 式「完成绑证据」：本轮用过工具且文本像在宣称完成时，校验 <evidence> 块
+                // - 带块且通过 → 剥掉块，正文给用户
+                // - 带块但不通过 → 打回重写（最多 2 次），仍不过 → 照发并如实标注
+                // - 无块 → 有工具调用且像完成声明 → 打回一次要求补块；否则照发
+                let text = {
+                    let results: Vec<String> = msgs
+                        .iter()
+                        .filter(|m| m.role == "tool")
+                        .filter_map(|m| m.content.as_ref().map(|c| c.as_str().map(String::from).unwrap_or_else(|| c.to_string())))
+                        .collect();
+                    let ev_ctx = crate::evidence::Context {
+                        tool_results: &results,
+                        tools_ok: &tools_ok,
+                    };
+                    let o = crate::evidence::check(&text, &ev_ctx);
+                    let used_tools = !tools_ok.is_empty();
+                    if o.found && o.ok {
+                        tracing::info!(count = o.count, "完成声明证据校验通过");
+                        o.stripped
+                    } else if o.found && !o.ok && evidence_retries < 2 {
+                        evidence_retries += 1;
+                        tracing::warn!(%session, errs = ?o.errors, "证据校验未通过，打回重写({evidence_retries}/2)");
+                        msgs.push(Message::assistant_raw(&reply.message));
+                        msgs.push(Message::text(
+                            "user",
+                            &format!(
+                                "（系统提示：你的完成声明证据校验未通过——{}。请修正后重新给出最终答复：<evidence> 块里每条「需求：… | 证据：…」的证据必须真实成立（file:路径 文件存在 / tool:工具名 本轮该工具成功过 / \"片段\" 出自本轮工具输出）；确实没做到就如实说没做到。）",
+                                o.errors.join("；")
+                            ),
+                        ));
+                        continue;
+                    } else if o.found && !o.ok {
+                        tracing::warn!(%session, errs = ?o.errors, "证据校验两次未过，照发并标注");
+                        format!("{}\n\n（⚠️ 证据校验未通过：{}）", o.stripped, o.errors.join("；"))
+                    } else if !o.found
+                        && used_tools
+                        && crate::evidence::looks_like_done_claim(&text)
+                        && evidence_retries < 1
+                    {
+                        evidence_retries += 1;
+                        tracing::info!(%session, "声称完成但缺证据块，打回补块");
+                        msgs.push(Message::assistant_raw(&reply.message));
+                        msgs.push(Message::text(
+                            "user",
+                            "（系统提示：本轮你调用过工具并声称完成，但缺少证据清单。请在最终答复末尾附 <evidence> 块：每行「- 需求：… | 证据：…」，证据用 file:绝对路径 / tool:工具名 / \"本轮工具输出里的原文片段\"；确实没做到就如实说没做到。）",
+                        ));
+                        continue;
+                    } else {
+                        text
+                    }
+                };
                 final_text = text;
                 // 收尾瞬间有后台子代理刚完成：不结束，注入结果继续一轮
                 let fin = crate::subagents::take_finished(session);
@@ -230,15 +284,19 @@ impl<'a> Agent<'a> {
                     let name = tc.name.clone();
                     let args = tc.arguments.clone();
                     async move {
-                        let o = match self.tools.call(&id, &name, &args).await {
-                            Ok(s) => s,
-                            Err(e) => format!("ERROR: {e}"),
+                        let (ok, o) = match self.tools.call(&id, &name, &args).await {
+                            Ok(s) => (true, s),
+                            Err(e) => (false, format!("ERROR: {e}")),
                         };
-                        (id, cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o))))
+                        let out = cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
+                        (id, name, ok, out)
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
-                for (id, out) in results {
+                for (id, name, ok, out) in results {
+                    if ok {
+                        tools_ok.insert(name);
+                    }
                     msgs.push(Message::tool_result(&id, out));
                 }
                 tracing::info!("并行执行 {} 个工具调用", reply.tool_calls.len());
@@ -726,6 +784,7 @@ impl<'a> Agent<'a> {
                                         Ok(s) => {
                                             // 重放成功 → 该调用不再是「未知」
                                             unknown_outcome.remove(&replay_key);
+                                            tools_ok.insert(name.clone());
                                             cap_tool_output(apply_after_tool_hook(&name, s))
                                         }
                                         Err(e) => {
@@ -1226,6 +1285,7 @@ impl<'a> Agent<'a> {
                     Ok(s) => {
                         // 重放成功 → 该调用不再是「未知」
                         unknown_outcome.remove(&replay_key);
+                        tools_ok.insert(tc.name.clone());
                         s
                     }
                     Err(e) => {
@@ -1793,7 +1853,7 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 收尾说「完成/已做好/已修复」前，逐条对照用户的每项需求，确认每条都有本轮真实的工具输出、文件内容或读取结果作依据；凭印象或推测说完成不算，没做/不确定就如实说。\n";
+        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n";
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());

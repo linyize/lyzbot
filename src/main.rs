@@ -11,6 +11,7 @@ mod cron;
 mod dashboard;
 mod link;
 mod exec;
+mod evidence;
 mod mcp;
 mod memory;
 mod model;
@@ -3258,7 +3259,7 @@ mod tests {
         .unwrap();
         let mock = start_mock_sse(vec![
             serde_json::json!({"tool_calls": [{"tool": "terminal", "arguments": {"command": "sleep 1.5; echo hi"}, "id": "c1"}]}),
-            serde_json::json!({"text": "完成"}),
+            serde_json::json!({"text": "完成\n<evidence>\n- 需求：跑个慢命令 | 证据：tool:terminal\n</evidence>"}),
         ])
         .await;
         let cfg = test_cfg(&dir, mock.port);
