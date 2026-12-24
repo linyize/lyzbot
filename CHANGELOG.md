@@ -62,6 +62,14 @@
 - **文件写前快照 + 回滚**（学 opencode snapshot/revert 简化版）：write_text_file / patch_file（tools.rs 统一入口）/ apply_patch 写前自动备份到 `<data_dir>/snapshots/<ts>/`（保留 20 份）；`/rollback` 会话命令、`lyzbot snapshot list|restore [ts]`；恢复后快照移入 `.done/`
 - 单测 122→127（lint / 快照循环 / apply_patch 增改删+原子性+锚点 / trim 保留最近）；e2e `tests/verify_batch6.sh`（15 项）
 
+### Added
+- **strictInlineEval**（学 OpenClaw）：解释器内联代码一律单独确认——`python -c` / `node -e|--eval|-p` / `perl|ruby -e` / `php -r` / `lua -e` / `osascript -e`（连 execpolicy allow 白名单也绕不过；danger-full-access 档跳过；脚本文件形式不拦）
+- **审批放行后、启动前二次校验**（学 OpenClaw「启动前再查一次策略」）：等待审批期间策略被改/收紧 → 拒绝（用户亲手点过允许一次的只被硬性 Deny 推翻）
+- **`NO_REPLY` 静默协议**（学 OpenClaw）：最终回复只有 `NO_REPLY` → 不发消息（仍记历史）；提示词加一条说明；各通道已有空回复不发守卫
+- **压缩前记忆 flush**（学 OpenClaw memory flush）：摘要器在正文后另附 `MEMORY:` 段（每行 `- 内容`，≤3 条），系统剥出写入记忆库（受预算/去重约束；群聊不写）；摘要正文不含该段
+- **群聊不注入记忆库/用户画像**（隐私，学 OpenClaw「MEMORY.md 只在主私聊注入」）：`qq:group:` / `wecom:group:` 等会话的 system prompt 跳过 [记忆]/[用户画像]
+- 单测 127→129（strict_inline_eval 命中表、split_summary_memory、memory_injected_for）；e2e `tests/verify_batch7.sh`（8 项）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

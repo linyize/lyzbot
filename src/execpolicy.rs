@@ -228,6 +228,35 @@ pub fn evaluate(rules: &[Rule], command: &str) -> Option<PolicyDecision> {
     None
 }
 
+/// strictInlineEval（学 OpenClaw）：解释器内联代码一律要求单独确认——
+/// `python -c` / `node -e|--eval|-p|--print` / `ruby -e` / `perl -e|-E` / `php -r` /
+/// `lua -e` / `osascript -e`。返回命中说明（如 "python -c"），没命中 → None。
+/// 注：刻意不拦 awk/sed（agent 日常用，拦了会天天弹审批）；只拦「解释器整段内联代码」。
+pub fn strict_inline_eval(command: &str) -> Option<String> {
+    for seg in split_segments(command) {
+        let argv0 = seg.first()?;
+        let base = argv0.rsplit('/').next().unwrap_or(argv0).to_ascii_lowercase();
+        // 去版本号：python3.11 → python, python3 → python
+        let prog = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let rest: Vec<&str> = seg.iter().skip(1).map(|x| x.as_str()).collect();
+        let hit = match prog {
+            "python" if rest.first() == Some(&"-c") => Some("python -c"),
+            "node" if rest.iter().any(|a| matches!(*a, "-e" | "--eval" | "-p" | "--print")) => {
+                Some("node -e")
+            }
+            "ruby" | "perl" if rest.iter().any(|a| matches!(*a, "-e" | "-E")) => Some("perl/ruby -e"),
+            "php" if rest.first() == Some(&"-r") => Some("php -r"),
+            "lua" if rest.iter().any(|a| *a == "-e") => Some("lua -e"),
+            "osascript" if rest.iter().any(|a| *a == "-e") => Some("osascript -e"),
+            _ => None,
+        };
+        if let Some(h) = hit {
+            return Some(h.to_string());
+        }
+    }
+    None
+}
+
 /// 校验规则文本：返回「第 N 行: 问题」列表（doctor 用；parse_rules 对坏行是跳过不报错）
 pub fn lint(text: &str) -> Vec<String> {
     let mut probs = Vec::new();
@@ -295,6 +324,22 @@ mod tests {
         assert!(evaluate(&r, "curl http://x").is_none());
         // 前缀必须从命令开头算：sudo rm foo 不命中 rm（None）
         assert!(evaluate(&r, "sudo rm foo").is_none());
+    }
+
+    #[test]
+    fn strict_inline_eval_hits() {
+        assert_eq!(strict_inline_eval("python3 -c 'import os'").as_deref(), Some("python -c"));
+        assert_eq!(strict_inline_eval("/usr/bin/python3.11 -c \"print(1)\"").as_deref(), Some("python -c"));
+        assert_eq!(strict_inline_eval("node -e 'console.log(1)'").as_deref(), Some("node -e"));
+        assert_eq!(strict_inline_eval("echo x && node --eval 'x'").as_deref(), Some("node -e"));
+        assert_eq!(strict_inline_eval("perl -E 'say 1'").as_deref(), Some("perl/ruby -e"));
+        assert_eq!(strict_inline_eval("php -r 'echo 1;'").as_deref(), Some("php -r"));
+        assert_eq!(strict_inline_eval("osascript -e 'tell app'").as_deref(), Some("osascript -e"));
+        // 脚本文件形式不算内联
+        assert!(strict_inline_eval("python3 script.py").is_none());
+        assert!(strict_inline_eval("node app.js").is_none());
+        assert!(strict_inline_eval("awk '{print $1}' f.txt").is_none());
+        assert!(strict_inline_eval("ls -la").is_none());
     }
 
     #[test]

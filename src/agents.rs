@@ -961,6 +961,16 @@ impl<'a> Agent<'a> {
                                     true
                                 };
                                 if allow {
+                                    if let Err(e) =
+                                        policy_recheck(self.cfg, &name, &call_args_s, approval_tag)
+                                    {
+                                        tracing::warn!("{e}");
+                                        msgs.push(Message::tool_result(
+                                            &tc.id,
+                                            format!("ERROR: 未执行该工具——{e}。请如实告知用户。"),
+                                        ));
+                                        continue;
+                                    }
                                     let t0 = std::time::Instant::now();
                                     let mut call_ok = false;
                                     let tc_row = tc_start(self.store, session, &tc.id, &name, &call_args_s, approval_tag);
@@ -1519,6 +1529,23 @@ impl<'a> Agent<'a> {
                     && serde_json::from_str::<serde_json::Value>(&tc.arguments)
                         .map(|a| a["background"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
+                if let Err(e) = policy_recheck(self.cfg, &tc.name, &tc.arguments, approval_tag) {
+                    tracing::warn!("{e}");
+                    crate::audit::approval(session, &tc.name, &tc.arguments, "denied", &e);
+                    crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, "denied");
+                    tc_finish(
+                        self.store,
+                        tc_start(self.store, session, &tc.id, &tc.name, &tc.arguments, "denied"),
+                        false,
+                        0,
+                        "审批二次校验未通过",
+                    );
+                    msgs.push(Message::tool_result(
+                        &tc.id,
+                        format!("ERROR: 未执行该工具——{e}。请如实告知用户。"),
+                    ));
+                    continue;
+                }
                 let call_t0 = std::time::Instant::now();
                 let mut call_ok = false;
                 let tc_row = tc_start(self.store, session, &tc.id, &tc.name, &tc.arguments, approval_tag);
@@ -1685,6 +1712,12 @@ impl<'a> Agent<'a> {
             }
         }
 
+        // 静默协议（学 OpenClaw NO_REPLY）：模型最终回复只有 NO_REPLY → 不发任何消息（仍记进历史）
+        if final_text.trim() == "NO_REPLY" {
+            tracing::info!(%session, "NO_REPLY：本轮静默，不发送消息");
+            self.store.add_message(session, "assistant", "NO_REPLY")?;
+            return Ok(String::new());
+        }
         if final_text.trim().is_empty() {
             // 防御：绝不把空字符串当 assistant 消息落库（曾因重启/中断留下空消息）
             final_text = "（本轮没有生成回复——可能刚才被重启或中断了，请重发一次。）".to_string();
@@ -1810,7 +1843,9 @@ impl<'a> Agent<'a> {
         if !plugin_used {
             let prompt = format!(
                 "把下面这段对话压缩成要点摘要：保留事实、结论、待办事项和关键数据；\
-                 不超过 400 字；只输出摘要正文。{extra}\n\n{transcript}"
+                 不超过 400 字；只输出摘要正文。{extra}\n\n\
+                 另外：若对话里有值得长期记住的事实/偏好/结论（以后会反复用到），在摘要正文之后另起一段，\
+                 以单独一行 `MEMORY:` 开头，每行一条 `- 内容`（每条 ≤80 字，最多 3 条）；没有就写 `MEMORY: 无`。\n\n{transcript}"
             );
             let msgs = vec![
                 Message::system(
@@ -1823,6 +1858,32 @@ impl<'a> Agent<'a> {
             text = r.content.unwrap_or_default();
         }
         if text.is_empty() {
+            tracing::warn!(%session, "摘要为空，跳过压缩");
+            return Ok(None);
+        }
+        // 压缩前记忆 flush（学 OpenClaw memory flush）：摘要器末尾的 `MEMORY:` 段剥出来写入记忆库
+        //（受预算/去重约束；群聊会话不写）。摘要正文不含这一段。
+        let (text, mem_items) = split_summary_memory(&text);
+        if !mem_items.is_empty() && memory_injected_for(session) {
+            let budget = self.mem_budget("memory");
+            let mut added = 0usize;
+            for it in mem_items {
+                let item: String = it.chars().take(120).collect();
+                if item.trim().is_empty() {
+                    continue;
+                }
+                let u = memory::used(self.store, "memory").unwrap_or(0);
+                if u + memory::cost(&item) > budget {
+                    tracing::info!(%session, "压缩前记忆 flush：记忆库已满，跳过剩余条目");
+                    break;
+                }
+                if matches!(memory::add_dedup(self.store, "memory", &item), Ok(true)) {
+                    added += 1;
+                }
+            }
+            tracing::info!(%session, "压缩前记忆 flush：写入 {added} 条记忆");
+        }
+        if text.trim().is_empty() {
             tracing::warn!(%session, "摘要为空，跳过压缩");
             return Ok(None);
         }
@@ -2162,7 +2223,8 @@ impl<'a> Agent<'a> {
              - 不要在工具里 sleep/轮询等待（会把整轮拖住）：等待类需求用 cron_manage（最小粒度 1 分钟、按分钟触发，做不到秒级）；用户要秒级延迟就直说做不到，别声称「已设定时」。\n\
              - 用户重复问同一问题（尤其连问两三次）：先怀疑上一条回复可能没送到，直接重发要点，不要嗔怪。\n\
              - 互不依赖的读/搜/查操作在同一次回复里一起发起（系统会并行执行），别一个个串行等。\n\
-             - 用用户说话的语言回复（用户用中文就中文、用英文就英文）。\n"
+             - 用用户说话的语言回复（用户用中文就中文、用英文就英文）。\n\
+             - 如果本轮确实无需回复（如群聊里只是旁听、消息与你无关），最终回复只输出 NO_REPLY 六个字符，系统不会发送任何消息（仍记进聊天记录）。\n"
         ));
         // 通道格式：QQ/本地是纯文本气泡，不渲染 markdown；企微渲染 markdown
         if !session.contains("wecom") {
@@ -2188,7 +2250,11 @@ impl<'a> Agent<'a> {
             p.push('\n');
         }
         // 双记忆库注入：memory=助手笔记/任务经验，user=用户画像/偏好；各自独立预算，带用量%提示
+        // 群聊会话不注入（隐私，见 memory_injected_for）
         for (which, title) in [("memory", "[记忆]"), ("user", "[用户画像]")] {
+            if !memory_injected_for(session) {
+                break;
+            }
             let budget = self.mem_budget(which);
             let mems = memory::with_budget(self.store, which, budget)?;
             if mems.is_empty() {
@@ -2579,6 +2645,21 @@ fn is_timeout_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("超时")
 }
 
+/// 审批放行后、工具启动前的二次校验（学 OpenClaw「启动前再查一次策略」）：
+/// 等待审批期间策略被改/收紧 → 拒绝。之前是用户 Explicit 点过「允许一次/始终」的（ask_once/ask_always），
+/// 只有硬性 Deny 才推翻（不重复问用户）。
+fn policy_recheck(cfg: &crate::config::Config, tool: &str, args_json: &str, prev_tag: &str) -> Result<(), String> {
+    match smart_approve(cfg, tool, args_json) {
+        Some(SmartDecision::Deny(r)) => Err(format!("审批二次校验：策略已变为拒绝（{r}）")),
+        Some(SmartDecision::Ask(r))
+            if prev_tag != "ask_once" && prev_tag != "ask_always" =>
+        {
+            Err(format!("审批二次校验：策略在审批期间收紧（{r}）"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 审批链（从最前开始）：① 沙箱语义档 + 内置 execpolicy（<data_dir>/execpolicy.rules，学 Codex）
 /// → ② hooks/approve/*（stdin={"tool","arguments"}，env TOOL_NAME；stdout JSON
 /// {"decision":"allow"|"deny"|"ask","reason":"..."}，首个有表态的钩子生效）
@@ -2587,14 +2668,24 @@ fn smart_approve(cfg: &crate::config::Config, tool: &str, args_json: &str) -> Op
     let mode = crate::sandbox::SandboxMode::parse(cfg.sandbox.as_deref().unwrap_or(""))
         .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
     // execpolicy 只作用于命令类工具（terminal / ssh_exec），其它工具不读规则
-    let policy = if tool == "terminal" || tool == "ssh_exec" {
+    let cmd: Option<String> = if tool == "terminal" || tool == "ssh_exec" {
         serde_json::from_str::<serde_json::Value>(args_json)
             .ok()
             .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
-            .and_then(|c| crate::execpolicy::evaluate_data_dir(&c))
     } else {
         None
     };
+    // strictInlineEval（学 OpenClaw）：解释器内联代码（python -c / node -e / ruby -e / perl -e /
+    // php -r / lua -e / osascript -e）一律要求单独确认——连 execpolicy allow 白名单也不能放行；
+    // danger-full-access（全权）档跳过。
+    if mode != crate::sandbox::SandboxMode::DangerFullAccess {
+        if let Some(k) = cmd.as_deref().and_then(crate::execpolicy::strict_inline_eval) {
+            return Some(SmartDecision::Ask(format!(
+                "strictInlineEval：内联代码（{k}）需要单独确认"
+            )));
+        }
+    }
+    let policy = cmd.as_deref().and_then(|c| crate::execpolicy::evaluate_data_dir(c));
     use crate::sandbox::Gate;
     if let Some(g) = crate::sandbox::gate(mode, tool, policy.as_ref()) {
         return Some(match g {
@@ -2660,6 +2751,55 @@ pub fn detect_systemd_unit(arguments: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 从摘要器输出里剥出 `MEMORY:` 段（单独一行以 MEMORY: 开头，随后若干 `- 内容` 行），
+/// 返回 (摘要正文, 记忆候选列表)。"无"/"none" 等占位视为空。学 OpenClaw 的 memory flush。
+pub(crate) fn split_summary_memory(text: &str) -> (String, Vec<String>) {
+    let mut body: Vec<&str> = Vec::new();
+    let mut items: Vec<String> = Vec::new();
+    let mut in_mem = false;
+    let is_none = |s: &str| {
+        matches!(
+            s.trim().trim_matches(|c| c == '（' || c == '）' || c == '(' || c == ')' || c == '。' || c == '.'),
+            "无" | "none" | "None" | "空" | "N/A"
+        )
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if !in_mem {
+            if let Some(rest) = t.strip_prefix("MEMORY:") {
+                in_mem = true;
+                let rest = rest.trim().trim_start_matches("- ").trim();
+                if !rest.is_empty() && !is_none(rest) {
+                    items.push(rest.to_string());
+                }
+                continue;
+            }
+            body.push(line);
+        } else if let Some(item) = t.strip_prefix("- ") {
+            if !is_none(item) {
+                items.push(item.trim().to_string());
+            }
+        } else if t.is_empty() {
+            in_mem = false;
+        } else {
+            in_mem = false;
+            body.push(line);
+        }
+    }
+    let items: Vec<String> = items
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .take(3)
+        .collect();
+    (body.join("\n").trim_end().to_string(), items)
+}
+
+/// 该会话是否注入记忆库/用户画像：群聊不注入（隐私——私人笔记、用户画像不该进群；
+/// 学 OpenClaw「MEMORY.md 只在主人私聊主会话注入」）
+pub fn memory_injected_for(session: &str) -> bool {
+    !session.contains(":group:")
 }
 
 /// 上下文保护：把「较早的工具输出（role=tool）」压成开头 head_chars 字 + 说明；
@@ -3635,6 +3775,30 @@ mod tests {
             .map(|i| crate::model::Message::tool_result(&format!("c{i}"), "short".to_string()))
             .collect();
         assert_eq!(trim_old_tool_outputs(&mut small, 1, 400), 0);
+    }
+
+    #[test]
+    fn summary_memory_split_and_group_isolation() {
+        // 正常 MEMORY 段被剥出
+        let (body, items) = split_summary_memory("摘要正文第一行\n第二行\n\nMEMORY:\n- 事实A\n- 事实B  \n");
+        assert!(body.contains("摘要正文第一行") && !body.contains("MEMORY"));
+        assert_eq!(items, vec!["事实A".to_string(), "事实B".to_string()]);
+        // MEMORY: 无 → 空
+        let (body, items) = split_summary_memory("摘要\nMEMORY: 无\n");
+        assert!(body.contains("摘要"));
+        assert!(items.is_empty());
+        // 没有 MEMORY → 原文不动
+        let (body, items) = split_summary_memory("只有摘要");
+        assert_eq!(body, "只有摘要");
+        assert!(items.is_empty());
+        // 超过 3 条只取 3
+        let (_, items) = split_summary_memory("s\nMEMORY:\n- a\n- b\n- c\n- d\n");
+        assert_eq!(items.len(), 3);
+        // 群聊不注入记忆
+        assert!(memory_injected_for("local"));
+        assert!(memory_injected_for("qq:c2c:ABC"));
+        assert!(!memory_injected_for("qq:group:12345"));
+        assert!(!memory_injected_for("wecom:group:chatid"));
     }
 
     #[test]
