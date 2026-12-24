@@ -746,7 +746,7 @@ impl<'a> Agent<'a> {
                         let dur = t0.elapsed().as_millis() as u64;
                         tc_finish(self.store, row, ok, dur, &o);
                         crate::audit::tool_call(&sess, &name, &args, ok, dur, "none");
-                        let out = cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
+                        let out = cap_tool_output(&sess, apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
                         (id, name, ok, out)
                     }
                 });
@@ -1388,7 +1388,7 @@ impl<'a> Agent<'a> {
                                             unknown_outcome.remove(&replay_key);
                                             tools_ok.insert(name.clone());
                                             call_ok = true;
-                                            cap_tool_output(apply_after_tool_hook(&name, s))
+                                            cap_tool_output(session, apply_after_tool_hook(&name, s))
                                         }
                                         Err(e) => {
                                             if is_timeout_error(&e) {
@@ -1983,7 +1983,7 @@ impl<'a> Agent<'a> {
                     call_dur,
                     approval_tag,
                 );
-                let out = cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
+                let out = cap_tool_output(session, apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
                 if bg_launched {
                     let log = out.lines().find_map(|l| {
                         l.trim().strip_prefix("日志文件: ").map(|s| s.trim().to_string())
@@ -2582,7 +2582,7 @@ impl<'a> Agent<'a> {
                                 Ok(s) => s,
                                 Err(e) => format!("ERROR: {e}"),
                             };
-                            cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, o)))
+                            cap_tool_output("subagent", apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, o)))
                         }
                     }
                 };
@@ -3384,48 +3384,148 @@ pub fn trim_old_tool_outputs(
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 
 /// 截断过长的工具输出（保留开头，附加说明）
-pub fn cap_tool_output(out: String) -> String {
+pub fn cap_tool_output(session: &str, out: String) -> String {
     let total = out.chars().count();
     if total <= MAX_TOOL_OUTPUT_CHARS {
         return out;
     }
+    // 头尾保留（学 dsh spill-policy）：中间省略、两端各留一半——末尾常是报错/结论，比只留开头有用
     let keep = MAX_TOOL_OUTPUT_CHARS - 400;
-    let head: String = out.chars().take(keep).collect();
-    // 学 goose large_response_handler：超长输出不像以前那样直接丢尾部——全文落盘，
-    // 消息里留开头 + 文件路径，模型可用 read_file / search_files 续读剩余部分
-    if let Some(path) = spill_tool_output(&out) {
+    let head_n = keep / 2;
+    let tail_n = keep - head_n;
+    let (head, tail) = head_tail_split(&out, total, head_n, tail_n);
+    let omitted = total - keep;
+    // 学 goose large_response_handler：全文落盘，消息里留头尾 + 文件路径，模型可 read_file / search_files 续读
+    if let Some(path) = spill_tool_output(session, &out) {
         return format!(
-            "{head}\n…（输出过长：共 {total} 字符，只保留前 {keep} 字符。完整输出已写入 {path}，可用 read_file 查看剩余部分，或 search_files 检索）"
+            "{head}\n…（输出过长：共 {total} 字符，中间省略 {omitted} 字符。完整输出已写入 {path}，可用 read_file 查看，或 search_files 检索）\n{tail}"
         );
     }
-    format!("{head}\n…（输出过长已截断：共 {total} 字符，只保留前 {keep} 字符；请用更精确的命令/查询缩小范围）")
+    format!(
+        "{head}\n…（输出过长已截断：共 {total} 字符，中间省略 {omitted} 字符；请用更精确的命令/查询缩小范围）\n{tail}"
+    )
 }
 
-/// 把超长工具输出全文写到 <data_dir>/tool_outputs/，顺手清理 7 天前的旧文件
-fn spill_tool_output(full: &str) -> Option<String> {
+/// 按字符切头尾（按 Unicode 标量切，不撕裂 UTF-8）
+fn head_tail_split(s: &str, total: usize, head_n: usize, tail_n: usize) -> (String, String) {
+    let head: String = s.chars().take(head_n).collect();
+    let skip = total.saturating_sub(tail_n);
+    let tail: String = s.chars().skip(skip).collect();
+    (head, tail)
+}
+
+/// 会话 → 目录名用的短哈希（FNV-1a 64 → 12 hex；不把 openid 之类原串暴露在文件名里）
+fn session_slug(session: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in session.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let hex = format!("{h:016x}");
+    hex[..12].to_string()
+}
+
+fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn write_new_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true); // O_EXCL：防预置符号链接重定向
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    f.write_all(data.as_bytes())?;
+    f.flush().ok();
+    Ok(())
+}
+
+/// 把超长工具输出全文写到 <data_dir>/tool_outputs/session-<slug>/（0700 目录、0600 独占写）；30 天清理（进程内一次）
+fn spill_tool_output(session: &str, full: &str) -> Option<String> {
+    let base = crate::config::data_dir().join("tool_outputs");
+    spill_tool_output_in(&base, session, full)
+}
+
+fn spill_tool_output_in(base: &std::path::Path, session: &str, full: &str) -> Option<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = crate::config::data_dir().join("tool_outputs");
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = base.join(format!("session-{}", session_slug(session)));
+    mkdir_private(&dir).ok()?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_millis();
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("tool-{ts}-{}-{seq}.txt", std::process::id()));
-    std::fs::write(&path, full).ok()?;
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
-        for e in rd.flatten() {
-            if let Ok(m) = e.metadata() {
-                if let Ok(t) = m.modified() {
-                    if t < cutoff {
-                        let _ = std::fs::remove_file(e.path());
-                    }
+    write_new_private(&path, full).ok()?;
+    spill_cleanup_once(base);
+    Some(path.display().to_string())
+}
+
+/// 启动后第一次 spill 时做一次清理（学 dsh spill-local：不跟随符号链接、只删空目录）
+fn spill_cleanup_once(base: &std::path::Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    spill_cleanup_in(base, 30);
+}
+
+fn spill_cleanup_in(base: &std::path::Path, days: u64) {
+    let Ok(rd) = std::fs::read_dir(base) else { return };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue; // 绝不跟随/删除符号链接
+        }
+        let p = e.path();
+        if ft.is_dir() {
+            let Ok(rd2) = std::fs::read_dir(&p) else { continue };
+            let mut left = 0;
+            for e2 in rd2.flatten() {
+                let Ok(ft2) = e2.file_type() else { continue };
+                if ft2.is_symlink() || !ft2.is_file() {
+                    continue;
                 }
+                let old = e2
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t < cutoff)
+                    .unwrap_or(false);
+                if old {
+                    let _ = std::fs::remove_file(e2.path());
+                } else {
+                    left += 1;
+                }
+            }
+            if left == 0 {
+                let _ = std::fs::remove_dir(&p); // 只删空目录
+            }
+        } else if ft.is_file() {
+            // 旧版平铺文件（tool-*.txt）：一并按 30 天清
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if old {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }
-    Some(path.display().to_string())
 }
 
 fn apply_after_tool_hook(tool: &str, out: String) -> String {
@@ -4218,6 +4318,48 @@ mod tests {
         let bad = apply_verify("body".into(), Some("echo oops >&2; exit 3")).await;
         assert!(bad.contains("[verify] ⚠️ 校验命令失败（退出码 3）"), "{bad}");
         assert!(bad.contains("oops"), "{bad}");
+    }
+
+    #[test]
+    fn spill_head_tail_and_cleanup() {
+        // 头尾切分：总 40 字、头 5 尾 5
+        let s40: String = (0..40).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let (h, t) = head_tail_split(&s40, 40, 5, 5);
+        assert_eq!(h, "abcde");
+        assert_eq!(t, "jklmn"); // 40-5=35 → 字符 35..40 (a+35%26=j)
+        assert_eq!(h.chars().count() + t.chars().count(), 10);
+        // spill 落盘：session 子目录 + 内容完整 + 两次不重名
+        let base = std::env::temp_dir().join(format!("lyzbot_spill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p1 = spill_tool_output_in(&base, "qq:c2c:USER123", "全文-FULL-TEXT").unwrap();
+        let p2 = spill_tool_output_in(&base, "qq:c2c:USER123", "全文-FULL-TEXT").unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.contains("session-"), "{p1}");
+        assert!(!p1.contains("USER123"), "会话原串不进路径: {p1}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "全文-FULL-TEXT");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600, "文件应 0600");
+            let dm = std::fs::metadata(std::path::Path::new(&p1).parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dm, 0o700, "目录应 0700");
+        }
+        // 清理：days=0 → cutoff=now → 文件被删、空 session 目录被删；符号链接不跟随
+        #[cfg(unix)]
+        {
+            let link = base.join("evil-link");
+            let _ = std::os::unix::fs::symlink(&p1, &link);
+        }
+        spill_cleanup_in(&base, 0);
+        assert!(!std::path::Path::new(&p1).exists());
+        assert!(!std::path::Path::new(&p1).parent().unwrap().exists(), "空 session 目录应被删");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

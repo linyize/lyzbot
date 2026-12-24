@@ -3448,9 +3448,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // cap_tool_output：超长不再丢尾部——全文落盘 + 留路径（学 goose large_response_handler）
         let small = "abc".to_string();
-        assert_eq!(crate::agents::cap_tool_output(small.clone()), small);
+        assert_eq!(crate::agents::cap_tool_output("test:captest", small.clone()), small);
         let big: String = "x".repeat(40_000);
-        let capped = crate::agents::cap_tool_output(big);
+        let capped = crate::agents::cap_tool_output("test:captest", big);
         assert!(capped.chars().count() < 31_000);
         assert!(capped.contains("完整输出已写入"), "应给出落盘路径提示: {capped}");
         // 从提示里取出文件路径，确认全文在盘上、内容完整
