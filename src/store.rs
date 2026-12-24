@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// 当前 schema 版本（写进 SQLite PRAGMA user_version；doctor 用来判定库是否落后/超前）
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -75,6 +75,21 @@ impl Store {
                 log        TEXT NOT NULL,
                 rc         TEXT NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                session        TEXT NOT NULL,
+                call_id        TEXT NOT NULL DEFAULT '',
+                tool           TEXT NOT NULL,
+                args_hash      TEXT NOT NULL DEFAULT '',
+                args_preview   TEXT NOT NULL DEFAULT '',
+                approval       TEXT NOT NULL DEFAULT 'none',
+                state          TEXT NOT NULL DEFAULT 'running',  -- running|done|failed|interrupted
+                ok             INTEGER NOT NULL DEFAULT 0,
+                dur_ms         INTEGER NOT NULL DEFAULT 0,
+                result_preview TEXT NOT NULL DEFAULT '',
+                created_at     INTEGER NOT NULL,
+                updated_at     INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS subagents (
                 id         TEXT PRIMARY KEY,
@@ -777,6 +792,72 @@ impl Store {
         let c = self.conn.lock().unwrap();
         Ok(c.execute("DELETE FROM subagents WHERE id = ?1", rusqlite::params![id])? > 0)
     }
+
+    // ---------- 工具调用持久记录（durable call record，抄 opencode：先 running 再落终态）----------
+
+    /// 工具调用开始：插一行 state=running，返回 row id
+    pub fn tool_call_start(
+        &self,
+        session: &str,
+        call_id: &str,
+        tool: &str,
+        args_hash: &str,
+        args_preview: &str,
+        approval: &str,
+    ) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        let t = now();
+        c.execute(
+            "INSERT INTO tool_calls(session, call_id, tool, args_hash, args_preview, approval, state, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,'running',?7,?7)",
+            rusqlite::params![session, call_id, tool, args_hash, args_preview, approval, t],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// 工具调用结束：落终态（ok → done / 否则 failed）+ 时长 + 结果预览
+    pub fn tool_call_finish(&self, id: i64, ok: bool, dur_ms: u64, result_preview: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE tool_calls SET state=?2, ok=?3, dur_ms=?4, result_preview=?5, updated_at=?6 WHERE id=?1",
+            rusqlite::params![id, if ok { "done" } else { "failed" }, ok as i64, dur_ms as i64, result_preview, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 把该 session 遗留的 running（中断/崩溃的在途调用）标成 interrupted，返回 (tool, args_preview)
+    pub fn tool_call_interrupt_running(&self, session: &str) -> Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, tool, args_preview FROM tool_calls WHERE session=?1 AND state='running'",
+        )?;
+        let rows: Vec<(i64, String, String)> = st
+            .query_map(rusqlite::params![session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        for (id, _, _) in &rows {
+            c.execute(
+                "UPDATE tool_calls SET state='interrupted', updated_at=?2 WHERE id=?1",
+                rusqlite::params![id, now()],
+            )?;
+        }
+        Ok(rows.into_iter().map(|(_, t, p)| (t, p)).collect())
+    }
+
+    /// 查该 session 最近的工具调用记录（id, tool, state, ok, approval, args_preview, dur_ms）
+    pub fn tool_calls_recent(&self, session: &str, limit: usize) -> Result<Vec<(String, String, bool, String, String, u64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT tool, state, ok, approval, args_preview, dur_ms FROM tool_calls
+             WHERE session=?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(rusqlite::params![session, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? as u64))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 /// 持久化的子代理登记行
@@ -841,6 +922,34 @@ mod tests {
         }
         let st2 = Store::open(&p).unwrap();
         assert_eq!(st2.user_version().unwrap(), SCHEMA_VERSION);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn tool_calls_durable_lifecycle() {
+        let (st, p) = tmp_store("tc");
+        let id1 = st.tool_call_start("s1", "c1", "terminal", "h1", "{\"command\":\"ls\"}", "none").unwrap();
+        st.tool_call_finish(id1, true, 12, "file1\nfile2").unwrap();
+        // 第二次调用开始后没结束（模拟崩溃/中断）
+        let id2 = st.tool_call_start("s1", "c2", "terminal", "h2", "{\"command\":\"rm x\"}", "ask_once").unwrap();
+        // 另一个会话不受影响
+        let id3 = st.tool_call_start("s2", "c3", "web_fetch", "h3", "{}", "none").unwrap();
+        let interrupted = st.tool_call_interrupt_running("s1").unwrap();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].0, "terminal");
+        // 再次调用不重复返回
+        assert!(st.tool_call_interrupt_running("s1").unwrap().is_empty());
+        // 记录查询：s1 两条，最新是 interrupted
+        let rows = st.tool_calls_recent("s1", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "interrupted");
+        assert_eq!(rows[0].2, false);
+        assert_eq!(rows[1].1, "done");
+        assert_eq!(rows[1].2, true);
+        assert_eq!(rows[1].5, 12);
+        // s2 的那条仍是 running（会话隔离）
+        assert!(st.tool_call_interrupt_running("s2").unwrap().len() == 1);
+        let _ = id2; let _ = id3;
         let _ = std::fs::remove_file(&p);
     }
 

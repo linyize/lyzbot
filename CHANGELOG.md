@@ -29,6 +29,14 @@
 - **统一审计流 `~/.lyzbot/audit.jsonl`**（`src/audit.rs`，抄 NOCA 的元数据式 audit）：每次工具调用记 `{ts,kind:"tool_call",session,tool,args_hash,args_preview,ok,dur_ms,approval}`；`args_preview` 截 160 字 + ≥16 位连续 token 字符掩 `***`；工具输出正文不落盘；>8MB 轮转到 `audit.jsonl.1`；`approval` 取值 none/allowlist/hook_allow/ask_once/ask_always/denied/timeout/nochannel；审批决策事件（hook_deny/allow_always/deny）另记 `kind:"approval"`；`test:` 前缀会话（单测）不写真实审计
 - e2e `tests/verify_evidence_claim.sh` 扩到 4 段对话（新增 skill Verification 打回 + audit.jsonl 断言）；单测 111→114（audit 2 个 + skills 1 个）
 
+### Added
+- **工具调用持久记录 `tool_calls` 表**（抄 opencode durable call record）：先插 `state=running` 行（call_id/tool/args_hash/args_preview/approval）→ 结束落终态（done/failed + ok/dur_ms/result_preview 截 300 字）；审批被拒的调用也记一行 failed；schema 版本 2→3
+- **中断 ≠ 工具失败**：`/stop`/崩溃遗留的 `running` 行在下轮 run 开头标 `interrupted`，并把「上一轮被中断，以下工具调用状态未知（可能已生效）…先核实再重试」注入模型上下文
+- **子代理 `delegate_task action=continue`**：按 id 续跑已结束的子代理（带原目标 + 上轮结果节选 + 新指令）；阻塞/后台两种；所有会话都登记 subagents 行（通道会话照旧回灌后删行，非通道会话保留供 continue）
+- **工具协议版本闸**：工具 JSON 可写 `"protocol": 1`（省略=1），≠ `TOOL_PROTOCOL` 的工具 discover 时跳过并告警
+- **`AGENTS.md`**：贡献者铁律（不变量表：工具协议/sqlite schema/技能遥测/调用记录/证据校验/审批；测试必须离线；CHANGELOG 与部署约定）
+- e2e `tests/verify_durable_calls.sh`（落盘行 + audit、中断注入、continue 端到端）；单测 115→117（store tool_calls 生命周期、tools 协议闸）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

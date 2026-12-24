@@ -108,6 +108,23 @@ impl<'a> Agent<'a> {
             }
         }
 
+        // opencode 式「中断 ≠ 失败」：上一轮被 /stop 或崩溃时在途的工具调用（state=running）标成 interrupted，
+        // 并在上下文里明确告诉模型「状态未知」——不当失败，也不当成功
+        let interrupted = self.store.tool_call_interrupt_running(session).unwrap_or_default();
+        if !interrupted.is_empty() {
+            let lines: Vec<String> = interrupted
+                .iter()
+                .map(|(tool, prev)| format!("- {tool} {}", prev.chars().take(120).collect::<String>()))
+                .collect();
+            tracing::warn!(%session, n = interrupted.len(), "上一轮遗留未结束的工具调用，已标 interrupted");
+            msgs.push(Message::text(
+                "user",
+                &format!(
+                    "（系统提示：上一轮会话被中断或崩溃，以下工具调用没有收到结果、状态未知（可能已生效、也可能没有）：\n{}\n不要当它们失败而重复执行；如需重试相同调用，先用只读方式核实状态，再谨慎决定。）",
+                    lines.join("\n")
+                ),
+            ));
+        }
         let mut schemas = self.tools.schemas();
         // 服务端已下发 deepseek_web_search / deepseek_read_url 时，本地 web_search 与其同源
         // （web_search.py 调的也是 DeepSeek /v1/tools/search），不再重复下发，避免模型面对两套搜索工具混淆；
@@ -301,11 +318,14 @@ impl<'a> Agent<'a> {
                     let sess = sess.clone();
                     async move {
                         let t0 = std::time::Instant::now();
+                        let row = tc_start(self.store, &sess, &id, &name, &args, "none");
                         let (ok, o) = match self.tools.call(&id, &name, &args).await {
                             Ok(s) => (true, s),
                             Err(e) => (false, format!("ERROR: {e}")),
                         };
-                        crate::audit::tool_call(&sess, &name, &args, ok, t0.elapsed().as_millis() as u64, "none");
+                        let dur = t0.elapsed().as_millis() as u64;
+                        tc_finish(self.store, row, ok, dur, &o);
+                        crate::audit::tool_call(&sess, &name, &args, ok, dur, "none");
                         let out = cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
                         (id, name, ok, out)
                     }
@@ -513,6 +533,68 @@ impl<'a> Agent<'a> {
                                 let n = crate::subagents::stop(session, id.as_deref());
                                 format!("已停止 {n} 个子代理")
                             }
+                            "continue" => {
+                                // opencode 式：对已结束的子代理按 id 续跑（带原目标与上一轮结果）
+                                let id = args["id"].as_str().unwrap_or("").trim().to_string();
+                                let message = args["message"].as_str().unwrap_or("").trim().to_string();
+                                if id.is_empty() || message.is_empty() {
+                                    "ERROR: continue 需要 id 和 message".to_string()
+                                } else {
+                                    match self
+                                        .store
+                                        .sub_rows_prefix(session)
+                                        .ok()
+                                        .and_then(|rows| rows.into_iter().find(|r| r.id == id))
+                                    {
+                                        None => format!(
+                                            "ERROR: 没有子代理 {id} 的记录（只能续跑本会话已登记且已结束的子代理；action=list 查看）"
+                                        ),
+                                        Some(row) if row.state == "running" => format!(
+                                            "ERROR: 子代理 {id} 还在运行——用 action=steer 纠偏，或 action=stop 停掉后再 continue"
+                                        ),
+                                        Some(row) => {
+                                            let prev: String = row.result.chars().take(2000).collect();
+                                            let ctx = format!(
+                                                "续跑子代理 {id}（上轮 state={}）。\n原目标：{}\n上一轮结果（节选）：{}\n继续指令：{}",
+                                                row.state, row.goal, prev, message
+                                            );
+                                            let schema = serde_json::from_str::<serde_json::Value>(&row.schema)
+                                                .ok()
+                                                .filter(|v| v.is_object());
+                                            let background = args["background"].as_bool().unwrap_or(false);
+                                            let new_id = crate::subagents::register(session, &message);
+                                            let schema_s = schema.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                                            let channel_session = session.starts_with("qq:")
+                                                || session.starts_with("wecom:")
+                                                || session.starts_with("weixin:");
+                                            if channel_session {
+                                                let _ = self.store.sub_add(&new_id, session, &message, &ctx, &schema_s);
+                                            }
+                                            let h = spawn_subagent_task(
+                                                self.cfg.clone(),
+                                                new_id.clone(),
+                                                message.clone(),
+                                                ctx,
+                                                schema,
+                                            );
+                                            crate::subagents::set_abort(&new_id, h.abort_handle());
+                                            if background {
+                                                format!("已续跑子代理 {new_id}（承接 {id}），完成后结果会自动注入本会话")
+                                            } else {
+                                                // 阻塞等结果：等任务结束再 take_one（take_one 会无条件移除条目，不能对 running 调）
+                                                while !h.is_finished() {
+                                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                                }
+                                                let done_out = match crate::subagents::take_one(&new_id) {
+                                                    Some((_g, txt)) => txt,
+                                                    None => "（结果未取到）".to_string(),
+                                                };
+                                                format!("续跑 {new_id}（承接 {id}）结果：\n{}", done_out.chars().take(4000).collect::<String>())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             _ => {
                                 let tasks: Vec<SubTask> = args["tasks"]
                                     .as_array()
@@ -549,26 +631,26 @@ impl<'a> Agent<'a> {
                                     // 每个子任务起一个独立 tokio 任务（自带独立 Store/工具表），登记进子代理注册表
                                     // 通道会话（qq:/wecom:/weixin:）额外写 subagents 持久化行：重启后可续跑 / 补送结果
                                     let background = args["background"].as_bool().unwrap_or(false);
-                                    let channel_session = session.starts_with("qq:")
-                                        || session.starts_with("wecom:")
-                                        || session.starts_with("weixin:");
                                     let mut handles: Vec<(String, SubTask, tokio::task::JoinHandle<()>)> =
                                         Vec::new();
                                     for t in tasks.into_iter() {
                                         let id = crate::subagents::register(session, &t.goal);
-                                        if channel_session {
+                                        // 所有会话都登记（channel 会话重启可恢复；其他会话 delegate_task action=continue 可续跑）
+                                        {
                                             let schema_s = t
                                                 .output_schema
                                                 .as_ref()
                                                 .map(|v| v.to_string())
                                                 .unwrap_or_default();
-                                            let _ = self.store.sub_add(
+                                            if let Err(e) = self.store.sub_add(
                                                 &id,
                                                 session,
                                                 &t.goal,
                                                 &t.context,
                                                 &schema_s,
-                                            );
+                                            ) {
+                                                tracing::warn!("子代理登记失败 {id}: {e}");
+                                            }
                                         }
                                         let h = spawn_subagent_task(
                                             self.cfg.clone(),
@@ -638,8 +720,14 @@ impl<'a> Agent<'a> {
                                                     "### 子任务「{head}」结果\n（结果未取到）"
                                                 )),
                                             }
-                                            // 结果已回灌给父模型 → 删持久化行（防止重启后重复补送）
-                                            let _ = self.store.sub_remove(id);
+                                            // 通道会话：结果已回灌给父模型 → 删持久化行（防止重启后重复补送）；
+                                            // 非通道会话（local/cron/test）：保留登记行，供 delegate_task action=continue 续跑
+                                            let channelish = session.starts_with("qq:")
+                                                || session.starts_with("wecom:")
+                                                || session.starts_with("weixin:");
+                                            if channelish {
+                                                let _ = self.store.sub_remove(id);
+                                            }
                                         }
                                         let mut joined = parts.join("\n\n");
                                         joined.push_str(&forwarded);
@@ -821,6 +909,7 @@ impl<'a> Agent<'a> {
                                 if allow {
                                     let t0 = std::time::Instant::now();
                                     let mut call_ok = false;
+                                    let tc_row = tc_start(self.store, session, &tc.id, &name, &call_args_s, approval_tag);
                                     let out = match self.tools.call(&tc.id, &name, &call_args_s).await {
                                         Ok(s) => {
                                             // 重放成功 → 该调用不再是「未知」
@@ -836,17 +925,26 @@ impl<'a> Agent<'a> {
                                             format!("ERROR: {e}")
                                         }
                                     };
+                                    let dur = t0.elapsed().as_millis() as u64;
+                                    tc_finish(self.store, tc_row, call_ok, dur, &out);
                                     crate::audit::tool_call(
                                         session,
                                         &name,
                                         &call_args_s,
                                         call_ok,
-                                        t0.elapsed().as_millis() as u64,
+                                        dur,
                                         approval_tag,
                                     );
                                     out
                                 } else {
                                     crate::audit::tool_call(session, &name, &call_args_s, false, 0, approval_tag);
+                                    tc_finish(
+                                        self.store,
+                                        tc_start(self.store, session, &tc.id, &name, &call_args_s, approval_tag),
+                                        false,
+                                        0,
+                                        "审批未通过",
+                                    );
                                     format!(
                                         "ERROR: 工具未执行（审批未通过：{deny_reason}）。请把原因如实告知用户。"
                                     )
@@ -1261,6 +1359,13 @@ impl<'a> Agent<'a> {
                             tracing::info!("smart approval 拒绝 {}：{}", tc.name, r);
                             crate::audit::approval(session, &tc.name, &tc.arguments, "hook_deny", &r);
                             crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, "denied");
+                            tc_finish(
+                                self.store,
+                                tc_start(self.store, session, &tc.id, &tc.name, &tc.arguments, "denied"),
+                                false,
+                                0,
+                                "审批未通过（hook 拒绝）",
+                            );
                             msgs.push(Message::tool_result(
                                 &tc.id,
                                 format!("ERROR: 审批规则拒绝执行 {}：{}", tc.name, r),
@@ -1330,6 +1435,13 @@ impl<'a> Agent<'a> {
                             };
                             crate::audit::approval(session, &tc.name, &tc.arguments, tag, other.reason_cn());
                             crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, tag);
+                            tc_finish(
+                                self.store,
+                                tc_start(self.store, session, &tc.id, &tc.name, &tc.arguments, tag),
+                                false,
+                                0,
+                                "审批未通过",
+                            );
                             msgs.push(Message::tool_result(
                                 &tc.id,
                                 format!(
@@ -1355,6 +1467,7 @@ impl<'a> Agent<'a> {
                         .unwrap_or(false);
                 let call_t0 = std::time::Instant::now();
                 let mut call_ok = false;
+                let tc_row = tc_start(self.store, session, &tc.id, &tc.name, &tc.arguments, approval_tag);
                 let out = match self.tools.call(&tc.id, &tc.name, &tc.arguments).await {
                     Ok(s) => {
                         // 重放成功 → 该调用不再是「未知」
@@ -1371,12 +1484,14 @@ impl<'a> Agent<'a> {
                         format!("ERROR: {e}")
                     }
                 };
+                let call_dur = call_t0.elapsed().as_millis() as u64;
+                tc_finish(self.store, tc_row, call_ok, call_dur, &out);
                 crate::audit::tool_call(
                     session,
                     &tc.name,
                     &tc.arguments,
                     call_ok,
-                    call_t0.elapsed().as_millis() as u64,
+                    call_dur,
                     approval_tag,
                 );
                 let out = cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
@@ -2251,6 +2366,28 @@ fn canonical_args(args_json: &str) -> String {
         .unwrap_or_else(|_| args_json.trim().to_string())
 }
 
+/// 工具调用持久记录（opencode 式 durable call record）：开始先落 running 行
+fn tc_start(store: &Store, session: &str, call_id: &str, tool: &str, args: &str, approval: &str) -> Option<i64> {
+    store
+        .tool_call_start(
+            session,
+            call_id,
+            tool,
+            &crate::audit::args_hash(args),
+            &crate::audit::redact_preview(args, 160),
+            approval,
+        )
+        .ok()
+}
+
+/// 工具调用结束：落终态（done/failed）+ 时长 + 结果预览（截 300 字）
+fn tc_finish(store: &Store, row: Option<i64>, ok: bool, dur_ms: u64, result: &str) {
+    if let Some(id) = row {
+        let prev: String = result.chars().take(300).collect();
+        let _ = store.tool_call_finish(id, ok, dur_ms, &prev);
+    }
+}
+
 /// 「同一次调用」的重放键：工具名 + 规范化参数
 fn replay_key_for(name: &str, args_json: &str) -> String {
     format!("{name}\u{1}{}", canonical_args(args_json))
@@ -2863,7 +3000,7 @@ pub fn builtin_delegate_schema() -> serde_json::Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["run", "list", "steer", "stop"], "description": "动作，默认 run" },
+                    "action": { "type": "string", "enum": ["run", "list", "steer", "stop", "continue"], "description": "动作，默认 run；continue=对已结束的子代理按 id 续跑（带原目标与上轮结果再发新指令）" },
                     "tasks": {
                         "type": "array",
                         "description": "action=run 时必填：子任务列表（1-10 个，并行执行，每个自包含）",
@@ -2877,9 +3014,9 @@ pub fn builtin_delegate_schema() -> serde_json::Value {
                             "required": ["goal"]
                         }
                     },
-                    "id": { "type": "string", "description": "action=steer/stop 用：子代理 id（如 sub-1）；stop 可省略=停全部" },
-                    "message": { "type": "string", "description": "action=steer 用：给子代理的补充指令" },
-                    "background": { "type": "boolean", "description": "action=run 时：true=后台执行立即返回 id；默认 false 阻塞等结果" }
+                    "id": { "type": "string", "description": "action=steer/stop/continue 用：子代理 id（如 sub-1）；stop 可省略=停全部" },
+                    "message": { "type": "string", "description": "action=steer/continue 用：给子代理的补充指令 / 续跑的新指令" },
+                    "background": { "type": "boolean", "description": "action=run/continue 时：true=后台执行立即返回 id；默认 false 阻塞等结果" }
                 },
                 "required": []
             }

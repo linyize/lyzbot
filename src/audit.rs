@@ -160,6 +160,20 @@ mod tests {
     }
 
     #[test]
+    fn rotation_at_8mb() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_audit_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit.jsonl");
+        std::fs::write(&p, "x".repeat(8 * 1024 * 1024 + 10)).unwrap();
+        log_to(&dir, "tool_call", "s", json!({"tool":"t"}));
+        assert!(dir.join("audit.jsonl.1").is_file(), "超过 8MB 应轮转到 .1");
+        let lines: Vec<String> = std::fs::read_to_string(&p).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 1, "轮转后新文件只应有新写入的 1 行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn log_to_appends_json_lines() {
         let dir = std::env::temp_dir().join(format!("lyzbot_audit_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

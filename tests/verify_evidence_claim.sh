@@ -11,7 +11,7 @@ $B init >/dev/null 2>&1
 cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
 cat > $T/scen.json <<'EOF'
 [
-  {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"a1"},
+  {"tool":"terminal","arguments":{"command":"echo ev_snippet_123 TOKENabcdefghijklmnop1234"},"id":"a1"},
   {"text":"已完成统计。\n<evidence>\n- 需求：确认输出 | 证据：\"ev_snippet_123\"\n- 需求：跑过终端 | 证据：tool:terminal\n</evidence>"},
   {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"b1"},
   {"text":"已修复。\n<evidence>\n- 需求：修复 | 证据：file:/no/such/file_zzz\n</evidence>"},
@@ -22,6 +22,10 @@ cat > $T/scen.json <<'EOF'
   {"tool":"skill_view","arguments":{"name":"demo"},"id":"e1"},
   {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"e2"},
   {"text":"搞定了"},
+  {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"},
+  {"tool":"skill_view","arguments":{"name":"demo"},"id":"f1"},
+  {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"f2"},
+  {"text":"搞定了。\n<evidence>\n- 需求：确认 | 证据：file:/no/such/file_zzz\n</evidence>"},
   {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"}
 ]
 EOF
@@ -48,6 +52,7 @@ $B chat "统计一下" > $T/out1.txt 2>&1
 $B chat "修一下" > $T/out2.txt 2>&1
 $B chat "确认一下" > $T/out3.txt 2>&1
 $B chat "验证技能" > $T/out4.txt 2>&1
+$B chat "验证技能2" > $T/out5.txt 2>&1
 python3 - "$T" <<'PY'
 import json, sys, os
 T = sys.argv[1]
@@ -104,5 +109,19 @@ tc = [x for x in lines if x.get("kind") == "tool_call" and x.get("tool") == "ter
 okaudit = any(x.get("ok") is True and x.get("approval") == "none" and "args_hash" in x and "args_preview" in x for x in tc)
 print(f"✅ audit.jsonl: {len(lines)} 行，tool_call 元数据齐全（hash/preview/ok/approval）" if okaudit else f"❌ audit 异常: {lines[:2]}")
 ok &= okaudit
+# ---- chat5: skill Verification + 证据不成立 → 打回同时含验证要求和失败原因 ----
+hint2 = any("验证要求" in last_user(i) and "文件不存在" in last_user(i) for i in range(len(recs)))
+print("✅ chat5 证据不成立打回同时带 skill 验证要求 + 失败原因" if hint2 else "❌ chat5 缺验证要求或失败原因")
+ok &= hint2
+o5 = out("out5.txt")
+c5 = "已确认" in o5 and "<evidence>" not in o5
+print("✅ chat5 修正后交付" if c5 else f"❌ chat5: {o5[:300]}")
+ok &= c5
+
+# ---- 审计流脱敏：长 token 被 *** 掩掉 ----
+masked = any(x.get("kind") == "tool_call" and "***" in str(x.get("args_preview")) for x in lines)
+leaked = any("TOKENabcdefghijklmnop1234" in str(x.get("args_preview")) for x in lines)
+print("✅ audit 长 token 掩码 ***，未泄露原文" if masked and not leaked else f"❌ audit 脱敏异常 masked={masked} leaked={leaked}")
+ok &= masked and not leaked
 raise SystemExit(0 if ok else 1)
 PY

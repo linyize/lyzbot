@@ -16,6 +16,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// 调用协议（子进程 JSONL）：
 ///   stdin  ← {"id":"<call_id>","args":{...}}\n
 ///   stdout → 若干行 {"type":"progress","text":"..."}，最后一行 {"type":"result","ok":true,"text":"..."}
+///
+/// 协议版本：工具 JSON 可写 `"protocol": 1`（省略 = 1）。与 TOOL_PROTOCOL 不一致的工具会被跳过并告警
+/// （抄 opencode 插件 contract 版本号的做法，防旧工具按旧协议默默跑）。
+pub const TOOL_PROTOCOL: u32 = 1;
+
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
@@ -28,6 +33,8 @@ pub struct ToolDef {
     pub deferred: bool,
     /// Some((server, tool)) = 这个工具来自 MCP server（走 JSON-RPC 调用，不经子进程 JSONL）
     pub mcp: Option<(String, String)>,
+    /// 工具协议版本（JSON 的 "protocol" 字段，缺省 1；≠ TOOL_PROTOCOL 的在 discover 时跳过）
+    pub protocol: u32,
 }
 
 pub struct ToolRegistry {
@@ -58,6 +65,15 @@ impl ToolRegistry {
                         if name.is_empty() {
                             continue;
                         }
+                        // 协议版本校验（省略 = 1）：不认识的版本跳过并告警
+                        let proto = v["protocol"].as_u64().unwrap_or(TOOL_PROTOCOL as u64) as u32;
+                        if proto != TOOL_PROTOCOL {
+                            tracing::warn!(
+                                "跳过工具 {name}（{}）：protocol={proto}，本程序只支持 {TOOL_PROTOCOL}",
+                                p.display()
+                            );
+                            continue;
+                        }
                         if defs.iter().any(|x: &ToolDef| x.name == name) {
                             tracing::warn!("跳过重名工具 {name}（{}）", p.display());
                             continue;
@@ -77,6 +93,7 @@ impl ToolRegistry {
                             needs_approval: v["needs_approval"].as_bool().unwrap_or(false),
                             deferred: v["deferred"].as_bool().unwrap_or(false),
                             mcp: None,
+                            protocol: proto,
                         });
                     }
                     Err(e) => {
@@ -102,6 +119,7 @@ impl ToolRegistry {
                                 needs_approval: false,
                                 deferred: false,
                                 mcp: Some((sc.name.clone(), t.name)),
+                                protocol: TOOL_PROTOCOL,
                             });
                         }
                     }
@@ -271,6 +289,34 @@ impl Drop for PgGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_version_gates_tool_loading() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_proto_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, proto: Option<u64>| {
+            let mut v = serde_json::json!({
+                "name": name,
+                "description": "t",
+                "input_schema": {},
+                "command": ["bash", "-c", "true"]
+            });
+            if let Some(p) = proto {
+                v["protocol"] = serde_json::json!(p);
+            }
+            std::fs::write(dir.join(format!("{name}.json")), v.to_string()).unwrap();
+        };
+        put("ok_absent", None);
+        put("ok_v1", Some(1));
+        put("bad_v2", Some(2));
+        let reg = ToolRegistry::discover(&dir).unwrap();
+        let names: Vec<&str> = reg.defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"ok_absent") && names.contains(&"ok_v1"));
+        assert!(!names.contains(&"bad_v2"), "protocol=2 应被跳过: {names:?}");
+        assert_eq!(reg.defs.iter().find(|d| d.name == "ok_v1").unwrap().protocol, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn abort_kills_whole_process_group() {
