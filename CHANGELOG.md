@@ -2,29 +2,7 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
-
-### Added
-- **Terminal-Bench 2.0 适配器**（`bench/terminal-bench/`，harbor 0.31 的 `BaseInstalledAgent` 自定义 agent）：
-  `lyzbot_agent.py`（install 容器内下载 release + configure 写 config.toml/tools/terminal 初始 cwd + run `lyzbot chat`）+ `run.sh` + README；
-  模型走 harbor MODEL_CONNECTION（`-m deepseek/deepseek-flash` + `DEEPSEEK_API_KEY`，或 `LYZBOT_API_KEY`+`LYZBOT_BASE_URL` 接任意 OpenAI 兼容端点）；
-  已用 `harbor agent auth/schema` 验证解析正确（https://api.deepseek.com/v1 | deepseek-flash）；实际跑题需本机 Docker（待装）
-
-### Added
-- **自动适配不同参数的模型（端点能力探测 + 模型档位）**：
-  - 端点能力探测（`model.rs`：`probe_endpoint`/`probe_cached`，按 `api_base|model` 缓存到 `<data_dir>/model_probe.json`，探测不到也缓存 `source=none` 避免每条消息重探）：llama-server `GET /props`（`n_ctx`）、vLLM `GET /models`（`max_model_len`）、OpenRouter `GET /models`（`context_length` + `supported_parameters` 判 tools）、Ollama `POST /api/show`（`*.context_length` + `capabilities`）；只读、3–5s 超时、失败静默。实测 DeepSeek `/models` 也带 `context_length`（1M）
-  - 探测到的 `context_window` 在**未显式配置** `context_tokens/context_window/context_budget` 时用于压缩阈值（窗口 60%）；显式配置永远优先
-  - 模型档位 `tier`（`[model] tier = "weak"|"standard"`，`/model <供应商>` 切换自带 tier）：缺省自动判——显式 tier > 本机端点（127.0.0.1/localhost）或探测窗口 <32k → **weak**。weak 档自动收紧默认值：`max_steps` 16（原 40）、注入历史 20 条（原最多 500）、evidence 打回 1 次（原 2）、压缩 token 预算 12k（显式配置均不受影响）；子代理步数同享
-  - `lyzbot status` 增加「模型档位: weak/standard（config 指定 / 本机端点 / 探测窗口≥32k / 默认）」；weak 档回合开始时日志标注
-- 单测 153→155（`probe_endpoint_variants_and_cache`、`tier_from_rules`）；e2e `tests/verify_batch19.sh`（/props 探测落盘、weak 自动判定、显式 tier 覆盖）
-- 测试基建修复（此前 ci 里带 ❌ 但退出 0 的陈旧用例，现 0 ❌）：`verify_patch_tool.sh` 变量 R 被输出覆盖、`verify_delegate.sh`/`verify_parallel_tools.sh` 场景终局缺证据块触发打回、`verify_smart_approval.sh` 旧文案、`verify_hooks_before_prompt.sh` 依赖 /tmp 外部 mock（已挪进 tests/mock_log_full.py）；`mock_openai.py`/`mock_openai_full.py`/`mock_log_full.py` 对非 `/chat/completions` 的 POST（如 Ollama 探测 `/api/show`）回 404 不再消费脚本；`mock_openai_full.py` 的 `start_mock_sse` 同口径
-- `tools/write_text_file.py`：/tmp 始终允许（TMPDIR 被外部环境改写时 gettempdir() 会漂移）
-
-### Fixed
-- **evidence 证据块对弱模型的容错**（本机 35B 实测暴露：9 任务 43 请求里 8 次打回全因模型在证据值后附解释）：
-  `tool:terminal（首次运行输出「-2」）` / `file:/tmp/x（write_text_file 返回…）` / `tool:terminal，本轮输出…` 这类带尾部说明的证据，严格校验失败后逐个截掉说明（全/半角括号、逗号、分号、句号、空白处）重试；幻觉工具名 / 不存在的路径仍判失败；单测 152→153（`trailing_notes_tolerated`）
-- `tools/search_files.py`：补 `import os`（模型省略 path 时 `NameError` 崩）；去掉 `rg --max-count 5` 静默截断（每文件最多 5 条且无提示，弱模型据此漏报条数；现按 `limit`（默认 50）截并在超限时注明总数）
-- `tools/write_text_file.py`：拒绝文案写明允许的目录（临时目录/主目录实际路径）与敏感目录名，弱模型不再为此反复探测
+## [0.5.1] - 2026-12-25
 
 ### Added
 - **多供应商配置 + `/model` 热切换**（外部 API 与本机模型服务皆可，无需重启）：
@@ -34,6 +12,24 @@
   - `/model <模型名>`（非供应商名）：沿用当前端点只换模型名（已有 json 覆盖则改其 model 字段，否则写 txt）
   - `/model reset`：删除两个覆盖文件回 config 默认；`effective_model`（/status、[关于你自己]）同步认 json 优先
   - `/help` 的 /model 行更新；单测 150→152（`provider_override_resolution`、`model_cmd_switches_provider_and_model`）；e2e `tests/verify_batch18.sh`（/model 列表→切 mockb→后续对话确实走 mockb 端点、主端点 0 请求）
+- **自动适配不同参数的模型（端点能力探测 + 模型档位）**：
+  - 端点能力探测（`model.rs`：`probe_endpoint`/`probe_cached`，按 `api_base|model` 缓存到 `<data_dir>/model_probe.json`，探测不到也缓存 `source=none` 避免每条消息重探）：llama-server `GET /props`（`n_ctx`）、vLLM `GET /models`（`max_model_len`）、OpenRouter `GET /models`（`context_length` + `supported_parameters` 判 tools）、Ollama `POST /api/show`（`*.context_length` + `capabilities`）；只读、3–5s 超时、失败静默。实测 DeepSeek `/models` 也带 `context_length`（1M）
+  - 探测到的 `context_window` 在**未显式配置** `context_tokens/context_window/context_budget` 时用于压缩阈值（窗口 60%）；显式配置永远优先
+  - 模型档位 `tier`（`[model] tier = "weak"|"standard"`，`/model <供应商>` 切换自带 tier）：缺省自动判——显式 tier > 本机端点（127.0.0.1/localhost）或探测窗口 <32k → **weak**。weak 档自动收紧默认值：`max_steps` 16（原 40）、注入历史 20 条（原最多 500）、evidence 打回 1 次（原 2）、压缩 token 预算 12k（显式配置均不受影响）；子代理步数同享
+  - `lyzbot status` 增加「模型档位: weak/standard（config 指定 / 本机端点 / 探测窗口≥32k / 默认）」；weak 档回合开始时日志标注
+- 单测 153→155（`probe_endpoint_variants_and_cache`、`tier_from_rules`）；e2e `tests/verify_batch19.sh`（/props 探测落盘、weak 自动判定、显式 tier 覆盖）
+- 测试基建修复（此前 ci 里带 ❌ 但退出 0 的陈旧用例，现 0 ❌）：`verify_patch_tool.sh` 变量 R 被输出覆盖、`verify_delegate.sh`/`verify_parallel_tools.sh` 场景终局缺证据块触发打回、`verify_smart_approval.sh` 旧文案、`verify_hooks_before_prompt.sh` 依赖 /tmp 外部 mock（已挪进 tests/mock_log_full.py）；`mock_openai.py`/`mock_openai_full.py`/`mock_log_full.py` 对非 `/chat/completions` 的 POST（如 Ollama 探测 `/api/show`）回 404 不再消费脚本；`mock_openai_full.py` 的 `start_mock_sse` 同口径
+- `tools/write_text_file.py`：/tmp 始终允许（TMPDIR 被外部环境改写时 gettempdir() 会漂移）
+- **Terminal-Bench 2.0 适配器**（`bench/terminal-bench/`，harbor 0.31 的 `BaseInstalledAgent` 自定义 agent）：
+  `lyzbot_agent.py`（install 容器内下载 release + configure 写 config.toml/tools/terminal 初始 cwd + run `lyzbot chat`）+ `run.sh` + README；
+  模型走 harbor MODEL_CONNECTION（`-m deepseek/deepseek-flash` + `DEEPSEEK_API_KEY`，或 `LYZBOT_API_KEY`+`LYZBOT_BASE_URL` 接任意 OpenAI 兼容端点）；
+  已用 `harbor agent auth/schema` 验证解析正确（https://api.deepseek.com/v1 | deepseek-flash）；实际跑题需本机 Docker（待装）
+
+### Fixed
+- **evidence 证据块对弱模型的容错**（本机 35B 实测暴露：9 任务 43 请求里 8 次打回全因模型在证据值后附解释）：
+  `tool:terminal（首次运行输出「-2」）` / `file:/tmp/x（write_text_file 返回…）` / `tool:terminal，本轮输出…` 这类带尾部说明的证据，严格校验失败后逐个截掉说明（全/半角括号、逗号、分号、句号、空白处）重试；幻觉工具名 / 不存在的路径仍判失败；单测 152→153（`trailing_notes_tolerated`）
+- `tools/search_files.py`：补 `import os`（模型省略 path 时 `NameError` 崩）；去掉 `rg --max-count 5` 静默截断（每文件最多 5 条且无提示，弱模型据此漏报条数；现按 `limit`（默认 50）截并在超限时注明总数）
+- `tools/write_text_file.py`：拒绝文案写明允许的目录（临时目录/主目录实际路径）与敏感目录名，弱模型不再为此反复探测
 
 ## [0.5.0] - 2026-12-25
 

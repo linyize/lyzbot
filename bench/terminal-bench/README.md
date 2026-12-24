@@ -17,13 +17,12 @@
 3. **模型 key**：默认走 DeepSeek（`export DEEPSEEK_API_KEY=sk-...`，在 `~/.lyzbot/config.toml` 的 `api_key`）。
    也可 `LYZBOT_API_KEY` + `LYZBOT_BASE_URL` 指向任意 OpenAI 兼容端点（如本机 llama-server：
    `LYZBOT_BASE_URL=http://127.0.0.1:8083/v1`，`MODEL=openai/qwen4-35b-a3b`）。
-4. ⚠️ **release 版本**：默认 `LYZBOT_VERSION=0.5.0`，但 GitHub 上最新 release 还是 **v0.4.1**
-   （0.5.0 未发布，会 404）→ 现在跑请 `export LYZBOT_VERSION=0.4.1`，等 v0.5.0 发了 release 再改回默认。
+4. **release 版本**：默认 `LYZBOT_VERSION=0.5.1`（v0.5.1 已发 release，含 0.5.0 全部 + 6 个后续 commit：多供应商热切换/tier 探测/弱模型 evidence 容错/bench 适配器）；若 release 未就绪可 `export LYZBOT_VERSION=0.4.1` 退化。
 
 ## 跑
 
 ```bash
-export DEEPSEEK_API_KEY=sk-...  LYZBOT_VERSION=0.4.1
+export DEEPSEEK_API_KEY=sk-...
 # 全量 89 题，并发 4（会拉 89 个 docker 镜像，几十 GB，注意磁盘）
 bash bench/terminal-bench/run.sh
 

@@ -24,7 +24,7 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.model_api_format import ModelApiFormat
 
 # 容器里安装的 lyzbot 版本（改这里换 release；环境变量 LYZBOT_VERSION 可覆盖，如冒烟时用 0.4.1）
-LYZBOT_VERSION = os.environ.get("LYZBOT_VERSION", "0.5.0")
+LYZBOT_VERSION = os.environ.get("LYZBOT_VERSION", "0.5.1")
 DIST_DIR = "/opt/lyzbot-linux-x64"
 LYZBOT_BIN = f"{DIST_DIR}/lyzbot"
 TARBALL_URL = (
