@@ -1,0 +1,9 @@
+schema_version: 1
+job_name: tb2-smoke-fix-git
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/tb2-smoke
+n_concurrent_trials: 1
+tasks:
+  - path: /home/lyz/.hermes/cache/scratch/tb2/terminal-bench/fix-git
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash
