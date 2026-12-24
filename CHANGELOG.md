@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- 文档数字同步（2026-12-25）：二进制 11MB→**13MB**、单测 43/44→**150**、verify 脚本→**34**、双通道→**三通道**（QQ/企微/微信）、空闲内存口径改为 ≈13–15MB/进程（四进程 ≈51MB）；改动覆盖 README、INSTALL.md、docs/whitepaper-lyzbot.md、docs/compare-4-harnesses.html（+ 重截 mobile png）；docs/dsh-research-2026-12.md 增「已落地」小节；README 特性补「子代理内并行工具调用 + 步数跟 max_steps」
+
 ### Added
 - **技能进化补齐（学 Hermes：遥测 / curator 生命周期 / 审计）**：
   - 遥测 sidecar `skills/.usage.json`（跨进程 O_EXCL 锁）：`skill_view` 记 `use_count/last_used_at`（stale/archived 被重新使用自动 reactivate）；`skill_manage` create 记 `created_at/created_by=agent`，update/write_file 记 `patch_count/last_patched_at`；`pin/unpin` 豁免 curator

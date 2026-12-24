@@ -1,6 +1,6 @@
 # lyzbot 安装与配置指南（Linux 服务器）
 
-> 目标：在一台新的 Linux 服务器上把 lyzbot（QQ / 企业微信 双通道 agent harness）装好、配好、开机自启。
+> 目标：在一台新的 Linux 服务器上把 lyzbot（QQ / 企业微信 / 个人微信 三通道 agent harness）装好、配好、开机自启。
 > 本文假设执行者可以**在该服务器上以 root 或 sudo 身份操作**，且能访问 GitHub、DeepSeek API 和 QQ/企微网络。
 > 所有 `<>` 里的内容请按实际替换（如 `<USER>` = 你的 Linux 用户名）。
 
@@ -274,7 +274,7 @@ journalctl -u lyzbot -n 20 --no-pager  # ✅ 服务日志无 panic/报错
 ```
 QQ 通道起来后应看到日志「QQ 网关就绪」；企微通道看到「企微长连接订阅成功 ✅」。然后用 QQ/企微 给机器人发一条消息，日志出现「收到: ... session=...」且收到回复即全链路打通。
 
-离线自测（可选，需 scripts/ci.sh 与 tests/）：源码安装时 `bash ~/lyzbot/scripts/ci.sh`，跑 44 个单测 + 15 个 verify 脚本 + e2e（全部用本地 mock，不花钱；需要 `~/.lyzbot/tools/*.json` 已存在）。
+离线自测（可选，需 scripts/ci.sh 与 tests/）：源码安装时 `bash ~/lyzbot/scripts/ci.sh`，跑 150 个单测 + 34 个 verify 脚本 + e2e（全部用本地 mock，不花钱；需要 `~/.lyzbot/tools/*.json` 已存在）。
 
 ---
 

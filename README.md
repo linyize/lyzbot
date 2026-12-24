@@ -5,7 +5,7 @@
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange)](https://www.rust-lang.org/)
 [![license](https://img.shields.io/badge/license-LicenseRef--MITNC--1.0-lightgrey)](./LICENSE)
 
-> 低资源占用、高性能的 Rust agent harness —— 11 MB 单二进制、空闲 ≈15 MB；
+> 低资源占用、高性能的 Rust agent harness —— 13 MB 单二进制、空闲 ≈13–15 MB/进程；
 > QQ + 企业微信 + 个人微信（ClawBot 官方通道）三通道，工具走子进程 JSONL 协议。
 
 ## 特性（当前）
@@ -32,7 +32,7 @@
 - **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）
 - **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆；工具重复循环护栏（第3次提醒/第20次拦截）；QQ 入站 msg_id 去重 + 连发防抖合并（`[qq] debounce_ms`，默认 1.2s）；超长工具输出全文落盘可续读（`tool_outputs/`）；`delegate_task` 任务可带 `verify` shell 校验命令；空闲自动清理旧工具结果（`idle_tool_clear_minutes`）；隔久回来生成回归小结（`away_summary_hours`）；通道回合结束后台抽记忆/每 24h autoDream 整理（有备份）；`/plan` 规划模式；`/btw <问题>` 旁路提问（不进历史、不打断在跑任务、无工具）；`/<技能名> [请求]` 直呼技能（frontmatter 支持 disable-model-invocation / user-invocable）；`/goal <目标>` 持久目标自动续跑（armed 重启需 resume，[GOAL_COMPLETE] 停)；防卡死：模糊重复护栏（3/20 + 近似 4/10）、单轮时间预算 `turn_max_seconds`、长任务进度看门狗、退出等在途回合收尾
 - **项目指令自动发现**：从 cwd 逐级向上读 `AGENTS.md`（最多 4 个 / 共 4000 字）注入 system prompt（学 Codex）
-- **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer）
+- **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer；子代理内多个安全工具调用并行执行、步数上限跟 `max_steps`（默认 40））
 - **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）
 - **hooks** 挂载点：`before_prompt` / `after_tool` / `before_compact` / `before_model` / `approve`
 - **插件包**（`plugins/<name>/{tools,hooks,skills,prompts}`）、**多 profile**（`--profile` / `LYZBOT_PROFILE`，数据按通道隔离）
@@ -55,7 +55,7 @@
 从源码构建（Rust 1.75+，Linux）：
 
 ```bash
-cargo build --release      # → target/release/lyzbot（约 11 MB，无运行时依赖）
+cargo build --release      # → target/release/lyzbot（约 13 MB，无运行时依赖）
 ./target/release/lyzbot init
 ```
 

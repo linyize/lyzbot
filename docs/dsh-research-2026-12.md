@@ -71,6 +71,14 @@ lyzbot 现状（对照用）：SQLite messages 表、agents.rs 主循环（max 4
 - session-format 多代迁移（lyzbot 未到需要时）
 - 已有类似：spill_tool_output 落盘、RepeatGuard、审批 hooks、execpolicy、三档沙箱、时间驱动清理、awaySummary、extractMemories、autoDream、[环境]块时间注入(≈time-context)、tool_calls start/finish 落盘(≈checkpoint 部分)、/plan 软强制、/btw
 
+## 2.5 已落地（2026-12-24/25，commit 07fd0e4 / ea79fea / 3dbabc8）
+
+- 压缩边界配对对齐 `align_pair_cut`（07fd0e4；悬空 tool_call/tool 配对两项因 lyzbot 只存 user/assistant 纯文本而不适用）
+- skill 双面可调用（`disable-model-invocation` / `user-invocable`）+ `/<技能名>` 直呼 + `/skills` 标注（07fd0e4）
+- spill head/tail 双端保留 + session 子目录隔离 + 30 天清理（ea79fea）
+- `/goal` 持久目标自动续跑（goals 表、armed 进程内、`[GOAL_COMPLETE]`/`[GOAL_BLOCKED]` 标记、goal_max_rounds=24）（3dbabc8）
+- 仍未做：subagent fork、plan exit 审批、llm-retry 的 Retry-After（已从 llm-deepseek 侧抄）、护栏 3/5/8 分级、沙箱探测+提权
+
 ## 3. 若只挑三件先做
 
 1. 消息配对完整性三件套（悬空 tool_call 修复 + 压缩边界平衡校验）——纯护栏，便宜
