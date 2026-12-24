@@ -55,6 +55,25 @@ pub struct Config {
     /// 长任务上下文保护：较早的工具输出压缩时保留最近多少个原文（默认 3）
     #[serde(default)]
     pub retain_tool_outputs: Option<usize>,
+    /// 时间驱动旧工具结果清理（学 Claude Code microCompact）：会话空闲超过该分钟数后，
+    /// 下一轮前把较早的 tool 结果清成占位符（保留最近 5 条）；0 = 关（默认 60）
+    #[serde(default)]
+    pub idle_tool_clear_minutes: Option<u64>,
+    /// 回归小结（学 Claude Code awaySummary）：用户隔了该小时数以上再回来，
+    /// 自动生成「上次进行到哪」小结注入上下文；0 = 关（默认 8）
+    #[serde(default)]
+    pub away_summary_hours: Option<u64>,
+    /// 回合结束抽记忆（学 Claude Code extractMemories）：通道会话里发生过工具调用的轮次结束后，
+    /// 后台由独立小调用抽取值得长期记住的事实写入记忆库（默认 true）
+    #[serde(default)]
+    pub extract_memories: Option<bool>,
+    /// 后台记忆整理 autoDream（学 Claude Code autoDream）：通道会话里每 N 小时且记忆≥6 条时，
+    /// 后台合并去重一次（整理前写备份到 memory_backups/；默认 true）
+    #[serde(default)]
+    pub auto_dream: Option<bool>,
+    /// autoDream 间隔小时数（默认 24）
+    #[serde(default)]
+    pub auto_dream_hours: Option<u64>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）

@@ -194,6 +194,22 @@ pub fn session_command(
                 names.join(", ")
             ))
         }
+        "/plan" | "/规划" => {
+            let on = !store.get_flag(session, "plan_mode").unwrap_or(false);
+            Some(match store.set_flag(session, "plan_mode", on) {
+                Ok(_) if on => "📝 已进入规划模式：只做只读调研并给执行计划，不执行改动（/plan off 退出）".to_string(),
+                Ok(_) => "📝 已退出规划模式，恢复正常执行".to_string(),
+                Err(e) => format!("切换规划模式失败: {e}"),
+            })
+        }
+        "/plan on" => Some(match store.set_flag(session, "plan_mode", true) {
+            Ok(_) => "📝 已进入规划模式：只做只读调研并给执行计划，不执行改动（/plan off 退出）".to_string(),
+            Err(e) => format!("开启规划模式失败: {e}"),
+        }),
+        "/plan off" => Some(match store.set_flag(session, "plan_mode", false) {
+            Ok(_) => "📝 已退出规划模式，恢复正常执行".to_string(),
+            Err(e) => format!("退出规划模式失败: {e}"),
+        }),
         "/help" | "帮助" | "/帮助" => Some(help_text()),
         _ => None,
     }
@@ -212,6 +228,7 @@ fn help_text() -> String {
         "/model [名字|reset] — 查看/切换模型",
         "/usage — 本会话 token 用量",
         "/status — 会话状态（模型/消息数/摘要）",
+        "/plan [on|off] — 规划模式：只读调研并给执行计划，不执行改动",
         "/agents — 本会话执行中的任务数",
         "/skills — 已装技能列表",
         "/tools — 工具列表",
@@ -224,6 +241,28 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_mode_command_toggles() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_plan_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": {"api_base": "http://x", "api_key": "k", "model": "m"}
+        }))
+        .unwrap();
+        let r = session_command("/plan", &st, &cfg, "s1").unwrap();
+        assert!(r.contains("已进入规划模式"), "{r}");
+        assert!(st.get_flag("s1", "plan_mode").unwrap());
+        let r = session_command("/plan", &st, &cfg, "s1").unwrap();
+        assert!(r.contains("已退出规划模式"), "{r}");
+        assert!(!st.get_flag("s1", "plan_mode").unwrap());
+        let r = session_command("/plan on", &st, &cfg, "s1").unwrap();
+        assert!(r.contains("已进入规划模式"));
+        let r = session_command("/plan off", &st, &cfg, "s1").unwrap();
+        assert!(r.contains("已退出规划模式"));
+        let _ = std::fs::remove_file(&dir);
+    }
 
     #[test]
     fn stop_commands() {
@@ -290,6 +329,11 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             retain_tool_outputs: None,
+            idle_tool_clear_minutes: None,
+            away_summary_hours: None,
+            extract_memories: None,
+            auto_dream: None,
+            auto_dream_hours: None,
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
         (cfg, st, dir)

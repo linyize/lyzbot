@@ -111,6 +111,195 @@ async fn run_verify_cmd(cmd: &str) -> (Option<i32>, String) {
     }
 }
 
+fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_channel_session(session: &str) -> bool {
+    session.starts_with("qq:") || session.starts_with("wecom:") || session.starts_with("weixin:")
+}
+
+/// 回归小结（学 Claude Code awaySummary）：用最近 30 条对话生成「上次进行到哪」
+async fn away_summary_call(
+    model_cfg: &crate::config::ModelCfg,
+    hist: &[(i64, String, String)],
+) -> Option<String> {
+    let start = hist.len().saturating_sub(30);
+    let mut transcript = String::new();
+    for (_id, role, content) in &hist[start..] {
+        let role_cn = match role.as_str() {
+            "user" => "用户",
+            "assistant" => "助手",
+            "tool" => "工具",
+            other => other,
+        };
+        let body: String = content.chars().take(300).collect();
+        transcript.push_str(&format!("[{role_cn}] {body}\n"));
+    }
+    let sys = Message::text(
+        "system",
+        "你是对话回放助手。根据对话记录，用 2-4 行中文提炼「上次聊到哪儿、当前待办或悬念」，只输出小结本身，不要客套。",
+    );
+    let usr = Message::text("user", &format!("对话记录（旧→新）：\n{transcript}"));
+    match model::chat_stream(model_cfg, &[sys, usr], vec![]).await {
+        Ok(r) => {
+            let t = r.content.unwrap_or_default().trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().take(600).collect())
+            }
+        }
+        Err(e) => {
+            tracing::warn!("回归小结生成失败: {e}");
+            None
+        }
+    }
+}
+
+/// 取最近若干条消息做成对话节选（给抽记忆用）
+fn memory_transcript_excerpt(msgs: &[Message]) -> String {
+    let start = msgs.len().saturating_sub(14);
+    let mut out = String::new();
+    for m in &msgs[start..] {
+        let body = match &m.content {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => continue,
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        let role = if m.role == "assistant" { "助手" } else if m.role == "tool" { "工具" } else { "用户" };
+        out.push_str(&format!("[{role}] {}\n", body.chars().take(800).collect::<String>()));
+        if out.chars().count() > 12_000 {
+            break;
+        }
+    }
+    out
+}
+
+/// 回合结束抽记忆（学 Claude Code extractMemories）：独立小调用抽「值得长期记住的事实」写入 memory 库
+fn spawn_extract_memories(cfg: crate::config::Config, session: String, transcript: String) {
+    tokio::spawn(async move {
+        let sys = Message::text(
+            "system",
+            "你是记忆抽取器。从一轮工作对话里抽取值得长期记住的事实（用户偏好、环境/路径事实、踩过的坑、可复用的经验）。输出：每行一条 `- 内容`（≤80字），最多 3 条；没有值得记的就只输出 NONE。不要记一次性的任务内容。",
+        );
+        let usr = Message::text("user", &format!("对话节选：\n{transcript}"));
+        let r = match model::chat_stream(&cfg.model, &[sys, usr], vec![]).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("extractMemories 调用失败: {e}");
+                return;
+            }
+        };
+        let text = r.content.unwrap_or_default();
+        let items: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- ").map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+            .take(3)
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let Ok(store) = crate::store::Store::open(&cfg.db_path()) else {
+            return;
+        };
+        let mut added = 0;
+        for it in items {
+            if let Ok(true) = memory::add_dedup(&store, "memory", &it) {
+                added += 1;
+            }
+        }
+        tracing::info!(%session, added, "extractMemories 抽取完成");
+    });
+}
+
+/// autoDream（学 Claude Code autoDream）：时间门控（≥N 小时）+ 条数门控（≥6 条）+ 文件锁 → 后台合并去重
+fn maybe_spawn_auto_dream(cfg: crate::config::Config, session: String) {
+    let hours = cfg.auto_dream_hours.unwrap_or(24).max(1);
+    let dir = crate::config::data_dir();
+    let state_path = dir.join("auto_dream.json");
+    let now = now_ts();
+    let last: i64 = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["last"].as_i64())
+        .unwrap_or(0);
+    if now - last < (hours * 3600) as i64 {
+        return;
+    }
+    let lock = dir.join("auto_dream.lock");
+    if let Ok(md) = std::fs::metadata(&lock) {
+        if md.modified().map(|m| m.elapsed().map(|e| e.as_secs() < 3600).unwrap_or(false)).unwrap_or(false) {
+            return; // 另一进程正在整理
+        }
+        let _ = std::fs::remove_file(&lock); // 陈旧锁
+    }
+    if std::fs::OpenOptions::new().create_new(true).write(true).open(&lock).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        match dream_consolidate(&cfg).await {
+            Ok(n) => tracing::info!(%session, n, "autoDream 记忆整理完成"),
+            Err(e) => tracing::warn!(%session, "autoDream 失败: {e}"),
+        }
+        // 成功与否都记录时间，避免失败重试风暴
+        let _ = std::fs::write(&state_path, serde_json::json!({"last": now_ts()}).to_string());
+        let _ = std::fs::remove_file(&lock);
+    });
+}
+
+/// autoDream 整理本体：备份旧清单 → 模型合并去重 → 校验 → 应用（清空 memory 库后逐条加回）
+async fn dream_consolidate(cfg: &crate::config::Config) -> Result<usize> {
+    let store = crate::store::Store::open(&cfg.db_path())?;
+    let old = memory::all(&store, "memory")?;
+    if old.len() < 6 {
+        return Ok(0);
+    }
+    let list = old
+        .iter()
+        .enumerate()
+        .map(|(i, m)| format!("{}. {m}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sys = Message::text(
+        "system",
+        "你是记忆整理器。给定一份长期记忆清单，合并重复/相近条目、把太碎的并成一条，但每一条事实本身不能丢。输出整理后的完整清单：每行 `- 内容`（≤80字），条数不得多于原清单。只输出清单。",
+    );
+    let usr = Message::text("user", &format!("当前记忆清单（{} 条）：\n{list}", old.len()));
+    let r = model::chat_stream(&cfg.model, &[sys, usr], vec![]).await?;
+    let new_items: Vec<String> = r
+        .content
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- ").map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    // 校验：1..=原条数、每条 ≤160 字；不合法就放弃（不动记忆库）
+    if new_items.is_empty() || new_items.len() > old.len() || new_items.iter().any(|s| s.chars().count() > 160) {
+        anyhow::bail!("整理结果不合法（{} 条），放弃", new_items.len());
+    }
+    // 备份旧清单
+    let backup_dir = crate::config::data_dir().join("memory_backups");
+    std::fs::create_dir_all(&backup_dir)?;
+    std::fs::write(backup_dir.join(format!("memory-{}.txt", now_ts())), old.join("\n") + "\n")?;
+    // 应用
+    store.clear_memories("memory")?;
+    let mut n = 0;
+    for it in new_items {
+        if memory::add_dedup(&store, "memory", &it)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// 后台 terminal 任务完成通知：通道层在 agent.run 返回后对每个 job 起 watcher，退出码文件出现就推送结果
 #[derive(Debug, Clone)]
 pub struct BgJob {
@@ -144,6 +333,23 @@ impl<'a> Agent<'a> {
         if crate::config::is_paused() {
             return Ok("⏸ lyzbot 已暂停（新消息与定时任务都不执行）。恢复用 `lyzbot resume`。".to_string());
         }
+        // 会话空闲间隔（距上一条消息；首条/空会话 = 0）——驱动时间型清理与回归小结
+        let now_secs = now_ts();
+        let gap_secs: u64 = match self.store.last_message_ts(session)? {
+            Some(t) if t > 0 && now_secs > t => (now_secs - t) as u64,
+            _ => 0,
+        };
+        // 时间驱动旧工具结果清理（学 Claude Code microCompact）：空闲超过阈值 → 较早 tool 结果清成占位符（保留最近 5 条）
+        let idle_clear_secs = self.cfg.idle_tool_clear_minutes.unwrap_or(60).saturating_mul(60);
+        if idle_clear_secs > 0 && gap_secs >= idle_clear_secs {
+            match self.store.clear_old_tool_messages(session, 5) {
+                Ok(n) if n > 0 => {
+                    tracing::info!(%session, n, gap_secs, "空闲后清理旧工具结果（时间驱动 microcompact）")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(%session, "清理旧工具结果失败: {e}"),
+            }
+        }
         self.store.add_message(session, "user", user_text)?;
         let _ = self.maybe_compact(session, false).await?;
 
@@ -152,6 +358,29 @@ impl<'a> Agent<'a> {
         let hist = self.store.history_since(session, upto, 500)?;
 
         let mut msgs = vec![Message::system(&self.system_prompt(session, summary.as_deref())?)];
+        // 规划模式（学 Claude Code plan mode）：/plan 开启 → 只读调研 + 输出计划，不执行改动
+        let plan_mode = self.store.get_flag(session, "plan_mode").unwrap_or(false);
+        if plan_mode {
+            msgs.push(Message::text(
+                "user",
+                "（系统提示：当前是[规划模式]。只允许只读操作（读文件、搜索、查看状态、跑只读命令）；禁止写入/修改文件、改配置、发消息、建定时任务、委派子代理等有副作用的动作——这些写进计划里。最终回复输出编号的执行计划（每步：做什么、涉及文件/命令、为什么），等用户确认后再执行；用户发 /plan off 退出规划模式。）",
+            ));
+        }
+        // 回归小结（学 Claude Code awaySummary）：用户隔了很久回来 → 用最近对话生成「上次进行到哪」注入上下文
+        let away_hours = self.cfg.away_summary_hours.unwrap_or(8);
+        if away_hours > 0 && gap_secs >= away_hours.saturating_mul(3600) && hist.len() >= 2 {
+            if let Some(recap) = away_summary_call(&self.cfg.model, &hist).await {
+                tracing::info!(%session, gap_hours = gap_secs / 3600, "回归小结已注入");
+                msgs.push(Message::text(
+                    "user",
+                    &format!(
+                        "（系统提示：用户距上次对话已隔约 {} 小时。上次对话小结：{} ）",
+                        gap_secs / 3600,
+                        recap
+                    ),
+                ));
+            }
+        }
         let last_idx = hist.len().saturating_sub(1);
         for (i, (_id, role, content)) in hist.into_iter().enumerate() {
             if i == last_idx && role == "user" {
@@ -464,6 +693,8 @@ impl<'a> Agent<'a> {
                     .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
                     let out = if sb == crate::sandbox::SandboxMode::ReadOnly {
                         "ERROR: read-only 沙箱模式禁止写文件（工具 apply_patch）".to_string()
+                    } else if plan_mode {
+                        "ERROR: 规划模式禁止写文件（工具 apply_patch）——把改动写进计划、等用户确认后再执行".to_string()
                     } else if patch.trim().is_empty() {
                         "ERROR: patch 不能为空".to_string()
                     } else {
@@ -1826,6 +2057,18 @@ impl<'a> Agent<'a> {
             final_text = "（本轮没有生成回复——可能刚才被重启或中断了，请重发一次。）".to_string();
         }
         self.store.add_message(session, "assistant", &final_text)?;
+        // ── 后台记忆机制（学 Claude Code extractMemories / autoDream；只在通道会话，不阻塞回复）──
+        if is_channel_session(session) {
+            // 回合结束抽记忆：本轮发生过工具调用才做
+            if !tools_ok.is_empty() && self.cfg.extract_memories.unwrap_or(true) {
+                let excerpt = memory_transcript_excerpt(&msgs);
+                spawn_extract_memories(self.cfg.clone(), session.to_string(), excerpt);
+            }
+            // autoDream：时间门控 + 条数门控 + 锁
+            if self.cfg.auto_dream.unwrap_or(true) {
+                maybe_spawn_auto_dream(self.cfg.clone(), session.to_string());
+            }
+        }
         Ok(final_text)
     }
 
@@ -3900,6 +4143,11 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             retain_tool_outputs: None,
+            idle_tool_clear_minutes: None,
+            away_summary_hours: None,
+            extract_memories: None,
+            auto_dream: None,
+            auto_dream_hours: None,
         };
         let st = Store::open(&cfg.db_path()).unwrap();
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();

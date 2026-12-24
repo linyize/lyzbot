@@ -3422,6 +3422,11 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             retain_tool_outputs: None,
+            idle_tool_clear_minutes: None,
+            away_summary_hours: None,
+            extract_memories: None,
+            auto_dream: None,
+            auto_dream_hours: None,
         })
     }
 

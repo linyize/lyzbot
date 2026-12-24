@@ -60,6 +60,13 @@ impl Store {
                 prompt_tokens INTEGER NOT NULL,
                 ts INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_flags (
+                session TEXT NOT NULL,
+                flag    TEXT NOT NULL,
+                ts      INTEGER NOT NULL,
+                PRIMARY KEY (session, flag)
+            );
+
             CREATE TABLE IF NOT EXISTS usage (
                 day        TEXT NOT NULL,
                 session    TEXT NOT NULL,
@@ -327,6 +334,77 @@ impl Store {
             })?
             .collect::<std::result::Result<_, _>>()?;
         Ok(rows.into_iter().rev().collect())
+    }
+
+    /// 本会话最后一条消息的时间戳（unix 秒）；无消息 → None
+    pub fn last_message_ts(&self, session: &str) -> Result<Option<i64>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT MAX(ts) FROM messages WHERE session=?1")?;
+        let row: Option<i64> = stmt
+            .query_row(rusqlite::params![session], |r| r.get(0))
+            .ok()
+            .flatten();
+        Ok(row)
+    }
+
+    /// 时间驱动上下文清理（学 Claude Code microCompact）：把本会话较早的 tool 结果消息内容清成占位符，
+    /// 只保留最近 `keep` 条（按 id 倒序）。已清过的和本就很短的不动。返回清理条数。
+    pub fn clear_old_tool_messages(&self, session: &str, keep: usize) -> Result<usize> {
+        const PLACEHOLDER: &str = "[旧的工具结果已清理（会话长时间空闲后清空，节省上下文）]";
+        let c = self.conn.lock().unwrap();
+        let keep_ids: Vec<i64> = {
+            let mut stmt = c.prepare(
+                "SELECT id FROM messages WHERE session=?1 AND role='tool' ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows: Vec<i64> = stmt
+                .query_map(rusqlite::params![session, keep as i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut sql = format!(
+            "UPDATE messages SET content=?1 WHERE session=?2 AND role='tool' \
+             AND content <> '{}' AND content NOT LIKE '[旧的工具结果已清理%'",
+            PLACEHOLDER
+        );
+        if !keep_ids.is_empty() {
+            let list = keep_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            sql.push_str(&format!(" AND id NOT IN ({list})"));
+        }
+        let n = c.execute(&sql, rusqlite::params![PLACEHOLDER, session])?;
+        Ok(n)
+    }
+
+    /// 会话级开关（flag）：置位/清除
+    pub fn set_flag(&self, session: &str, flag: &str, on: bool) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        if on {
+            c.execute(
+                "INSERT OR REPLACE INTO session_flags(session, flag, ts) VALUES (?1,?2,?3)",
+                rusqlite::params![session, flag, now()],
+            )?;
+        } else {
+            c.execute(
+                "DELETE FROM session_flags WHERE session=?1 AND flag=?2",
+                rusqlite::params![session, flag],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_flag(&self, session: &str, flag: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT 1 FROM session_flags WHERE session=?1 AND flag=?2 LIMIT 1")?;
+        let found: Option<i64> = stmt
+            .query_row(rusqlite::params![session, flag], |r| r.get(0))
+            .ok();
+        Ok(found.is_some())
+    }
+
+    /// 清空某个记忆库（autoDream 整理时先用；旧内容写备份在上层做）
+    pub fn clear_memories(&self, store: &str) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM memories WHERE store=?1", rusqlite::params![store])?;
+        Ok(n)
     }
 
     pub fn summary(&self, session: &str) -> Result<Option<String>> {
@@ -896,6 +974,39 @@ mod tests {
         let p = std::env::temp_dir().join(format!("lyzbot_store_test_{tag}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         (Store::open(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn clear_old_tool_messages_keeps_recent_and_is_idempotent() {
+        let (st, p) = tmp_store("clearold");
+        st.add_message("s1", "user", "开始").unwrap();
+        for i in 0..8 {
+            st.add_message("s1", "tool", &format!("工具输出内容 {i} ")).unwrap();
+        }
+        st.add_message("s2", "tool", "别的会话的工具输出").unwrap();
+        let n = st.clear_old_tool_messages("s1", 5).unwrap();
+        assert_eq!(n, 3, "8 条保留最近 5 条 → 清 3 条");
+        // 再清一次：已清过的不再动
+        assert_eq!(st.clear_old_tool_messages("s1", 5).unwrap(), 0);
+        // 最近 5 条原文还在；别的会话不受影响
+        let hist = st.history_since("s1", 0, 100).unwrap();
+        let tools: Vec<&String> = hist.iter().filter(|(_, r, _)| r == "tool").map(|(_, _, c)| c).collect();
+        assert!(tools[0].starts_with("[旧的工具结果已清理"), "{:?}", tools[0]);
+        assert!(tools[5].contains("工具输出内容 5 "), "{:?}", tools[5]);
+        assert_eq!(st.history_since("s2", 0, 10).unwrap()[0].2, "别的会话的工具输出");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn session_flags_set_get() {
+        let (st, p) = tmp_store("flags");
+        assert!(!st.get_flag("s1", "plan_mode").unwrap());
+        st.set_flag("s1", "plan_mode", true).unwrap();
+        assert!(st.get_flag("s1", "plan_mode").unwrap());
+        assert!(!st.get_flag("s2", "plan_mode").unwrap());
+        st.set_flag("s1", "plan_mode", false).unwrap();
+        assert!(!st.get_flag("s1", "plan_mode").unwrap());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
