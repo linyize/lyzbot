@@ -109,7 +109,7 @@ impl ToolRegistry {
                 }
             }
         }
-        Ok(ToolRegistry { defs, timeout: Duration::from_secs(300) })
+        Ok(ToolRegistry { defs, timeout: tool_timeout() })
     }
 
     /// 初始注入的 schema：跳过 deferred 工具（它们经 tool_search/tool_describe/tool_call 按需使用）
@@ -223,11 +223,24 @@ impl ToolRegistry {
             }
             Err(_) => {
                 let _ = child.kill().await;
-                return Err(anyhow!("工具 {name} 超时"));
+                // NOCA 式语义：超时强杀后「副作用是否已发生」是未知的——不能当失败原样重放
+                return Err(anyhow!(
+                    "工具 {name} 超时（已强制终止）。该调用是否已经产生副作用未知：重试前先用只读方式确认状态（ls/cat/查进程等），不要原样再跑一遍"
+                ));
             }
         }
         Ok(result)
     }
+}
+
+/// 单个工具的调用超时（默认 300s；LYZBOT_TOOL_TIMEOUT_SECS 可覆盖，测试用）
+fn tool_timeout() -> Duration {
+    std::env::var("LYZBOT_TOOL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(300))
 }
 
 /// 进程组清理守卫：Drop 时（任务被 abort、提前返回、超时）对 -pgid 发 SIGKILL

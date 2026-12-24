@@ -137,6 +137,9 @@ impl<'a> Agent<'a> {
         let mut empty_retried = false;
         // 工具循环上限（config max_steps，默认 40）；到上限会请模型做一次总结收尾
         let max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+        // NOCA 式「未知结果不盲目重放」：本轮内超时的调用记下（工具名+规范化参数），
+        // 完全相同的再次调用要重新过审批（绕过 smart approval / 始终允许），防止重复副作用
+        let mut unknown_outcome: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for _step in 0..max_steps {
             // 后台子代理完成结果 → 注入上下文让模型整合
@@ -216,7 +219,12 @@ impl<'a> Agent<'a> {
             msgs.push(Message::assistant_raw(&reply.message));
             // 同轮多个「普通 JSON 工具」调用 → 并行执行（内置工具/需审批/钩子要确认/后台 terminal 走顺序路径）
             let mut did_parallel = false;
-            if reply.tool_calls.len() > 1 && self.parallel_ok(&reply.tool_calls) {
+            // 重放守卫命中的调用不走并行路径（要顺序进审批）
+            let parallel_replay_blocked = reply
+                .tool_calls
+                .iter()
+                .any(|tc| unknown_outcome.contains(&replay_key_for(&tc.name, &tc.arguments)));
+            if reply.tool_calls.len() > 1 && !parallel_replay_blocked && self.parallel_ok(&reply.tool_calls) {
                 let futs = reply.tool_calls.iter().map(|tc| {
                     let id = tc.id.clone();
                     let name = tc.name.clone();
@@ -639,6 +647,9 @@ impl<'a> Agent<'a> {
                             .cloned()
                             .unwrap_or(serde_json::json!({}));
                         let call_args_s = call_args.to_string();
+                        // 规范化参数（键排序）后算重放键：「超时未知」的同一调用再次出现 = 盲目重放
+                        let replay_key = replay_key_for(&name, &call_args_s);
+                        let replay_unknown = unknown_outcome.contains(&replay_key);
                         let known = self.tools.defs.iter().find(|d| d.name == name);
                         let out = match known {
                             None => format!("ERROR: 没有这个工具: {name}（用 tool_search 找）"),
@@ -663,7 +674,8 @@ impl<'a> Agent<'a> {
                                         SmartDecision::Ask(r) => hook_ask = Some(r),
                                     }
                                 }
-                                let need_ask = hook_ask.is_some()
+                                let need_ask = replay_unknown
+                                    || hook_ask.is_some()
                                     || (!hook_allow
                                         && d.needs_approval
                                         && !self.store.approve_is_allowed(&name).unwrap_or(false));
@@ -674,9 +686,14 @@ impl<'a> Agent<'a> {
                                         Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
                                         None => String::new(),
                                     };
+                                    let replay_line = if replay_unknown {
+                                        "\n⚠️ 上一次完全相同的调用超时了、有没有生效未知——这是重放，可能重复副作用；请先让助手用只读方式核实状态再允许"
+                                    } else {
+                                        ""
+                                    };
                                     let prompt = format!(
-                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
-                                        name, brief, hook_line
+                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
+                                        name, brief, hook_line, replay_line
                                     );
                                     let decision = match self.approve {
                                         Some(ap) => ap.ask(&prompt).await,
@@ -706,8 +723,17 @@ impl<'a> Agent<'a> {
                                 };
                                 if allow {
                                     match self.tools.call(&tc.id, &name, &call_args_s).await {
-                                        Ok(s) => cap_tool_output(apply_after_tool_hook(&name, s)),
-                                        Err(e) => format!("ERROR: {e}"),
+                                        Ok(s) => {
+                                            // 重放成功 → 该调用不再是「未知」
+                                            unknown_outcome.remove(&replay_key);
+                                            cap_tool_output(apply_after_tool_hook(&name, s))
+                                        }
+                                        Err(e) => {
+                                            if is_timeout_error(&e) {
+                                                unknown_outcome.insert(replay_key.clone());
+                                            }
+                                            format!("ERROR: {e}")
+                                        }
                                     }
                                 } else {
                                     format!(
@@ -1109,6 +1135,9 @@ impl<'a> Agent<'a> {
                     continue;
                 }
                 // 审批：hooks/approve 钩子（smart approval）优先；不表态则按 needs_approval/白名单走用户确认
+                // 重放守卫（NOCA 式）：本轮里超时过（结果未知）的完全相同调用，即使有钩子放行/始终允许也必须重新问用户
+                let replay_key = replay_key_for(&tc.name, &tc.arguments);
+                let replay_unknown = unknown_outcome.contains(&replay_key);
                 let mut hook_allow_reason: Option<String> = None;
                 let mut hook_ask_reason: Option<String> = None;
                 if let Some(d) = smart_approve(&tc.name, &tc.arguments) {
@@ -1142,7 +1171,8 @@ impl<'a> Agent<'a> {
                 if needs_approval && allowed_always {
                     tracing::info!("在始终允许名单内，跳过审批: {}", tc.name);
                 }
-                let need_ask = hook_ask_reason.is_some()
+                let need_ask = replay_unknown
+                    || hook_ask_reason.is_some()
                     || (hook_allow_reason.is_none() && needs_approval && !allowed_always);
                 if need_ask {
                     let brief: String = tc.arguments.chars().take(500).collect();
@@ -1150,11 +1180,16 @@ impl<'a> Agent<'a> {
                         Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
                         None => String::new(),
                     };
+                    let replay_line = if replay_unknown {
+                        "\n⚠️ 上一次完全相同的调用超时了、有没有生效未知——这是重放，可能重复副作用；请先让助手用只读方式核实状态再允许"
+                    } else {
+                        ""
+                    };
                     let decision = match self.approve {
                         Some(ap) => {
                             let prompt = format!(
-                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
-                                tc.name, brief, hook_line
+                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
+                                tc.name, brief, hook_line, replay_line
                             );
                             tracing::info!("等待审批: {}", tc.name);
                             ap.ask(&prompt).await
@@ -1188,8 +1223,18 @@ impl<'a> Agent<'a> {
                         .map(|a| a["background"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
                 let out = match self.tools.call(&tc.id, &tc.name, &tc.arguments).await {
-                    Ok(s) => s,
-                    Err(e) => format!("ERROR: {e}"),
+                    Ok(s) => {
+                        // 重放成功 → 该调用不再是「未知」
+                        unknown_outcome.remove(&replay_key);
+                        s
+                    }
+                    Err(e) => {
+                        if is_timeout_error(&e) {
+                            // 超时强杀：副作用是否发生未知，记下以便拦截原样重放
+                            unknown_outcome.insert(replay_key.clone());
+                        }
+                        format!("ERROR: {e}")
+                    }
                 };
                 let out = cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
                 if bg_launched {
@@ -1748,7 +1793,7 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n";
+        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 收尾说「完成/已做好/已修复」前，逐条对照用户的每项需求，确认每条都有本轮真实的工具输出、文件内容或读取结果作依据；凭印象或推测说完成不算，没做/不确定就如实说。\n";
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
@@ -2054,6 +2099,23 @@ pub(crate) enum SmartDecision {
     Allow(String),
     Deny(String),
     Ask(String),
+}
+
+/// 规范化为可比较的参数串（JSON 对象键排序），用于「同一次调用」判定
+fn canonical_args(args_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(args_json)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| args_json.trim().to_string())
+}
+
+/// 「同一次调用」的重放键：工具名 + 规范化参数
+fn replay_key_for(name: &str, args_json: &str) -> String {
+    format!("{name}\u{1}{}", canonical_args(args_json))
+}
+
+/// 工具调用错误是否为「超时（已强杀，结果未知）」——重放需复核的信号
+fn is_timeout_error(e: &anyhow::Error) -> bool {
+    e.to_string().contains("超时")
 }
 
 /// 审批钩子：hooks/approve/*（stdin={"tool","arguments"}，env TOOL_NAME）
@@ -3081,6 +3143,27 @@ elif "ALLOWME" in cmd:
         }
         assert!(smart_approve_in(&dir, "terminal", &a("ls")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_outcome_replay_key_and_timeout_signal() {
+        // 参数键序不同 = 同一次调用（规范化后相等）
+        assert_eq!(
+            canonical_args(r#"{"b":1,"a":"x"}"#),
+            canonical_args(r#"{"a":"x","b":1}"#)
+        );
+        // 不同参数 → 不同 key
+        assert_ne!(canonical_args(r#"{"a":1}"#), canonical_args(r#"{"a":2}"#));
+        // 非 JSON 原样（去空白）不 panic
+        assert_eq!(canonical_args("  not json  "), "not json");
+        // 超时错误是「未知结果」信号；其他错误不是
+        assert!(is_timeout_error(&anyhow::anyhow!(
+            "工具 terminal 超时（已强制终止）。该调用是否已经产生副作用未知：……"
+        )));
+        assert!(!is_timeout_error(&anyhow::anyhow!("未知工具: foo")));
+        // 工具超时的错误文案必须带「未知/确认状态」语义（防止模型把超时当普通失败重放）
+        let msg = anyhow::anyhow!("工具 terminal 超时（已强制终止）。该调用是否已经产生副作用未知：重试前先用只读方式确认状态").to_string();
+        assert!(msg.contains("未知") && msg.contains("确认状态"));
     }
 
     #[test]

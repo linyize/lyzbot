@@ -11,6 +11,13 @@
   - CLI `lyzbot curator status|run [--apply]|archive|restore|pin|unpin|adopt|ledger|backup|rollback`；变更审计 `skills/.curator_ledger.jsonl`；归档前自动备份 `skills/.curator_backups/<ts>/`（保留 8 份，`rollback` 整目录回滚）
   - `skill_manage delete` 改为**归档**（不再直接删文件，数据不丢）；`skill_view` 正文后附**附属文件清单**（file_path 可读）；索引里 description 截断 80 字（`skills::DESC_LIMIT_DEF`）；`/skills` 显示已归档数；测试 103→107
 
+### Added
+- **NOCA 式「未知结果不盲目重放」**（借鉴 NVIDIA NOCA 的核心安全思想，最小实现）：
+  - 工具调用超时强杀后，错误文案明确「副作用是否已发生未知；重试前先用只读方式确认状态」（tools.rs），不再当普通失败
+  - 本轮内超时的调用记入 `unknown_outcome`（工具名+规范化参数）：完全相同的再次调用**强制重新过审批**（绕过 smart approval 钩子 / 由「始终允许」白名单），审批卡标注「这是重放，可能重复副作用」；不同参数不受影响；重放成功则清除标记；命中重放的调用不走并行路径
+  - 系统提示新增规则 11：说「完成/已修复」前逐条对照需求，每条须有本轮真实工具输出/文件/读取结果作依据
+  - `LYZBOT_TOOL_TIMEOUT_SECS` 可覆盖工具超时（默认 300s，测试用）；新增 e2e `tests/verify_replay_guard.sh`，单测 107→108
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式
