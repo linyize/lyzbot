@@ -67,6 +67,14 @@ impl Store {
                 PRIMARY KEY (session, flag)
             );
 
+            CREATE TABLE IF NOT EXISTS goals (
+                session    TEXT PRIMARY KEY,
+                text       TEXT NOT NULL,
+                state      TEXT NOT NULL DEFAULT 'active',  -- active|paused|blocked|complete
+                rounds     INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS usage (
                 day        TEXT NOT NULL,
                 session    TEXT NOT NULL,
@@ -389,6 +397,73 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    // ---- /goal 持久目标（学 dsh goal）----
+
+    /// (text, state, rounds, updated_at)
+    pub fn goal_get(&self, session: &str) -> Result<Option<(String, String, i64, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT text, state, rounds, updated_at FROM goals WHERE session=?1 LIMIT 1",
+        )?;
+        let r = stmt
+            .query_row(rusqlite::params![session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+            })
+            .ok();
+        Ok(r)
+    }
+
+    /// 设定/覆盖目标：state=active，rounds 清零
+    pub fn goal_set(&self, session: &str, text: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO goals(session, text, state, rounds, updated_at) VALUES (?1,?2,'active',0,?3)
+             ON CONFLICT(session) DO UPDATE SET text=excluded.text, state='active', rounds=0, updated_at=excluded.updated_at",
+            rusqlite::params![session, text, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn goal_set_state(&self, session: &str, state: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE goals SET state=?2, updated_at=?3 WHERE session=?1",
+            rusqlite::params![session, state, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 轮数 +1（原子），返回新轮数
+    pub fn goal_bump_round(&self, session: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE goals SET rounds=rounds+1, updated_at=?2 WHERE session=?1",
+            rusqlite::params![session, now()],
+        )?;
+        let n: i64 = c.query_row(
+            "SELECT rounds FROM goals WHERE session=?1",
+            rusqlite::params![session],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn goal_clear(&self, session: &str) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM goals WHERE session=?1", rusqlite::params![session])?;
+        Ok(n)
+    }
+
+    /// 全部目标 (session, text, state, rounds)（测试/诊断用）
+    pub fn goal_list(&self) -> Result<Vec<(String, String, String, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT session, text, state, rounds FROM goals ORDER BY session")?;
+        let rows: Vec<(String, String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     pub fn get_flag(&self, session: &str, flag: &str) -> Result<bool> {

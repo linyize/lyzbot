@@ -416,6 +416,18 @@ impl<'a> Agent<'a> {
                 "（系统提示：当前是[规划模式]。只允许只读操作（读文件、搜索、查看状态、跑只读命令）；禁止写入/修改文件、改配置、发消息、建定时任务、委派子代理等有副作用的动作——这些写进计划里。最终回复输出编号的执行计划（每步：做什么、涉及文件/命令、为什么），等用户确认后再执行；用户发 /plan off 退出规划模式。）",
             ));
         }
+        // /goal 持久目标（学 dsh goal）：active 目标 → 注入提示 + 结束标记协议
+        if let Ok(Some((gtext, gstate, ground, _))) = self.store.goal_get(session) {
+            if gstate == "active" {
+                let cap = self.cfg.goal_max_rounds.unwrap_or(crate::goals::DEFAULT_MAX_ROUNDS);
+                msgs.push(Message::text(
+                    "user",
+                    &format!(
+                        "（系统提示：本会话有一个长期目标（已完成 {ground} 轮，上限 {cap}）：{gtext}\n请继续推进它；用户的新指令优先于目标。目标真正达成时，在最终答复末尾单独一行写 [GOAL_COMPLETE]；确实无法继续时单独一行写 [GOAL_BLOCKED] <原因>——这些标记行不会展示给用户。）"
+                    ),
+                ));
+            }
+        }
         // 回归小结（学 Claude Code awaySummary）：用户隔了很久回来 → 用最近对话生成「上次进行到哪」注入上下文
         let away_hours = self.cfg.away_summary_hours.unwrap_or(8);
         if away_hours > 0 && gap_secs >= away_hours.saturating_mul(3600) && hist.len() >= 2 {
@@ -4484,6 +4496,7 @@ mod tests {
             owners: vec![],
             max_steps: None,
             turn_max_seconds: None,
+            goal_max_rounds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,

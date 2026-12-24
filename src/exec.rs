@@ -134,6 +134,7 @@ pub fn session_command(
         if stripped.starts_with('/') { stripped.trim() } else { t }
     };
     let lower = t.to_ascii_lowercase();
+    let cap = cfg.goal_max_rounds.unwrap_or(crate::goals::DEFAULT_MAX_ROUNDS);
     match lower.as_str() {
         "/new" | "/reset" | "/clear" | "新对话" | "清空对话" | "重新开始" => {
             Some(match store.clear_session(session) {
@@ -244,9 +245,118 @@ pub fn session_command(
             Ok(_) => "📝 已退出规划模式，恢复正常执行".to_string(),
             Err(e) => format!("退出规划模式失败: {e}"),
         }),
+        "/goal" => Some(goal_command("", store, session, cap)),
+        _ if lower.starts_with("/goal ") || lower.starts_with("/goal\t") => {
+            Some(goal_command(&t[5..], store, session, cap))
+        }
         "/btw" => Some(BTW_HELP.to_string()),
         "/help" | "帮助" | "/帮助" => Some(help_text()),
         _ => None,
+    }
+}
+
+fn goal_status_text(store: &crate::store::Store, session: &str, cap: usize) -> String {
+    match store.goal_get(session) {
+        Ok(Some((text, state, rounds, _))) => {
+            let st_cn = match state.as_str() {
+                "active" => "进行中",
+                "paused" => "已暂停",
+                "blocked" => "已阻塞",
+                "complete" => "已完成",
+                s => s,
+            };
+            let armed = if crate::goals::is_armed(session) {
+                "已武装（会自动续跑）"
+            } else {
+                "未武装（进程重启后需 /goal resume 才继续）"
+            };
+            format!(
+                "🎯 目标[{st_cn}]（第 {rounds}/{cap} 轮，{armed}）：{text}\n命令：/goal pause｜/goal resume｜/goal done｜/goal clear｜/goal <新目标文本>"
+            )
+        }
+        Ok(None) => "没有进行中的目标。用法：/goal <目标文本>（设定并自动续跑，最多 {N} 轮）｜/goal pause｜/goal resume｜/goal done｜/goal clear"
+            .replace("{N}", &cap.to_string()),
+        Err(e) => format!("goal 查询失败: {e}"),
+    }
+}
+
+/// /goal 子命令：rest = "/goal " 之后的内容（保留原始大小写）
+fn goal_command(rest: &str, store: &crate::store::Store, session: &str, cap: usize) -> String {
+    let t = rest.trim();
+    let low = t.to_ascii_lowercase();
+    match low.as_str() {
+        "" => goal_status_text(store, session, cap),
+        "pause" => match store.goal_get(session) {
+            Ok(Some(_)) => {
+                let _ = store.goal_set_state(session, "paused");
+                crate::goals::disarm(session);
+                "⏸ 目标已暂停（/goal resume 恢复）".to_string()
+            }
+            Ok(None) => "没有可暂停的目标".to_string(),
+            Err(e) => format!("goal 查询失败: {e}"),
+        },
+        "resume" => match store.goal_get(session) {
+            Ok(Some((text, state, _, _))) => {
+                if state == "complete" {
+                    "目标已完成；要新目标请发 /goal <新文本>".to_string()
+                } else {
+                    // 重新武装并清零轮数（阻塞/上限后 resume 视为新预算，学 dsh 的 raise-cap 提醒）
+                    match store.goal_set(session, &text) {
+                        Ok(_) => {
+                            crate::goals::arm(session);
+                            format!("▶️ 目标已恢复并武装（轮数清零，最多 {cap} 轮自动续跑）")
+                        }
+                        Err(e) => format!("恢复失败: {e}"),
+                    }
+                }
+            }
+            Ok(None) => "没有可恢复的目标（先 /goal <目标文本> 设定）".to_string(),
+            Err(e) => format!("goal 查询失败: {e}"),
+        },
+        "done" | "complete" => match store.goal_get(session) {
+            Ok(Some(_)) => {
+                let _ = store.goal_set_state(session, "complete");
+                crate::goals::disarm(session);
+                "✅ 目标已标记完成，停止自动续跑".to_string()
+            }
+            Ok(None) => "没有目标".to_string(),
+            Err(e) => format!("goal 查询失败: {e}"),
+        },
+        "clear" => match store.goal_clear(session) {
+            Ok(n) if n > 0 => {
+                crate::goals::disarm(session);
+                "🗑 目标已清除".to_string()
+            }
+            Ok(_) => "没有目标".to_string(),
+            Err(e) => format!("清除失败: {e}"),
+        },
+        _ if low == "block" || low.starts_with("block ") => {
+            match store.goal_get(session) {
+                Ok(Some(_)) => {
+                    let _ = store.goal_set_state(session, "blocked");
+                    crate::goals::disarm(session);
+                    format!("⛔ 目标已标记阻塞{}", if t.len() > 5 { format!("：{}", t[5..].trim()) } else { String::new() })
+                }
+                Ok(None) => "没有目标".to_string(),
+                Err(e) => format!("goal 查询失败: {e}"),
+            }
+        }
+        _ => {
+            // 设定/覆盖目标（原始大小写文本）
+            if t.chars().count() > crate::goals::GOAL_TEXT_MAX {
+                format!("目标太长（上限 {} 字）", crate::goals::GOAL_TEXT_MAX)
+            } else {
+                match store.goal_set(session, t) {
+                    Ok(_) => {
+                        crate::goals::arm(session);
+                        format!(
+                            "🎯 已设定目标并武装（最多 {cap} 轮自动续跑）：{t}\n每轮把进展发给你；达成时模型写 [GOAL_COMPLETE] 自动停；/goal pause 随时暂停。"
+                        )
+                    }
+                    Err(e) => format!("设定失败: {e}"),
+                }
+            }
+        }
     }
 }
 
@@ -265,6 +375,7 @@ fn help_text() -> String {
         "/status — 会话状态（模型/消息数/摘要）",
         "/plan [on|off] — 规划模式：只读调研并给执行计划，不执行改动",
         "/btw <问题> — 旁路提问：一次性回答，不进历史、不打断在跑任务、无工具",
+        "/goal <目标> — 持久目标：设定后自动续跑（最多 N 轮）；pause/resume/done/clear 管理",
         "/<技能名> [请求] — 直接调用某个技能（/skills 看名单）",
         "/agents — 本会话执行中的任务数",
         "/skills — 已装技能列表",
@@ -278,6 +389,72 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_command_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_goalcmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": {"api_base": "http://x", "api_key": "k", "model": "m"},
+            "goal_max_rounds": 5
+        }))
+        .unwrap();
+        let s = "test:goal:cmd";
+        // 初始状态
+        let r = session_command("/goal", &st, &cfg, s).unwrap();
+        assert!(r.contains("没有进行中的目标"), "{r}");
+        // 设定目标 → active + armed + rounds 0
+        let r = session_command("/goal 把 A 和 B 处理完", &st, &cfg, s).unwrap();
+        assert!(r.contains("已设定目标并武装") && r.contains("最多 5 轮"), "{r}");
+        assert!(crate::goals::is_armed(s));
+        let (text, state, rounds, _) = st.goal_get(s).unwrap().unwrap();
+        assert_eq!(text, "把 A 和 B 处理完");
+        assert_eq!(state, "active");
+        assert_eq!(rounds, 0);
+        // 参数大小写保留
+        assert!(st.goal_get(s).unwrap().unwrap().0.contains("A 和 B"));
+        // bump 轮数 + /goal 状态
+        st.goal_bump_round(s).unwrap();
+        let r = session_command("/goal", &st, &cfg, s).unwrap();
+        assert!(r.contains("进行中") && r.contains("1/5") && r.contains("已武装"), "{r}");
+        // pause → 解除武装
+        let r = session_command("/goal pause", &st, &cfg, s).unwrap();
+        assert!(r.contains("暂停"), "{r}");
+        assert!(!crate::goals::is_armed(s));
+        assert_eq!(st.goal_get(s).unwrap().unwrap().1, "paused");
+        // resume → active + armed + 轮数清零
+        let r = session_command("/goal resume", &st, &cfg, s).unwrap();
+        assert!(r.contains("已恢复并武装"), "{r}");
+        assert!(crate::goals::is_armed(s));
+        assert_eq!(st.goal_get(s).unwrap().unwrap().2, 0);
+        // block
+        let r = session_command("/goal block 缺权限", &st, &cfg, s).unwrap();
+        assert!(r.contains("阻塞") && r.contains("缺权限"), "{r}");
+        assert_eq!(st.goal_get(s).unwrap().unwrap().1, "blocked");
+        assert!(!crate::goals::is_armed(s));
+        // done
+        session_command("/goal resume", &st, &cfg, s).unwrap();
+        let r = session_command("/goal done", &st, &cfg, s).unwrap();
+        assert!(r.contains("已标记完成"), "{r}");
+        assert_eq!(st.goal_get(s).unwrap().unwrap().1, "complete");
+        // resume 已完成 → 提示新目标
+        let r = session_command("/goal resume", &st, &cfg, s).unwrap();
+        assert!(r.contains("已完成"), "{r}");
+        // clear
+        let r = session_command("/goal clear", &st, &cfg, s).unwrap();
+        assert!(r.contains("已清除"), "{r}");
+        assert!(st.goal_get(s).unwrap().is_none());
+        // 太长目标
+        let long = format!("/goal {}", "x".repeat(600));
+        let r = session_command(&long, &st, &cfg, s).unwrap();
+        assert!(r.contains("目标太长"), "{r}");
+        // 帮助有 /goal
+        let h = session_command("/help", &st, &cfg, s).unwrap();
+        assert!(h.contains("/goal <目标>"), "{h}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn skills_command_flags_annotate() {
@@ -408,6 +585,7 @@ mod tests {
             owners: vec![],
             max_steps: None,
             turn_max_seconds: None,
+            goal_max_rounds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,

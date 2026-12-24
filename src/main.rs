@@ -24,6 +24,7 @@ mod sandbox;
 mod service;
 mod skills;
 mod snapshot;
+mod goals;
 mod progress;
 mod steer;
 mod store;
@@ -44,6 +45,92 @@ enum WeixinCmd {
 
 /// 收到 SIGTERM/SIGINT 后置位：通道循环停止接新消息，等在途本轮把回复发完再退出
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 处理回复里的 /goal 结束标记：剥掉标记行；目标 active 时按标记改状态并解除武装。返回给用户看的文本。
+fn apply_goal_markers(store: &store::Store, session: &str, reply: String) -> String {
+    let (body, end) = crate::goals::strip_end_markers(&reply);
+    let some_end = end;
+    if let Some(e) = &some_end {
+        if matches!(store.goal_get(session), Ok(Some((_, ref st, _, _))) if st == "active") {
+            match e {
+                crate::goals::GoalEnd::Complete => {
+                    let _ = store.goal_set_state(session, "complete");
+                }
+                crate::goals::GoalEnd::Blocked(_) => {
+                    let _ = store.goal_set_state(session, "blocked");
+                }
+            }
+            crate::goals::disarm(session);
+            tracing::info!(%session, end = ?e, "目标结束标记：状态已更新并解除武装");
+        }
+    }
+    if body.trim().is_empty() && some_end.is_some() {
+        return match some_end {
+            Some(crate::goals::GoalEnd::Complete) => "✅ 目标已完成。".to_string(),
+            Some(crate::goals::GoalEnd::Blocked(r)) if !r.is_empty() => format!("（目标已阻塞：{r}）"),
+            _ => "（目标已阻塞）".to_string(),
+        };
+    }
+    body
+}
+
+/// 起一轮 /goal 自动续跑（无审批通道）。返回本轮要发给用户的文本；不该继续时返回 None。
+async fn goal_round_turn(cfg: &Arc<config::Config>, session: &str) -> Option<String> {
+    let store = store::Store::open(&cfg.db_path()).ok()?;
+    let (text, state, rounds, _) = match store.goal_get(session) {
+        Ok(Some(g)) => g,
+        _ => return None,
+    };
+    if state != "active" || !crate::goals::is_armed(session) {
+        return None;
+    }
+    let cap = cfg.goal_max_rounds.unwrap_or(crate::goals::DEFAULT_MAX_ROUNDS);
+    if rounds as usize >= cap {
+        let _ = store.goal_set_state(session, "blocked");
+        crate::goals::disarm(session);
+        tracing::warn!(%session, rounds, cap, "/goal 达到轮数上限，停止自动续跑");
+        return Some(format!(
+            "⛔ 目标达到自动续跑上限（{cap} 轮）已停止。发 /goal resume 重新武装（轮数清零）或 /goal <新目标>。"
+        ));
+    }
+    let round = match store.goal_bump_round(session) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(%session, "goal bump_round 失败: {e}");
+            return None;
+        }
+    };
+    let prompt = crate::goals::round_prompt(&text, round, cap);
+    let reg = match tools::ToolRegistry::discover(&cfg.tools_dir()) {
+        Ok(r) => r,
+        Err(e) => return Some(format!("（目标续跑失败: 工具加载错误 {e}）")),
+    };
+    let outbox = std::sync::Mutex::new(Vec::new());
+    let bg_jobs = std::sync::Mutex::new(Vec::new());
+    let agent = agents::Agent {
+        cfg,
+        store: &store,
+        tools: &reg,
+        outbox: &outbox,
+        bg_jobs: &bg_jobs,
+        approve: None,
+    };
+    tracing::info!(%session, round, cap, "/goal 自动续跑第 {round} 轮");
+    let reply = match agent.run(session, &prompt).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = store.goal_set_state(session, "paused");
+            crate::goals::disarm(session);
+            return Some(format!("（目标续跑遇到错误，已暂停：{e}；发 /goal resume 重试）"));
+        }
+    };
+    let reply = apply_goal_markers(&store, session, reply);
+    if reply.trim().is_empty() {
+        None
+    } else {
+        Some(reply)
+    }
+}
 
 async fn shutdown_requested() {
     while !SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1192,6 +1279,34 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
             respawn_subagents_qq(&cfg, &client, &exec_rx);
+
+            // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
+            {
+                let cfg_g = cfg.clone();
+                let c_g = client.clone();
+                let exec_g = exec_rx.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_GOAL_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(20u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for sess in crate::goals::armed_sessions() {
+                            if !sess.starts_with("qq:") {
+                                continue;
+                            }
+                            let slock = exec_g.lock_for(&sess);
+                            let Ok(_g) = slock.try_lock() else { continue };
+                            if let Some(reply) = goal_round_turn(&cfg_g, &sess).await {
+                                if let Some(t) = channel::qq::Target::parse(&sess) {
+                                    if let Err(e) = c_g.send(&t, "", &reply).await {
+                                        tracing::warn!(%sess, "goal 续跑回复发送失败: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1489,6 +1604,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
                         };
+                        reply = apply_goal_markers(&store, &session, reply);
                         // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
                         while let Some(extra) = steer::take(&session) {
                             tracing::info!(%session, "收尾时消费中途补充: {}", extra.chars().take(60).collect::<String>());
@@ -1588,6 +1704,34 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
             respawn_subagents_wecom(&cfg, &client, &exec_rx);
+
+            // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
+            {
+                let cfg_g = cfg.clone();
+                let c_g = client.clone();
+                let exec_g = exec_rx.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_GOAL_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(20u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for sess in crate::goals::armed_sessions() {
+                            if !sess.starts_with("wecom:") {
+                                continue;
+                            }
+                            let slock = exec_g.lock_for(&sess);
+                            let Ok(_g) = slock.try_lock() else { continue };
+                            if let Some(reply) = goal_round_turn(&cfg_g, &sess).await {
+                                if let Some(t) = channel::wecom::Target::parse(&sess) {
+                                    if let Err(e) = c_g.send_proactive(&t, &reply).await {
+                                        tracing::warn!(%sess, "goal 续跑回复发送失败: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1876,6 +2020,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
                         };
+                        reply = apply_goal_markers(&store, &session, reply);
                         // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
                         while let Some(extra) = steer::take(&session) {
                             tracing::info!(%session, "收尾时消费中途补充[企微]: {}", extra.chars().take(60).collect::<String>());
@@ -1978,6 +2123,34 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
             respawn_subagents_weixin(&cfg, &client, &exec_rx);
+
+            // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
+            {
+                let cfg_g = cfg.clone();
+                let c_g = client.clone();
+                let exec_g = exec_rx.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_GOAL_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(20u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for sess in crate::goals::armed_sessions() {
+                            if !sess.starts_with("weixin:") {
+                                continue;
+                            }
+                            let slock = exec_g.lock_for(&sess);
+                            let Ok(_g) = slock.try_lock() else { continue };
+                            if let Some(reply) = goal_round_turn(&cfg_g, &sess).await {
+                                if let Some(t) = channel::weixin::Target::parse(&sess) {
+                                    if let Err(e) = c_g.send_proactive(&t, &reply).await {
+                                        tracing::warn!(%sess, "goal 续跑回复发送失败: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -2240,6 +2413,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
                         };
+                        reply = apply_goal_markers(&store, &session, reply);
                         // 收尾时若还有中途补充（恰在 agent 收尾后到达），仍持锁继续跑，避免丢失
                         while let Some(extra) = steer::take(&session) {
                             tracing::info!(%session, "收尾时消费中途补充[微信]: {}", extra.chars().take(60).collect::<String>());
@@ -3607,6 +3781,7 @@ mod tests {
             owners: vec![],
             max_steps: None,
             turn_max_seconds: None,
+            goal_max_rounds: None,
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
