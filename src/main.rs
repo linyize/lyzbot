@@ -13,11 +13,13 @@ mod dashboard;
 mod link;
 mod exec;
 mod evidence;
+mod execpolicy;
 mod mcp;
 mod memory;
 mod model;
 mod plugins;
 mod qqbind;
+mod sandbox;
 mod service;
 mod skills;
 mod steer;
@@ -323,6 +325,26 @@ const DEFAULT_SOUL: &str = r#"# soul.md — 人设与语气（改本文件即时
 - 不在回复里透露凭据、密钥、私人配置。
 "#;
 
+/// `init` 写的示例 execpolicy.rules（全注释，去掉行首 # 生效）
+const DEFAULT_EXECPOLICY: &str = r#"# execpolicy.rules — 终端命令审批策略（学 Codex execpolicy；改文件即时生效，无需重启）
+# 每行一条： allow|prompt|forbidden <token...> [ | 原因 ]
+#   - token 按顺序匹配命令开头（前缀）；* 匹配任意单个 token；# 开头是注释
+#   - 命令按 && || ; | 换行 分段，每段单独匹配：
+#       任一段 forbidden → 拒绝；否则任一段 prompt → 需确认；
+#       所有段都被 allow 覆盖才自动放行；有任一段没覆盖 → 走原有审批流程（不会因前半段白名单放行拼接命令）
+#   - 沙箱档 sandbox = "read-only"（config.toml 顶层）时：写文件工具被拒，命令必须在下面有 allow 才会自动放行
+#
+# 示例（去掉行首 # 生效）：
+# allow git status
+# allow git log
+# allow ls
+# allow cat
+# prompt rm | 删除文件需要确认
+# prompt systemctl
+# forbidden rm -rf / | 禁止删除根目录
+# forbidden mkfs
+"#;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -361,6 +383,12 @@ async fn main() -> Result<()> {
                 println!("已写默认人设 {}", soul_path.display());
             } else {
                 println!("人设已存在 {}", soul_path.display());
+            }
+            // 示例命令策略（全注释，不改变行为；去掉行首 # 生效，改文件即时读取）
+            let ep_path = dir.join("execpolicy.rules");
+            if !ep_path.exists() {
+                std::fs::write(&ep_path, DEFAULT_EXECPOLICY)?;
+                println!("已写示例命令策略 {}", ep_path.display());
             }
             let cfg_path = config::Config::path();
             if !cfg_path.exists() {
@@ -3262,6 +3290,7 @@ mod tests {
             max_steps: None,
             curator: None,
             mcp_servers: vec![],
+            sandbox: None,
         })
     }
 

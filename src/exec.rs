@@ -282,6 +282,7 @@ mod tests {
             max_steps: None,
             curator: None,
             mcp_servers: vec![],
+            sandbox: None,
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
         (cfg, st, dir)

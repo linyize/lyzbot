@@ -827,7 +827,7 @@ impl<'a> Agent<'a> {
                                 // smart approval 钩子优先
                                 let mut hook_allow = false;
                                 let mut hook_ask: Option<String> = None;
-                                if let Some(sd) = smart_approve(&name, &call_args_s) {
+                                if let Some(sd) = smart_approve(self.cfg, &name, &call_args_s) {
                                     match sd {
                                         SmartDecision::Allow(r) => {
                                             tracing::info!("smart approval 自动放行 {name}：{r}");
@@ -1349,7 +1349,7 @@ impl<'a> Agent<'a> {
                 let replay_unknown = unknown_outcome.contains(&replay_key);
                 let mut hook_allow_reason: Option<String> = None;
                 let mut hook_ask_reason: Option<String> = None;
-                if let Some(d) = smart_approve(&tc.name, &tc.arguments) {
+                if let Some(d) = smart_approve(self.cfg, &tc.name, &tc.arguments) {
                     match d {
                         SmartDecision::Allow(r) => {
                             tracing::info!("smart approval 自动放行 {}：{}", tc.name, r);
@@ -1664,7 +1664,7 @@ impl<'a> Agent<'a> {
                     return false;
                 }
             }
-            matches!(smart_approve(&tc.name, &tc.arguments), None)
+            matches!(smart_approve(self.cfg, &tc.name, &tc.arguments), None)
         })
     }
 
@@ -2002,7 +2002,7 @@ impl<'a> Agent<'a> {
                     Some(d) => {
                         // smart approval 钩子：deny 直接拒；allow 即使 needs_approval 也放行
                         let mut hook_allow = false;
-                        if let Some(sd) = smart_approve(&tc.name, &tc.arguments) {
+                        if let Some(sd) = smart_approve(self.cfg, &tc.name, &tc.arguments) {
                             match sd {
                                 SmartDecision::Deny(r) => {
                                     tracing::info!("smart approval 拒绝(子代理) {}：{}", tc.name, r);
@@ -2076,6 +2076,15 @@ impl<'a> Agent<'a> {
         if let Some(g) = git_brief(&cwd) {
             p.push_str(&format!("- git：{g}\n"));
         }
+        let sb_mode = crate::sandbox::SandboxMode::parse(self.cfg.sandbox.as_deref().unwrap_or(""))
+            .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
+        if sb_mode != crate::sandbox::SandboxMode::WorkspaceWrite {
+            p.push_str(&format!(
+                "- 沙箱模式：{}（{}）\n",
+                sb_mode.as_str(),
+                sb_mode.hint_cn()
+            ));
+        }
         // 自我信息：被问「你是谁/什么模型/能做什么」时如实回答（含当前模型、真实能力）
         let model_name = model::effective_model(&self.cfg.model);
         p.push_str(&format!(
@@ -2110,6 +2119,14 @@ impl<'a> Agent<'a> {
             p.push_str("\n[自定义设定 soul.md]\n");
             p.push_str(&soul);
             p.push('\n');
+        }
+        // 项目指令：AGENTS.md 层级发现（学 Codex；cwd 起逐级向上，最多 4 个 / 各 1500 字 / 共 4000 字）
+        let agents_md = collect_agents_md(&cwd);
+        if !agents_md.is_empty() {
+            p.push_str("\n[项目指令 AGENTS.md]（自动发现自当前目录层级，遵从其中的约定）\n");
+            for (path, body) in &agents_md {
+                p.push_str(&format!("\n# {}\n{}\n", path.display(), body));
+            }
         }
         if let Some(s) = summary {
             p.push_str("\n[更早对话的摘要]\n");
@@ -2247,6 +2264,40 @@ fn git_brief(dir: &std::path::Path) -> Option<String> {
     } else {
         format!("{branch}（干净）")
     })
+}
+
+/// AGENTS.md 层级发现（学 Codex）：从 cwd 起逐级向上找 AGENTS.md，最多 4 个文件（由近到远），
+/// 每个最多 1500 字、合计 4000 字；按「远 → 近」顺序返回（近的在后）
+pub fn collect_agents_md(cwd: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+    const MAX_FILES: usize = 4;
+    const PER_FILE: usize = 1500;
+    const TOTAL: usize = 4000;
+    let mut found: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for dir in cwd.ancestors() {
+        let p = dir.join("AGENTS.md");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            let t: String = s.trim().chars().take(PER_FILE).collect();
+            if !t.is_empty() {
+                found.push((p, t));
+                if found.len() >= MAX_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    found.reverse();
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for (p, t) in found {
+        let remain = TOTAL.saturating_sub(total);
+        if remain == 0 {
+            break;
+        }
+        let body: String = t.chars().take(remain).collect();
+        total += body.chars().count();
+        out.push((p, body));
+    }
+    out
 }
 
 /// 从子代理输出里提取 JSON（容忍 ```json 代码块包裹 / 前后有说明文字）
@@ -2471,10 +2522,38 @@ fn is_timeout_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("超时")
 }
 
-/// 审批钩子：hooks/approve/*（stdin={"tool","arguments"}，env TOOL_NAME）
-/// stdout JSON {"decision":"allow"|"deny"|"ask","reason":"..."}；首个有表态的钩子生效；
+/// 审批链（从最前开始）：① 沙箱语义档 + 内置 execpolicy（<data_dir>/execpolicy.rules，学 Codex）
+/// → ② hooks/approve/*（stdin={"tool","arguments"}，env TOOL_NAME；stdout JSON
+/// {"decision":"allow"|"deny"|"ask","reason":"..."}，首个有表态的钩子生效）
 /// ask → 走用户确认流程；空输出/非 JSON/无钩子 → 不表态（沿用 needs_approval/白名单）
-fn smart_approve(tool: &str, args_json: &str) -> Option<SmartDecision> {
+fn smart_approve(cfg: &crate::config::Config, tool: &str, args_json: &str) -> Option<SmartDecision> {
+    let mode = crate::sandbox::SandboxMode::parse(cfg.sandbox.as_deref().unwrap_or(""))
+        .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
+    // execpolicy 只作用于命令类工具（terminal / ssh_exec），其它工具不读规则
+    let policy = if tool == "terminal" || tool == "ssh_exec" {
+        serde_json::from_str::<serde_json::Value>(args_json)
+            .ok()
+            .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
+            .and_then(|c| crate::execpolicy::evaluate_data_dir(&c))
+    } else {
+        None
+    };
+    use crate::sandbox::Gate;
+    if let Some(g) = crate::sandbox::gate(mode, tool, policy.as_ref()) {
+        return Some(match g {
+            Gate::Allow(r) => SmartDecision::Allow(r),
+            Gate::Ask(r) => SmartDecision::Ask(r),
+            Gate::Deny(r) => SmartDecision::Deny(r),
+        });
+    }
+    if let Some(p) = &policy {
+        use crate::execpolicy::Verdict;
+        return Some(match p.verdict {
+            Verdict::Allow => SmartDecision::Allow(p.reason.clone()),
+            Verdict::Prompt => SmartDecision::Ask(p.reason.clone()),
+            Verdict::Forbidden => SmartDecision::Deny(p.reason.clone()),
+        });
+    }
     smart_approve_in(&crate::config::data_dir().join("hooks").join("approve"), tool, args_json)
 }
 
@@ -3341,6 +3420,7 @@ mod tests {
             max_steps: None,
             curator: None,
             mcp_servers: vec![],
+            sandbox: None,
         };
         let st = Store::open(&cfg.db_path()).unwrap();
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();
@@ -3384,6 +3464,29 @@ mod tests {
             assert!(g2.contains("未提交改动"), "有未跟踪文件应显示脏: {g2}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_md_walk_up_and_caps() {
+        let root = std::env::temp_dir().join(format!("lyzbot_agentsmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep = root.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "ROOT 规则").unwrap();
+        std::fs::write(root.join("a/b/AGENTS.md"), "B 规则").unwrap();
+        std::fs::write(deep.join("AGENTS.md"), "C 规则").unwrap();
+        let got = collect_agents_md(&deep);
+        // 远 → 近：root、a/b、a/b/c 三层都找到（cwd=deep 这层也含）
+        assert_eq!(got.len(), 3, "应找到 3 个: {got:?}");
+        assert!(got[0].1.contains("ROOT"));
+        assert!(got[1].1.contains("B 规则"));
+        assert!(got[2].1.contains("C 规则"));
+        // 超长截断：1500 字/文件
+        std::fs::write(deep.join("AGENTS.md"), "甲".repeat(3000)).unwrap();
+        let got = collect_agents_md(&deep);
+        let c = got.iter().find(|(p, _)| p == &deep.join("AGENTS.md")).unwrap();
+        assert!(c.1.chars().count() <= 1500, "单文件应截到 1500 字");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

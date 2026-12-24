@@ -49,6 +49,9 @@ pub struct Config {
     /// 技能生命周期维护（curator）
     #[serde(default)]
     pub curator: Option<CuratorCfg>,
+    /// 沙箱语义档（学 Codex SandboxPolicy）：read-only / workspace-write（默认）/ danger-full-access
+    #[serde(default)]
+    pub sandbox: Option<String>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）
