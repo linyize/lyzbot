@@ -117,8 +117,41 @@ fn snippet_in_results(snippet: &str, results: &[String]) -> bool {
         .any(|r| r.contains(snip) || collapse_ws(r).contains(&snip_ws))
 }
 
-/// 校验一个证据引用
+/// 容错候选：弱模型常在证据值后附解释文字，例如
+/// `tool:terminal（首次运行输出「-2」）`、`file:/tmp/x/q.txt（write_text_file 返回…）`、
+/// `tool:terminal，本轮输出…`、`tool:terminal 输出 42`。
+/// 严格校验失败后，逐个尝试截掉后面的说明再校验（截断点：全/半角括号、逗号、分号、句号、空白）。
+fn ref_head_candidates(r: &str) -> Vec<&str> {
+    const CUT: &[char] = &['（', '(', '，', ',', '；', ';', '。', ' ', '\t'];
+    let mut out = Vec::new();
+    for ch in CUT {
+        if let Some(i) = r.find(*ch) {
+            let head = r[..i].trim().trim_end_matches([':', '：']).trim();
+            if !head.is_empty() && head != r && !out.contains(&head) {
+                out.push(head);
+            }
+        }
+    }
+    out
+}
+
+/// 校验一个证据引用（严格解析 + 尾部说明容错；容错失败时仍报原文的错误）
 fn validate_ref(r: &str, ctx: &Context) -> Result<(), String> {
+    match validate_ref_strict(r, ctx) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            for h in ref_head_candidates(r) {
+                if validate_ref_strict(h, ctx).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 严格校验一个证据引用（不做尾部说明容错）
+fn validate_ref_strict(r: &str, ctx: &Context) -> Result<(), String> {
     let r = r.trim().trim_matches('`').trim();
     if r.is_empty() {
         return Err("空证据".to_string());
@@ -295,6 +328,38 @@ mod tests {
         // 越界：无法识别的证据形
         let t7 = "好了<evidence>\n- 需求：x | 证据：我觉得没问题\n</evidence>";
         assert!(!check(t7, &c).ok);
+    }
+
+    #[test]
+    fn trailing_notes_tolerated() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_ev_note_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("q.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let (ok, results) = ctx_ok();
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        // 括号说明：file:/path（…）
+        let t1 = format!(
+            "完成<evidence>\n- 需求：写入 | 证据：file:{}（本轮 write_text_file 返回「已写入」）\n</evidence>",
+            file.display()
+        );
+        let o = check(&t1, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 逗号说明：tool:terminal，本轮输出…
+        let t2 = "完成<evidence>\n- 需求：跑命令 | 证据：tool:terminal，本轮成功执行 find …\n</evidence>";
+        let o = check(t2, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 空格说明 + 大小写
+        let t3 = "完成<evidence>\n- 需求：跑命令 | 证据：tool:Terminal 输出 42\n</evidence>";
+        assert!(check(t3, &c).ok);
+        // 幻觉工具名 + 说明 仍必须失败
+        let t4 = "完成<evidence>\n- 需求：跑命令 | 证据：tool:web_fetch（我其实调过）\n</evidence>";
+        let o = check(t4, &c);
+        assert!(!o.ok && o.errors[0].contains("没有成功调用过"));
+        // 不存在的路径 + 说明 仍必须失败
+        let t5 = "完成<evidence>\n- 需求：x | 证据：file:/no/such/file（其实存在）\n</evidence>";
+        assert!(!check(t5, &c).ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

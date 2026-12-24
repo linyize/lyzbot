@@ -29,10 +29,12 @@ def main():
             return False
 
     if not (_under(real, tmp) or _under(real, home)):
-        return {"type": "result", "ok": False, "text": "只允许写临时目录或主目录下"}
+        return {"type": "result", "ok": False,
+                "text": f"只允许写临时目录({tmp})或主目录({home})下，收到: {path}（改到这两个目录内再写）"}
     parts = re.split(r"[\\/]", real)
     if any(p in SENSITIVE for p in parts):
-        return {"type": "result", "ok": False, "text": "该路径属于敏感目录，拒绝写入"}
+        return {"type": "result", "ok": False,
+                "text": f"该路径属于敏感目录（{('/'.join(x for x in parts if x in SENSITIVE))}），拒绝写入；换到 /tmp 或主目录下普通路径"}
     os.makedirs(os.path.dirname(real), exist_ok=True)
     if os.path.isdir(real):
         return {"type": "result", "ok": False, "text": "目标是目录，不能写"}

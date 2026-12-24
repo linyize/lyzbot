@@ -3,7 +3,7 @@
 args: {"pattern": "...", "path": "~"(可选), "target": "content"|"files"(默认content),
        "glob": "*.py"(可选), "limit": 50}
 """
-import sys, json, subprocess, shutil
+import os, sys, json, subprocess, shutil
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
             lines = [l for l in lines if pattern.lower() in l.rsplit("/", 1)[-1].lower()]
     else:
         if rg:
-            cmd = [rg, "-n", "--no-heading", "--max-count", "5", pattern, path]
+            cmd = [rg, "-n", "--no-heading", pattern, path]
             if args.get("glob"):
                 cmd += ["--glob", args["glob"]]
         else:

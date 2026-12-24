@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- **evidence 证据块对弱模型的容错**（本机 35B 实测暴露：9 任务 43 请求里 8 次打回全因模型在证据值后附解释）：
+  `tool:terminal（首次运行输出「-2」）` / `file:/tmp/x（write_text_file 返回…）` / `tool:terminal，本轮输出…` 这类带尾部说明的证据，严格校验失败后逐个截掉说明（全/半角括号、逗号、分号、句号、空白处）重试；幻觉工具名 / 不存在的路径仍判失败；单测 152→153（`trailing_notes_tolerated`）
+- `tools/search_files.py`：补 `import os`（模型省略 path 时 `NameError` 崩）；去掉 `rg --max-count 5` 静默截断（每文件最多 5 条且无提示，弱模型据此漏报条数；现按 `limit`（默认 50）截并在超限时注明总数）
+- `tools/write_text_file.py`：拒绝文案写明允许的目录（临时目录/主目录实际路径）与敏感目录名，弱模型不再为此反复探测
+
 ### Added
 - **多供应商配置 + `/model` 热切换**（外部 API 与本机模型服务皆可，无需重启）：
   - 新配置段 `[[model.providers]]`（`name` + `api_base` + `api_key` + `model` + 可选 `reasoning_effort`/`web_tools`，api_key 允许空串以适配本机 llama-server/Ollama）
