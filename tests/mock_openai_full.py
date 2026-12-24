@@ -85,6 +85,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":"scenario exhausted"}')
             return
+        # 自定义 HTTP 状态 + 响应头（如 429 + Retry-After，测试重试退避）
+        if item.get("http_status"):
+            self.send_response(item["http_status"])
+            for k, v in (item.get("headers") or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         # 非流式请求（如历史压缩）返回普通 JSON；流式返回 SSE
         try:
             stream_req = json.loads(raw).get("stream", False)

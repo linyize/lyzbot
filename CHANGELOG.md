@@ -121,6 +121,12 @@
   - 结束协议：模型在回复末尾单独一行写 `[GOAL_COMPLETE]` / `[GOAL_BLOCKED] <原因>` → apply_goal_markers 剥离标记行、改状态、解除武装；普通回合与目标轮都生效；goal active 时 run() 注入目标提示
   - 单测 144→147（goals 标记解析/武装、store goals CRUD、exec /goal 全生命周期）；e2e `tests/verify_batch15.sh`（ack→2 轮自动续跑→完成停、轮数/状态断言）
 
+### Added
+- **提速两项（学 Codex 共享 HTTP client + dsh Retry-After）**：
+  - `model.rs` 进程内共享 `reqwest::Client`（`LazyLock`，pool_max_idle_per_host=8 / tcp_keepalive=60s / tcp_nodelay）——之前每次请求 `Client::new()` 重建连接池，每个 step、每次重试都要重新 TCP+TLS 握手（~50–150ms/次）
+  - 429/5xx 重试支持 `Retry-After` 头（秒数/小数秒或 IMF-fixdate/asctime HTTP-date，自解析零依赖；封顶 300s，过去时间/垃圾值回落默认 1/3/8s 退避；日志标注「服务端 Retry-After」）
+  - 单测 147→150（`retry_after_header_parsing`、`http_date_known_values`、`shared_http_client_is_singleton`）；e2e `tests/verify_batch16.sh`（429+Retry-After:2 → 等 ~2s 重试成功）；`mock_openai_full.py` 支持 `http_status`/`headers` 场景项
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

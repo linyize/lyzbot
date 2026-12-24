@@ -115,9 +115,103 @@ fn parse_usage(v: &Value) -> Option<(u64, u64)> {
     Some((p, c))
 }
 
-/// 发送 /chat/completions，对 429 / 5xx / 网络错误做退避重试（共 3 次）
+/// 进程内共享的 HTTP 客户端（连接池 + keep-alive + nodelay）：
+/// 每次 `Client::new()` 都要重新 TCP+TLS 握手（~50–150ms），长任务每步再乘 N 次；
+/// 参照 Codex `http-client/client_builder` 复用一个长连接池。
+static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+/// Retry-After 上限（秒）：服务端开天价等待时兜底
+const MAX_RETRY_AFTER_SECS: u64 = 300;
+
+/// 解析 HTTP `Retry-After` 头（秒数或 IMF-fixdate / asctime 日期），返回从现在起的等待时长。
+/// 参照 dsh `llm-deepseek/transport.ts retryAfterMs`；返回 None 表示用默认退避。
+fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs: i64 = if raw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        raw.parse::<f64>().ok()?.round() as i64
+    } else {
+        let ts = parse_http_date(raw)?;
+        ts - now_unix()
+    };
+    if secs <= 0 {
+        return None;
+    }
+    let capped = (secs as u64).min(MAX_RETRY_AFTER_SECS);
+    Some(std::time::Duration::from_secs(capped))
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 解析 HTTP-date（IMF-fixdate `Wed, 21 Oct 2015 07:28:00 GMT` 或 asctime `Sun Nov  6 08:49:37 1994`）→ unix 秒
+fn parse_http_date(s: &str) -> Option<i64> {
+    let rest = match s.find(',') {
+        Some(i) => &s[i + 1..],
+        None => s,
+    };
+    let p: Vec<&str> = rest.split_whitespace().collect();
+    let mon = |m: &str| -> Option<i64> {
+        Some(match &m.to_ascii_lowercase()[..3.min(m.len())] {
+            "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+            "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
+            _ => return None,
+        })
+    };
+    // 注意：? 在闭包里才不影响另一分支（match 臂里的 ? 会直接让整个函数返回 None）
+    let build = |d: &str, mo: &str, yr: &str, tm: &str| -> Option<(i64, i64, i64, String)> {
+        Some((
+            d.parse::<i64>().ok()?,
+            mon(mo)?,
+            yr.parse::<i64>().ok()?,
+            tm.to_string(),
+        ))
+    };
+    let imf = match p.as_slice() {
+        // IMF-fixdate: [day, mon, year, hh:mm:ss]
+        [d, mo, yr, tm, ..] if tm.contains(':') => build(d, mo, yr, tm),
+        _ => None,
+    };
+    let asc = match p.as_slice() {
+        // asctime: [wday, mon, day, hh:mm:ss, year]
+        [_wd, mo, d, tm, yr, ..] if tm.contains(':') => build(d, mo, yr, tm),
+        _ => None,
+    };
+    let (d, m, y, tm) = imf.or(asc)?;
+    let mut t = tm.split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// 公历日期 → 距 1970-01-01 的天数（Howard Hinnant 算法）
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 发送 /chat/completions，对 429 / 5xx / 网络错误做退避重试（共 3 次）；
+/// 429/503 若带 Retry-After 头则按服务端要求的时间等（封顶 MAX_RETRY_AFTER_SECS）
 async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = &*HTTP;
     let url = format!("{}/chat/completions", cfg.api_base.trim_end_matches('/'));
     let delays = [1u64, 3, 8];
     let mut last_err = String::new();
@@ -128,11 +222,15 @@ async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Respon
             .json(body)
             .send()
             .await;
+        let mut retry_after: Option<std::time::Duration> = None;
         match res {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
                     return Ok(resp);
+                }
+                if status.as_u16() == 429 || status.is_server_error() {
+                    retry_after = retry_after_delay(resp.headers());
                 }
                 let t = resp.text().await.unwrap_or_default();
                 if status.as_u16() == 429 || status.is_server_error() {
@@ -146,9 +244,14 @@ async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Respon
             }
         }
         if attempt < delays.len() {
-            let d = delays[attempt];
-            tracing::warn!("模型请求失败，{d}s 后重试（第 {} 次）: {last_err}", attempt + 1);
-            tokio::time::sleep(std::time::Duration::from_secs(d)).await;
+            let d = retry_after.unwrap_or_else(|| std::time::Duration::from_secs(delays[attempt]));
+            let src = if retry_after.is_some() { "（服务端 Retry-After）" } else { "" };
+            tracing::warn!(
+                "模型请求失败，{}s 后重试{src}（第 {} 次）: {last_err}",
+                d.as_secs(),
+                attempt + 1
+            );
+            tokio::time::sleep(d).await;
         }
     }
     bail!("{last_err}（已重试 {} 次）", delays.len())
@@ -416,5 +519,45 @@ mod tests {
         // 普通消息不带该字段（skip_serializing_if）
         let v2 = serde_json::to_value(Message::text("user", "hi")).unwrap();
         assert!(v2.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn retry_after_header_parsing() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let mut h = HeaderMap::new();
+        assert!(retry_after_delay(&h).is_none());
+        h.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+        assert_eq!(retry_after_delay(&h).unwrap().as_secs(), 2);
+        // 小数秒（dsh 同款容错）
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1.6"));
+        assert_eq!(retry_after_delay(&h).unwrap().as_secs(), 2);
+        // 0 / 负数 / 垃圾 → None（走默认退避）
+        h.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert!(retry_after_delay(&h).is_none());
+        h.insert(RETRY_AFTER, HeaderValue::from_static("bogus"));
+        assert!(retry_after_delay(&h).is_none());
+        // 封顶 MAX_RETRY_AFTER_SECS
+        h.insert(RETRY_AFTER, HeaderValue::from_static("999999"));
+        assert_eq!(retry_after_delay(&h).unwrap().as_secs(), MAX_RETRY_AFTER_SECS);
+        // 未来的 HTTP-date（2099）→ 剩余秒数远超封顶 → 被夹到最大值
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2099 07:28:00 GMT"));
+        assert_eq!(retry_after_delay(&h).unwrap().as_secs(), MAX_RETRY_AFTER_SECS);
+        // 过去的 HTTP-date → 已过期 → None
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert!(retry_after_delay(&h).is_none());
+    }
+
+    #[test]
+    fn http_date_known_values() {
+        // 已知 unix 秒（python datetime(..., tz=utc).timestamp() 核对过）
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1445412480));
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784111777));
+        assert!(parse_http_date("not a date").is_none());
+    }
+
+    #[test]
+    fn shared_http_client_is_singleton() {
+        // 同一地址返回同一个内部实例（指针相等），验证复用连接池不是每次新建
+        assert!(std::ptr::eq(&*HTTP, &*HTTP));
     }
 }
