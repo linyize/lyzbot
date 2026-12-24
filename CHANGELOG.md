@@ -24,6 +24,11 @@
   - `agents.rs` 收尾校验：通过 → 整块剥掉（用户看不到，只留正文）；不通过 → 打回重写（附失败原因，最多 2 次，仍不过照发并加「⚠️ 证据校验未通过」标注）；本轮用过工具 + 文本含完成措辞（完成/已修复/已上传/已保存…）却没有块 → 打回一次要求补块；没用工具或无完成措辞 → 不打扰
   - 系统提示规则 11 改为教这个格式；e2e `tests/verify_evidence_claim.sh`（合法块剥离 / 假证据打回再交付 / 缺块打回）；`tests/e2e.sh` 场景 D 补证据块；单测 108→111（evidence 模块 3 个）
 
+### Added
+- **skill `## Verification` 段接入证据校验**（抄 NOCA 的 skill Verification）：`skills::verification_section(_of)` 取 `## Verification` / `## 验证` 段（到下一个 `## ` 为止，截 600 字）；本轮 `skill_view` 加载过带该段的技能时，证据校验的打回提示（缺块 / 证据不成立）自动附上「技能「X」的验证要求：…」让模型按 skill 的验证口径补证据
+- **统一审计流 `~/.lyzbot/audit.jsonl`**（`src/audit.rs`，抄 NOCA 的元数据式 audit）：每次工具调用记 `{ts,kind:"tool_call",session,tool,args_hash,args_preview,ok,dur_ms,approval}`；`args_preview` 截 160 字 + ≥16 位连续 token 字符掩 `***`；工具输出正文不落盘；>8MB 轮转到 `audit.jsonl.1`；`approval` 取值 none/allowlist/hook_allow/ask_once/ask_always/denied/timeout/nochannel；审批决策事件（hook_deny/allow_always/deny）另记 `kind:"approval"`；`test:` 前缀会话（单测）不写真实审计
+- e2e `tests/verify_evidence_claim.sh` 扩到 4 段对话（新增 skill Verification 打回 + audit.jsonl 断言）；单测 111→114（audit 2 个 + skills 1 个）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

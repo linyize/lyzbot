@@ -143,6 +143,8 @@ impl<'a> Agent<'a> {
         // NOCA 式「完成绑证据」：本轮成功执行过的工具名 + 打回计数
         let mut tools_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut evidence_retries: u32 = 0;
+        // 本轮 skill_view 加载过的技能（完成声明证据校验时取它们的 Verification 段）
+        let mut used_skills: Vec<String> = Vec::new();
 
         for _step in 0..max_steps {
             // 后台子代理完成结果 → 注入上下文让模型整合
@@ -203,6 +205,15 @@ impl<'a> Agent<'a> {
                     };
                     let o = crate::evidence::check(&text, &ev_ctx);
                     let used_tools = !tools_ok.is_empty();
+                    // 本轮用过的技能若带 `## Verification` 段，把验证要求附进打回提示（抄 NOCA）
+                    let skill_hint: String = used_skills
+                        .iter()
+                        .filter_map(|sk| {
+                            crate::skills::verification_section(&self.cfg.skills_dir(), sk)
+                                .map(|v| format!("\n技能「{sk}」的验证要求：{v}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
                     if o.found && o.ok {
                         tracing::info!(count = o.count, "完成声明证据校验通过");
                         o.stripped
@@ -213,8 +224,8 @@ impl<'a> Agent<'a> {
                         msgs.push(Message::text(
                             "user",
                             &format!(
-                                "（系统提示：你的完成声明证据校验未通过——{}。请修正后重新给出最终答复：<evidence> 块里每条「需求：… | 证据：…」的证据必须真实成立（file:路径 文件存在 / tool:工具名 本轮该工具成功过 / \"片段\" 出自本轮工具输出）；确实没做到就如实说没做到。）",
-                                o.errors.join("；")
+                                "（系统提示：你的完成声明证据校验未通过——{}。请修正后重新给出最终答复：<evidence> 块里每条「需求：… | 证据：…」的证据必须真实成立（file:路径 文件存在 / tool:工具名 本轮该工具成功过 / \"片段\" 出自本轮工具输出）；确实没做到就如实说没做到。{}）",
+                                o.errors.join("；"), skill_hint
                             ),
                         ));
                         continue;
@@ -231,7 +242,10 @@ impl<'a> Agent<'a> {
                         msgs.push(Message::assistant_raw(&reply.message));
                         msgs.push(Message::text(
                             "user",
-                            "（系统提示：本轮你调用过工具并声称完成，但缺少证据清单。请在最终答复末尾附 <evidence> 块：每行「- 需求：… | 证据：…」，证据用 file:绝对路径 / tool:工具名 / \"本轮工具输出里的原文片段\"；确实没做到就如实说没做到。）",
+                            &format!(
+                                "（系统提示：本轮你调用过工具并声称完成，但缺少证据清单。请在最终答复末尾附 <evidence> 块：每行「- 需求：… | 证据：…」，证据用 file:绝对路径 / tool:工具名 / \"本轮工具输出里的原文片段\"；确实没做到就如实说没做到。{}）",
+                                skill_hint
+                            ),
                         ));
                         continue;
                     } else {
@@ -279,15 +293,19 @@ impl<'a> Agent<'a> {
                 .iter()
                 .any(|tc| unknown_outcome.contains(&replay_key_for(&tc.name, &tc.arguments)));
             if reply.tool_calls.len() > 1 && !parallel_replay_blocked && self.parallel_ok(&reply.tool_calls) {
+                let sess = session.to_string();
                 let futs = reply.tool_calls.iter().map(|tc| {
                     let id = tc.id.clone();
                     let name = tc.name.clone();
                     let args = tc.arguments.clone();
+                    let sess = sess.clone();
                     async move {
+                        let t0 = std::time::Instant::now();
                         let (ok, o) = match self.tools.call(&id, &name, &args).await {
                             Ok(s) => (true, s),
                             Err(e) => (false, format!("ERROR: {e}")),
                         };
+                        crate::audit::tool_call(&sess, &name, &args, ok, t0.elapsed().as_millis() as u64, "none");
                         let out = cap_tool_output(apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
                         (id, name, ok, out)
                     }
@@ -334,6 +352,9 @@ impl<'a> Agent<'a> {
                                 Ok(t) => {
                                     tracing::info!("skill_view 读附属文件: {name}/{file_path}");
                                     skills::record_view(&self.cfg.skills_dir(), name);
+                                    if !name.is_empty() && !used_skills.iter().any(|x| x == name) {
+                                        used_skills.push(name.to_string());
+                                    }
                                     truncate_skill_text(&t)
                                 }
                                 Err(e) => format!("ERROR: {e}"),
@@ -343,6 +364,9 @@ impl<'a> Agent<'a> {
                                 Some(t) => {
                                     tracing::info!("skill_view 加载技能: {name}");
                                     skills::record_view(&self.cfg.skills_dir(), name);
+                                    if !name.is_empty() && !used_skills.iter().any(|x| x == name) {
+                                        used_skills.push(name.to_string());
+                                    }
                                     skill_with_attached(&self.cfg.skills_dir(), name, &t)
                                 }
                                 None => {
@@ -738,6 +762,7 @@ impl<'a> Agent<'a> {
                                         && d.needs_approval
                                         && !self.store.approve_is_allowed(&name).unwrap_or(false));
                                 let mut deny_reason = String::from("用户未确认");
+                                let mut approval_tag: &'static str = "none";
                                 let allow = if need_ask {
                                     let brief: String = call_args_s.chars().take(500).collect();
                                     let hook_line = match &hook_ask {
@@ -760,31 +785,48 @@ impl<'a> Agent<'a> {
                                     match decision {
                                         crate::approve::AskOutcome::Denied => {
                                             deny_reason = "用户点了拒绝".to_string();
+                                            approval_tag = "denied";
                                             false
                                         }
                                         crate::approve::AskOutcome::Timeout => {
                                             deny_reason = "120 秒内未收到用户确认（超时）".to_string();
+                                            approval_tag = "timeout";
                                             false
                                         }
                                         crate::approve::AskOutcome::NoChannel => {
                                             deny_reason = "当前会话没有审批通道".to_string();
+                                            approval_tag = "nochannel";
                                             false
                                         }
                                         crate::approve::AskOutcome::AllowAlways => {
                                             let _ = self.store.approve_allow_add(&name);
+                                            approval_tag = "ask_always";
                                             true
                                         }
-                                        crate::approve::AskOutcome::AllowOnce => true,
+                                        crate::approve::AskOutcome::AllowOnce => {
+                                            approval_tag = "ask_once";
+                                            true
+                                        }
                                     }
                                 } else {
+                                    if hook_allow {
+                                        approval_tag = "hook_allow";
+                                    } else if d.needs_approval
+                                        && self.store.approve_is_allowed(&name).unwrap_or(false)
+                                    {
+                                        approval_tag = "allowlist";
+                                    }
                                     true
                                 };
                                 if allow {
-                                    match self.tools.call(&tc.id, &name, &call_args_s).await {
+                                    let t0 = std::time::Instant::now();
+                                    let mut call_ok = false;
+                                    let out = match self.tools.call(&tc.id, &name, &call_args_s).await {
                                         Ok(s) => {
                                             // 重放成功 → 该调用不再是「未知」
                                             unknown_outcome.remove(&replay_key);
                                             tools_ok.insert(name.clone());
+                                            call_ok = true;
                                             cap_tool_output(apply_after_tool_hook(&name, s))
                                         }
                                         Err(e) => {
@@ -793,8 +835,18 @@ impl<'a> Agent<'a> {
                                             }
                                             format!("ERROR: {e}")
                                         }
-                                    }
+                                    };
+                                    crate::audit::tool_call(
+                                        session,
+                                        &name,
+                                        &call_args_s,
+                                        call_ok,
+                                        t0.elapsed().as_millis() as u64,
+                                        approval_tag,
+                                    );
+                                    out
                                 } else {
+                                    crate::audit::tool_call(session, &name, &call_args_s, false, 0, approval_tag);
                                     format!(
                                         "ERROR: 工具未执行（审批未通过：{deny_reason}）。请把原因如实告知用户。"
                                     )
@@ -1207,6 +1259,8 @@ impl<'a> Agent<'a> {
                         }
                         SmartDecision::Deny(r) => {
                             tracing::info!("smart approval 拒绝 {}：{}", tc.name, r);
+                            crate::audit::approval(session, &tc.name, &tc.arguments, "hook_deny", &r);
+                            crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, "denied");
                             msgs.push(Message::tool_result(
                                 &tc.id,
                                 format!("ERROR: 审批规则拒绝执行 {}：{}", tc.name, r),
@@ -1230,6 +1284,7 @@ impl<'a> Agent<'a> {
                 if needs_approval && allowed_always {
                     tracing::info!("在始终允许名单内，跳过审批: {}", tc.name);
                 }
+                let mut approval_tag: &'static str = "none";
                 let need_ask = replay_unknown
                     || hook_ask_reason.is_some()
                     || (hook_allow_reason.is_none() && needs_approval && !allowed_always);
@@ -1258,13 +1313,23 @@ impl<'a> Agent<'a> {
                     match decision {
                         crate::approve::AskOutcome::AllowOnce => {
                             tracing::info!("审批通过(一次): {}", tc.name);
+                            approval_tag = "ask_once";
                         }
                         crate::approve::AskOutcome::AllowAlways => {
                             tracing::info!("审批通过(始终允许): {} → 写入白名单", tc.name);
                             let _ = self.store.approve_allow_add(&tc.name);
+                            approval_tag = "ask_always";
+                            crate::audit::approval(session, &tc.name, &tc.arguments, "allow_always", "");
                         }
                         other => {
                             tracing::info!("审批未通过（{}），拒绝执行: {}", other.reason_cn(), tc.name);
+                            let tag = match other {
+                                crate::approve::AskOutcome::Denied => "denied",
+                                crate::approve::AskOutcome::Timeout => "timeout",
+                                _ => "nochannel",
+                            };
+                            crate::audit::approval(session, &tc.name, &tc.arguments, tag, other.reason_cn());
+                            crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, tag);
                             msgs.push(Message::tool_result(
                                 &tc.id,
                                 format!(
@@ -1276,16 +1341,26 @@ impl<'a> Agent<'a> {
                         }
                     }
                 }
+                if approval_tag == "none" {
+                    if hook_allow_reason.is_some() {
+                        approval_tag = "hook_allow";
+                    } else if needs_approval && allowed_always {
+                        approval_tag = "allowlist";
+                    }
+                }
                 // terminal background=true 的任务：登记到 bg_jobs，通道层会在其结束时推送通知
                 let bg_launched = tc.name == "terminal"
                     && serde_json::from_str::<serde_json::Value>(&tc.arguments)
                         .map(|a| a["background"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
+                let call_t0 = std::time::Instant::now();
+                let mut call_ok = false;
                 let out = match self.tools.call(&tc.id, &tc.name, &tc.arguments).await {
                     Ok(s) => {
                         // 重放成功 → 该调用不再是「未知」
                         unknown_outcome.remove(&replay_key);
                         tools_ok.insert(tc.name.clone());
+                        call_ok = true;
                         s
                     }
                     Err(e) => {
@@ -1296,6 +1371,14 @@ impl<'a> Agent<'a> {
                         format!("ERROR: {e}")
                     }
                 };
+                crate::audit::tool_call(
+                    session,
+                    &tc.name,
+                    &tc.arguments,
+                    call_ok,
+                    call_t0.elapsed().as_millis() as u64,
+                    approval_tag,
+                );
                 let out = cap_tool_output(apply_after_tool_hook(&tc.name, humanize_tool_error(&tc.name, out)));
                 if bg_launched {
                     let log = out.lines().find_map(|l| {

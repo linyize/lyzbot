@@ -18,8 +18,26 @@ cat > $T/scen.json <<'EOF'
   {"text":"已修复。\n<evidence>\n- 需求：修复 | 证据：tool:terminal\n</evidence>"},
   {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"c1"},
   {"text":"搞定了"},
+  {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"},
+  {"tool":"skill_view","arguments":{"name":"demo"},"id":"e1"},
+  {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"e2"},
+  {"text":"搞定了"},
   {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"}
 ]
+EOF
+mkdir -p $T/.lyzbot/skills
+cat > $T/.lyzbot/skills/demo.md <<'EOF'
+---
+name: demo
+description: demo skill for verification section
+---
+# Demo
+
+## Usage
+做点什么
+
+## Verification
+- 运行 echo ev_snippet_123 应输出该片段
 EOF
 python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
 MP=$!
@@ -29,6 +47,7 @@ printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mo
 $B chat "统计一下" > $T/out1.txt 2>&1
 $B chat "修一下" > $T/out2.txt 2>&1
 $B chat "确认一下" > $T/out3.txt 2>&1
+$B chat "验证技能" > $T/out4.txt 2>&1
 python3 - "$T" <<'PY'
 import json, sys, os
 T = sys.argv[1]
@@ -66,5 +85,24 @@ o3 = out("out3.txt")
 c3 = "已确认" in o3 and "<evidence>" not in o3
 print("✅ chat3 补块后交付" if c3 else f"❌ chat3: {o3[:300]}")
 ok &= c3
+
+# ---- chat4: 用过带 ## Verification 的 skill → 打回提示里带验证要求 ----
+hint = any("验证要求" in last_user(i) and "ev_snippet_123" in last_user(i) for i in range(len(recs)))
+print("✅ chat4 打回提示附带 skill 的 Verification 要求" if hint else "❌ chat4 未带验证要求")
+ok &= hint
+o4 = out("out4.txt")
+c4 = "已确认" in o4 and "<evidence>" not in o4
+print("✅ chat4 补块后交付" if c4 else f"❌ chat4: {o4[:300]}")
+ok &= c4
+
+# ---- 审计流：audit.jsonl 有 tool_call 元数据 ----
+try:
+    lines = [json.loads(l) for l in open(f"{T}/.lyzbot/audit.jsonl") if l.strip()]
+except Exception as e:
+    print(f"❌ audit.jsonl 缺失/坏行: {e}"); raise SystemExit(1)
+tc = [x for x in lines if x.get("kind") == "tool_call" and x.get("tool") == "terminal"]
+okaudit = any(x.get("ok") is True and x.get("approval") == "none" and "args_hash" in x and "args_preview" in x for x in tc)
+print(f"✅ audit.jsonl: {len(lines)} 行，tool_call 元数据齐全（hash/preview/ok/approval）" if okaudit else f"❌ audit 异常: {lines[:2]}")
+ok &= okaudit
 raise SystemExit(0 if ok else 1)
 PY

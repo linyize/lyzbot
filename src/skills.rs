@@ -168,6 +168,36 @@ pub fn load(dir: &Path, name: &str) -> Option<String> {
     None
 }
 
+/// 取技能的 `## Verification` / `## 验证` 段正文（到下一个 `## ` 标题为止；截断 600 字）
+/// 用途：完成声明证据校验时把它当额外验证要求喂给模型（抄 NOCA 的 skill Verification 段）
+pub fn verification_section(dir: &Path, name: &str) -> Option<String> {
+    let text = load(dir, name)?;
+    verification_section_of(&text)
+}
+
+pub fn verification_section_of(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("## ") {
+            let h = t.trim_start_matches('#').trim().to_lowercase();
+            inside = h.starts_with("verification") || h.starts_with("验证");
+            continue;
+        }
+        if inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.chars().take(600).collect())
+    }
+}
+
 /// 读取技能的附属文件（file_path 相对技能目录，如 references/api.md；防路径穿越）
 pub fn load_attached(dir: &Path, name: &str, rel: &str) -> Result<String, String> {
     let p = attached_path(dir, name, rel)?;
@@ -953,6 +983,21 @@ pub fn curator_status_text(dir: &Path, policy: &CuratorPolicy) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verification_section_extracts_and_stops_at_next_h2() {
+        use super::*;
+        let t = "---\nname: demo\ndescription: d\n---\n# Demo\n\n## Usage\nrun it\n\n## Verification\n- 运行 `lyzbot curator status` 应显示 已归档 0\n- 抽查输出含 OK\n\n## 其他\n别算进来\n";
+        let v = verification_section_of(t).unwrap();
+        assert!(v.contains("lyzbot curator status"), "v={v}");
+        assert!(v.contains("抽查输出"), "v={v}");
+        assert!(!v.contains("别算进来"), "v={v}");
+        // 中文标题
+        let t2 = "## 验证\n检查日志\n";
+        assert_eq!(verification_section_of(t2).unwrap(), "检查日志");
+        // 没有该段 → None
+        assert!(verification_section_of("## Usage\nrun it\n").is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 mod agents;
 mod approve;
+mod audit;
 mod channel;
 mod compact;
 mod config;
