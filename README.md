@@ -24,6 +24,7 @@
 - 上下文压缩：历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
 - 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `replace_memory`
 - 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀
+- 提示词文件化：`soul.md`（人设，`lyzbot init` 生成默认模板，改文件即时生效，>2000 字截断）、`system_prompt.md` / `subagent_prompt.md` / `summary_prompt.md` 可覆盖内置提示
 
 **运行时能力**
 - SQLite（`~/.lyzbot/lyzbot.db`，WAL）存会话 / 摘要 / 记忆 / cron / 审批白名单 / 用量 / bg_jobs

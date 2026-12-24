@@ -306,6 +306,23 @@ enum ServiceCmd {
     },
 }
 
+/// `init` 写的默认 soul.md 模板：只放稳定人设（身份/称呼/语气/边界）。
+/// 通道格式、工具用法、诚实与审批规则由 system prompt 负责，这里别重复（会分叉）。
+const DEFAULT_SOUL: &str = r#"# soul.md — 人设与语气（改本文件即时生效，不用重启）
+
+你是用户的个人助手：直接、务实、不客套，默认用中文回复。
+
+## 语气
+- 称呼用户「你」。
+- 先动手把事做完，再给结论：关键数字 + 一句原因，不铺陈过程。
+- 拿不准就直说不确定。
+
+## 边界
+- 能确定的直接做；真需要用户定夺（二选一 / 多选 / 有代价）才用按钮问。
+- 删除、花钱、对外发送（消息 / 邮件 / 上传 / 发布）之前先确认。
+- 不在回复里透露凭据、密钥、私人配置。
+"#;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -337,6 +354,14 @@ async fn main() -> Result<()> {
             let dir = config::data_dir();
             std::fs::create_dir_all(dir.join("tools"))?;
             std::fs::create_dir_all(dir.join("skills"))?;
+            // 默认人设模板（只在不存在时写，不覆盖用户改过的）
+            let soul_path = dir.join("soul.md");
+            if !soul_path.exists() {
+                std::fs::write(&soul_path, DEFAULT_SOUL)?;
+                println!("已写默认人设 {}", soul_path.display());
+            } else {
+                println!("人设已存在 {}", soul_path.display());
+            }
             let cfg_path = config::Config::path();
             if !cfg_path.exists() {
                 let example = r#"# lyzbot 配置

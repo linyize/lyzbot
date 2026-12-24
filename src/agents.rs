@@ -2713,12 +2713,21 @@ fn read_prompt_in(dir: &std::path::Path, file: &str) -> Option<String> {
     None
 }
 
-/// 读 <data_dir>/soul.md（自定义人格/设定）；空文件/不存在 → None
+/// soul.md 注入上限（字符）：每轮都拼进 system prompt，写长了烧 token 挤上下文
+pub const SOUL_MAX_CHARS: usize = 2000;
+
+/// 读 <data_dir>/soul.md（自定义人格/设定）；空文件/不存在 → None；超过 SOUL_MAX_CHARS 截断并附提示
 fn load_soul(dir: &std::path::Path) -> Option<String> {
     let s = std::fs::read_to_string(dir.join("soul.md")).ok()?;
     let t = s.trim();
     if t.is_empty() {
         None
+    } else if t.chars().count() > SOUL_MAX_CHARS {
+        let mut body: String = t.chars().take(SOUL_MAX_CHARS).collect();
+        body.push_str(&format!(
+            "\n（soul.md 超过 {SOUL_MAX_CHARS} 字已截断，请精简）"
+        ));
+        Some(body)
     } else {
         Some(t.to_string())
     }
@@ -3390,6 +3399,13 @@ mod tests {
         // 有内容 → 去掉首尾空白
         std::fs::write(dir.join("soul.md"), "\n你是金铭谱助手。\n").unwrap();
         assert_eq!(load_soul(&dir).as_deref(), Some("你是金铭谱助手。"));
+        // 超长 → 截断到 SOUL_MAX_CHARS + 附截断提示（正文不再出现尾部标记）
+        let long = format!("{}{}", "甲".repeat(SOUL_MAX_CHARS), "尾标记XYZ");
+        std::fs::write(dir.join("soul.md"), &long).unwrap();
+        let got = load_soul(&dir).unwrap();
+        assert!(!got.contains("尾标记XYZ"), "超长部分应被截掉");
+        assert!(got.contains("已截断"), "应有截断提示: {}", got.chars().rev().take(30).collect::<String>());
+        assert_eq!(got.chars().filter(|c| *c == '甲').count(), SOUL_MAX_CHARS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
