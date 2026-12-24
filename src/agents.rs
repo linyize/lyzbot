@@ -267,6 +267,7 @@ impl<'a> Agent<'a> {
                             match skills::load_attached(&self.cfg.skills_dir(), name, file_path) {
                                 Ok(t) => {
                                     tracing::info!("skill_view 读附属文件: {name}/{file_path}");
+                                    skills::record_view(&self.cfg.skills_dir(), name);
                                     truncate_skill_text(&t)
                                 }
                                 Err(e) => format!("ERROR: {e}"),
@@ -275,7 +276,8 @@ impl<'a> Agent<'a> {
                             match skills::load(&self.cfg.skills_dir(), name) {
                                 Some(t) => {
                                     tracing::info!("skill_view 加载技能: {name}");
-                                    truncate_skill_text(&t)
+                                    skills::record_view(&self.cfg.skills_dir(), name);
+                                    skill_with_attached(&self.cfg.skills_dir(), name, &t)
                                 }
                                 None => {
                                     let names: Vec<String> = skills::index(&self.cfg.skills_dir())
@@ -850,6 +852,8 @@ impl<'a> Agent<'a> {
                                     match skills::save(&dir, name, content, category) {
                                         Ok(()) => {
                                             tracing::info!("skill_manage 创建技能: {name}");
+                                            skills::record_save(&dir, name, true);
+                                            skills::append_ledger(&dir, "agent", "create", name, "skill_manage");
                                             match category.filter(|c| !c.trim().is_empty()) {
                                                 Some(c) => format!("已创建技能 {name}（分类 {}）", c.trim()),
                                                 None => format!("已创建技能 {name}"),
@@ -875,18 +879,20 @@ impl<'a> Agent<'a> {
                                     match new_content.and_then(|c| skills::save(&dir, name, &c, None)) {
                                         Ok(()) => {
                                             tracing::info!("skill_manage 更新技能: {name}");
+                                            skills::record_save(&dir, name, false);
+                                            skills::append_ledger(&dir, "agent", "update", name, "skill_manage");
                                             format!("已更新技能 {name}")
                                         }
                                         Err(e) => format!("ERROR: {e}"),
                                     }
                                 }
                             },
-                            "delete" => match skills::delete(&dir, name) {
-                                Ok(true) => {
-                                    tracing::info!("skill_manage 删除技能: {name}");
-                                    format!("已删除技能 {name}")
+                            "delete" => match skills::archive(&dir, name) {
+                                Ok(msg) => {
+                                    tracing::info!("skill_manage 归档技能: {name}");
+                                    skills::append_ledger(&dir, "agent", "archive", name, "skill_manage delete");
+                                    format!("{msg}（已归档可恢复；要彻底删除文件请直接删 skills/.archive/）")
                                 }
-                                Ok(false) => format!("没有这个技能: {name}"),
                                 Err(e) => format!("ERROR: {e}"),
                             },
                             "write_file" => {
@@ -895,6 +901,8 @@ impl<'a> Agent<'a> {
                                 match skills::write_attached(&dir, name, rel, content) {
                                     Ok(p) => {
                                         tracing::info!("skill_manage 写附属文件: {p}");
+                                        skills::record_save(&dir, name, false);
+                                        skills::append_ledger(&dir, "agent", "write_file", name, rel);
                                         format!("已写入附属文件: {p}")
                                     }
                                     Err(e) => format!("ERROR: {e}"),
@@ -903,7 +911,11 @@ impl<'a> Agent<'a> {
                             "remove_file" => {
                                 let rel = args["path"].as_str().unwrap_or("");
                                 match skills::remove_attached(&dir, name, rel) {
-                                    Ok(true) => format!("已删除附属文件: {name}/{rel}"),
+                                    Ok(true) => {
+                                        skills::record_save(&dir, name, false);
+                                        skills::append_ledger(&dir, "agent", "remove_file", name, rel);
+                                        format!("已删除附属文件: {name}/{rel}")
+                                    }
                                     Ok(false) => format!("附属文件不存在: {name}/{rel}"),
                                     Err(e) => format!("ERROR: {e}"),
                                 }
@@ -1487,12 +1499,18 @@ impl<'a> Agent<'a> {
                 let fp = args["file_path"].as_str().unwrap_or("").trim();
                 if !fp.is_empty() {
                     Some(match skills::load_attached(&self.cfg.skills_dir(), n, fp) {
-                        Ok(t) => truncate_skill_text(&t),
+                        Ok(t) => {
+                            skills::record_view(&self.cfg.skills_dir(), n);
+                            truncate_skill_text(&t)
+                        }
                         Err(e) => format!("ERROR: {e}"),
                     })
                 } else {
                     Some(match skills::load(&self.cfg.skills_dir(), n) {
-                        Some(t) => truncate_skill_text(&t),
+                        Some(t) => {
+                            skills::record_view(&self.cfg.skills_dir(), n);
+                            skill_with_attached(&self.cfg.skills_dir(), n, &t)
+                        }
                         None => format!("ERROR: 没有这个技能: {n}"),
                     })
                 }
@@ -1819,7 +1837,11 @@ impl<'a> Agent<'a> {
             for c in &cats {
                 p.push_str(&format!("[{c}]\n"));
                 for s in idx.iter().filter(|s| &s.category == c) {
-                    p.push_str(&format!("- {}: {}\n", s.name, s.description));
+                    p.push_str(&format!(
+                        "- {}: {}\n",
+                        s.name,
+                        skills::truncate_desc(&s.description, skills::DESC_LIMIT_DEF)
+                    ));
                 }
             }
             let flat: Vec<&skills::SkillInfo> =
@@ -1829,7 +1851,11 @@ impl<'a> Agent<'a> {
                     p.push_str("[未分类]\n");
                 }
                 for s in flat {
-                    p.push_str(&format!("- {}: {}\n", s.name, s.description));
+                    p.push_str(&format!(
+                        "- {}: {}\n",
+                        s.name,
+                        skills::truncate_desc(&s.description, skills::DESC_LIMIT_DEF)
+                    ));
                 }
             }
         }
@@ -2457,6 +2483,19 @@ pub fn builtin_ask_user_schema() -> serde_json::Value {
 }
 
 /// 技能正文截断（skill_view 共用：超 3 万字截断）
+/// skill_view 全文 + 附属文件清单（让 agent 知道有哪些 references/scripts 可再按需读）
+fn skill_with_attached(skills_dir: &std::path::Path, name: &str, full: &str) -> String {
+    let mut out = truncate_skill_text(full);
+    let att = skills::list_attached(skills_dir, name, 40);
+    if !att.is_empty() {
+        out.push_str("\n\n---\n附属文件（用 skill_view 的 file_path 参数读取）：\n");
+        for a in att {
+            out.push_str(&format!("- {a}\n"));
+        }
+    }
+    out
+}
+
 fn truncate_skill_text(t: &str) -> String {
     let total = t.chars().count();
     if total > 30_000 {
@@ -2712,7 +2751,7 @@ pub fn builtin_skill_manage_schema() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": "skill_manage",
-            "description": "管理系统技能（~/.lyzbot/skills 下的 markdown 流程文档，之后遇到同类任务会出现在 [可用技能] 列表里）。遇到新套路或踩坑后更好的做法，主动沉淀成/更新技能。",
+            "description": "管理系统技能（~/.lyzbot/skills 下的 markdown 流程文档，之后遇到同类任务会出现在 [可用技能] 列表里）。遇到新套路或踩坑后更好的做法，主动沉淀成/更新技能。op=delete 是把技能移入 .archive/ 归档（可恢复，不丢数据）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2876,6 +2915,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            curator: None,
             mcp_servers: vec![],
         };
         let st = Store::open(&cfg.db_path()).unwrap();

@@ -284,6 +284,673 @@ pub fn patch_text(cur: &str, old: &str, new: &str) -> Result<String, String> {
     Ok(cur.replacen(old, new, 1))
 }
 
+
+// ======================================================================
+// 技能进化：遥测 / 附属文件清单 / 归档 / curator 生命周期 / 审计 / 备份
+//（对齐 Hermes 的 .usage.json + curator 思路，单一 sidecar，无额外依赖）
+// ======================================================================
+
+use serde_json::{json, Value};
+
+/// 索引里 description 的展示长度上限（路由信号，超长截断省 prompt；Hermes 默认 60）
+pub const DESC_LIMIT_DEF: usize = 80;
+
+pub fn truncate_desc(s: &str, limit: usize) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    if n <= limit {
+        t.to_string()
+    } else {
+        let mut out: String = t.chars().take(limit).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn usage_path(dir: &Path) -> PathBuf {
+    dir.join(".usage.json")
+}
+fn ledger_path(dir: &Path) -> PathBuf {
+    dir.join(".curator_ledger.jsonl")
+}
+fn archive_dir(dir: &Path) -> PathBuf {
+    dir.join(".archive")
+}
+
+fn load_usage_map(dir: &Path) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(usage_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn save_usage_map(dir: &Path, m: &serde_json::Map<String, Value>) {
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join(".usage.json.tmp");
+    if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, usage_path(dir));
+    }
+}
+
+/// 跨进程互斥（qq/wecom/weixin 多进程共享同一 skills 目录）：O_EXCL 锁文件 + 自旋；>10s 视为残留
+struct UsageLock {
+    path: PathBuf,
+}
+impl Drop for UsageLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+fn usage_lock(dir: &Path) -> Option<UsageLock> {
+    let _ = std::fs::create_dir_all(dir);
+    let p = dir.join(".usage.json.lock");
+    for _ in 0..100 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Some(UsageLock { path: p }),
+            Err(_) => {
+                if let Ok(md) = std::fs::metadata(&p) {
+                    if let Ok(t) = md.modified() {
+                        if t.elapsed().map(|d| d.as_secs() > 10).unwrap_or(false) {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    None // 极端情况：放弃锁继续改（小概率丢一次计数，不阻塞主流程）
+}
+
+fn usage_update<F: FnOnce(&mut serde_json::Map<String, Value>)>(dir: &Path, f: F) {
+    let _l = usage_lock(dir);
+    let mut m = load_usage_map(dir);
+    f(&mut m);
+    save_usage_map(dir, &m);
+}
+
+fn rec_mut<'a>(
+    m: &'a mut serde_json::Map<String, Value>,
+    name: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    let v = m.entry(name.to_string()).or_insert_with(|| json!({}));
+    if !v.is_object() {
+        *v = json!({});
+    }
+    v.as_object_mut().unwrap()
+}
+
+/// skill_view 载入 → 计数 +1；stale/archived 被重新使用 → 回 active（reactivate）
+pub fn record_view(dir: &Path, name: &str) {
+    let now = now_unix();
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        let uses = o.get("use_count").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+        o.insert("use_count".into(), json!(uses));
+        o.insert("last_used_at".into(), json!(now));
+        let st = o.get("state").and_then(|v| v.as_str()).unwrap_or("active").to_string();
+        if st != "active" {
+            o.insert("state".into(), json!("active"));
+        }
+    });
+}
+
+/// skill_manage 写 → 新建记 created_at/created_by=agent；更新记 patch_count
+pub fn record_save(dir: &Path, name: &str, is_new: bool) {
+    let now = now_unix();
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        if is_new {
+            o.insert("created_at".into(), json!(now));
+            o.insert("created_by".into(), json!("agent"));
+            o.insert("state".into(), json!("active"));
+        } else {
+            let pc = o.get("patch_count").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+            o.insert("patch_count".into(), json!(pc));
+            o.insert("last_patched_at".into(), json!(now));
+            if o.get("state").and_then(|v| v.as_str()) == Some("stale") {
+                o.insert("state".into(), json!("active"));
+            }
+        }
+    });
+}
+
+pub fn set_pinned(dir: &Path, name: &str, pinned: bool) {
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("pinned".into(), json!(pinned));
+    });
+}
+
+/// 纳管：把手工/历史技能标为 created_by=agent（curator 才会自动归档它）
+pub fn curator_adopt(dir: &Path, name: &str) {
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("created_by".into(), json!("agent"));
+        if o.get("state").is_none() {
+            o.insert("state".into(), json!("active"));
+        }
+    });
+}
+
+/// 列出技能附属文件（相对路径，如 references/x.md）；附属目录 = 主文件同级的 <name>/
+pub fn list_attached(dir: &Path, name: &str, limit: usize) -> Vec<String> {
+    if !sanitize(name) {
+        return vec![];
+    }
+    let base = match locate(dir, name) {
+        Some((_, c)) if !c.is_empty() => dir.join(&c),
+        _ => dir.to_path_buf(),
+    };
+    let root = base.join(name);
+    let mut out = Vec::new();
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(cur) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if out.len() >= limit {
+                return;
+            }
+            if p.is_dir() {
+                walk(root, &p, out, limit);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    if root.is_dir() {
+        walk(&root, &root, &mut out, limit);
+    }
+    out
+}
+
+/// 归档技能：主文件（+ 同名附属目录）移到 skills/.archive/（索引天然忽略点目录；restore 可恢复）
+pub fn archive(dir: &Path, name: &str) -> Result<String, String> {
+    if !sanitize(name) {
+        return Err(format!("技能名不合法: {name}"));
+    }
+    let (src, cat) = locate(dir, name).ok_or_else(|| format!("没有这个技能: {name}"))?;
+    let ad = archive_dir(dir);
+    std::fs::create_dir_all(&ad).map_err(|e| e.to_string())?;
+    let rel = if cat.is_empty() {
+        format!("{name}.md")
+    } else {
+        format!("{cat}/{name}.md")
+    };
+    let dst = ad.join(format!("{name}.md"));
+    std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    let base = if cat.is_empty() { dir.to_path_buf() } else { dir.join(&cat) };
+    let att_src = base.join(name);
+    if att_src.is_dir() {
+        let att_dst = ad.join(name);
+        let _ = std::fs::remove_dir_all(&att_dst);
+        let _ = std::fs::rename(&att_src, &att_dst);
+    }
+    let now = now_unix();
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("state".into(), json!("archived"));
+        o.insert("archived_from".into(), json!(rel));
+        o.insert("archived_at".into(), json!(now));
+    });
+    Ok(format!("{name} 已归档到 skills/.archive/（原路径 {rel}；curator restore {name} 可恢复）"))
+}
+
+pub fn restore(dir: &Path, name: &str) -> Result<String, String> {
+    if !sanitize(name) {
+        return Err(format!("技能名不合法: {name}"));
+    }
+    let ad = archive_dir(dir);
+    let src = ad.join(format!("{name}.md"));
+    if !src.is_file() {
+        return Err(format!("归档区没有这个技能: {name}"));
+    }
+    let from = load_usage_map(dir)
+        .get(name)
+        .and_then(|v| v.get("archived_from"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let rel = if from.is_empty() { format!("{name}.md") } else { from };
+    let dst = dir.join(&rel);
+    if let Some(par) = dst.parent() {
+        std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    let att_src = ad.join(name);
+    if att_src.is_dir() {
+        let base = dst.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.to_path_buf());
+        let att_dst = base.join(name);
+        let _ = std::fs::remove_dir_all(&att_dst);
+        let _ = std::fs::rename(&att_src, &att_dst);
+    }
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("state".into(), json!("active"));
+        o.remove("archived_from");
+        o.remove("archived_at");
+    });
+    Ok(format!("已恢复 {name} → {rel}"))
+}
+
+pub fn list_archived(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(archive_dir(dir)) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---------- 审计 ledger ----------
+
+pub fn append_ledger(dir: &Path, actor: &str, op: &str, name: &str, detail: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(dir);
+    let line = json!({"ts": now_unix(), "actor": actor, "op": op, "name": name, "detail": detail}).to_string();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ledger_path(dir)) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn read_ledger_tail(dir: &Path, n: usize) -> Vec<String> {
+    let s = std::fs::read_to_string(ledger_path(dir)).unwrap_or_default();
+    let lines: Vec<&str> = s.lines().collect();
+    lines.iter().rev().take(n).rev().map(|s| s.to_string()).collect()
+}
+
+// ---------- 备份 / 回滚（纯目录拷贝，跨平台，无 tar 依赖） ----------
+
+fn copy_dir_excluding(src: &Path, dst: &Path, skip: &[&str]) -> Result<(), String> {
+    for e in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if skip.contains(&name.as_str()) || name == ".usage.json.lock" || name == ".usage.json.tmp" {
+            continue;
+        }
+        let sp = e.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            std::fs::create_dir_all(&dp).map_err(|e| e.to_string())?;
+            copy_dir_excluding(&sp, &dp, &[])?;
+        } else {
+            let _ = std::fs::copy(&sp, &dp);
+        }
+    }
+    Ok(())
+}
+
+/// 备份 skills 目录到 <dir>/.curator_backups/<ts>/（保留最近 8 份）
+pub fn backup(dir: &Path, now: u64) -> Result<PathBuf, String> {
+    let root = dir.join(".curator_backups");
+    let bk = root.join(now.to_string());
+    std::fs::create_dir_all(&bk).map_err(|e| e.to_string())?;
+    // 连 .archive/ 一起备份，保证 rollback 后存档区与主目录一致（否则恢复后两边各有一份）
+    copy_dir_excluding(dir, &bk, &[".curator_backups"])?;
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let mut dirs: Vec<(u64, PathBuf)> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|t| (t, e.path()))
+            })
+            .collect();
+        dirs.sort();
+        let keep_from = dirs.len().saturating_sub(8);
+        for (_, p) in dirs.iter().take(keep_from) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    Ok(bk)
+}
+
+pub fn rollback(dir: &Path, ts: &str) -> Result<String, String> {
+    let bk = dir.join(".curator_backups").join(ts);
+    if !bk.is_dir() {
+        return Err(format!("没有这个备份: {ts}（备份在 {}/.curator_backups/）", dir.display()));
+    }
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n == ".curator_backups" {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    copy_dir_excluding(&bk, dir, &[])?;
+    Ok(format!("已从备份 {ts} 恢复 skills 目录"))
+}
+
+// ---------- curator 生命周期 ----------
+
+#[derive(Debug, Clone)]
+pub struct CuratorPolicy {
+    pub enabled: bool,
+    /// 进程启动时自动巡检（按 interval_hours 节流）；false = 只能手动 `lyzbot curator run`
+    pub auto: bool,
+    pub stale_after_days: u64,
+    pub archive_after_days: u64,
+    pub interval_hours: u64,
+}
+impl Default for CuratorPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto: true,
+            stale_after_days: 30,
+            archive_after_days: 90,
+            interval_hours: 168,
+        }
+    }
+}
+impl CuratorPolicy {
+    pub fn from_cfg(c: Option<&crate::config::CuratorCfg>) -> Self {
+        let mut p = Self::default();
+        if let Some(c) = c {
+            if let Some(v) = c.enabled {
+                p.enabled = v;
+            }
+            if let Some(v) = c.auto {
+                p.auto = v;
+            }
+            if let Some(v) = c.stale_after_days {
+                p.stale_after_days = v;
+            }
+            if let Some(v) = c.archive_after_days {
+                p.archive_after_days = v;
+            }
+            if let Some(v) = c.interval_hours {
+                p.interval_hours = v;
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CuratorReport {
+    pub dry_run: bool,
+    pub marked_stale: Vec<String>,
+    pub archived: Vec<String>,
+    pub reactivated: Vec<String>,
+    pub kept_pinned: Vec<String>,
+    pub skipped_unmanaged: Vec<String>,
+    pub backup: Option<String>,
+}
+
+fn last_activity_unix(dir: &Path, name: &str, rec: Option<&Value>) -> u64 {
+    let mut t = 0u64;
+    if let Some(r) = rec {
+        for k in ["last_used_at", "last_patched_at", "created_at"] {
+            t = t.max(r.get(k).and_then(|v| v.as_u64()).unwrap_or(0));
+        }
+    }
+    if t == 0 {
+        if let Some((p, _)) = locate(dir, name) {
+            if let Ok(md) = std::fs::metadata(&p) {
+                if let Ok(m) = md.modified() {
+                    if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                        t = d.as_secs();
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+fn set_state(dir: &Path, name: &str, st: &str) {
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("state".into(), json!(st));
+    });
+}
+
+/// 确定性生命周期转换：闲置 > stale 标 stale；> archive 且 created_by=agent 的归档；pinned 豁免；
+/// 未纳管（无 created_by）只标 stale，不自动归档
+pub fn curator_run(
+    dir: &Path,
+    policy: &CuratorPolicy,
+    now: u64,
+    apply: bool,
+    actor: &str,
+) -> Result<CuratorReport, String> {
+    let mut rep = CuratorReport {
+        dry_run: !apply,
+        ..Default::default()
+    };
+    let day = 86_400u64;
+    let stale_after = policy.stale_after_days * day;
+    let archive_after = policy.archive_after_days * day;
+    let usage = load_usage_map(dir);
+    let names: Vec<String> = index(dir).into_iter().map(|s| s.name).collect();
+    for name in names {
+        if locate(dir, &name).is_none() {
+            continue; // 插件技能不归 curator 管
+        }
+        let rec = usage.get(&name);
+        let state = rec
+            .and_then(|r| r.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("active")
+            .to_string();
+        let pinned = rec.and_then(|r| r.get("pinned")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let created_by = rec
+            .and_then(|r| r.get("created_by"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let last = last_activity_unix(dir, &name, rec);
+        let idle = now.saturating_sub(last);
+        if pinned {
+            if idle >= stale_after {
+                rep.kept_pinned.push(name.clone());
+            }
+            continue;
+        }
+        if state == "stale" && idle < stale_after {
+            if apply {
+                set_state(dir, &name, "active");
+                append_ledger(dir, actor, "reactivate", &name, "重新活跃");
+            }
+            rep.reactivated.push(name.clone());
+            continue;
+        }
+        if created_by != "agent" {
+            if idle >= stale_after && state == "active" {
+                if apply {
+                    set_state(dir, &name, "stale");
+                    append_ledger(dir, actor, "stale", &name, &format!("闲置 {} 天标 stale（未纳管）", idle / day));
+                }
+                rep.marked_stale.push(name.clone());
+            }
+            if idle >= archive_after {
+                rep.skipped_unmanaged.push(name.clone());
+            }
+            continue;
+        }
+        if idle >= archive_after {
+            if apply {
+                if rep.backup.is_none() {
+                    rep.backup = backup(dir, now).ok().map(|p| p.to_string_lossy().to_string());
+                }
+                archive(dir, &name)?;
+                append_ledger(dir, actor, "archive", &name, &format!("闲置 {} 天自动归档", idle / day));
+            }
+            rep.archived.push(name.clone());
+        } else if idle >= stale_after && state != "stale" {
+            if apply {
+                set_state(dir, &name, "stale");
+                append_ledger(dir, actor, "stale", &name, &format!("闲置 {} 天标 stale", idle / day));
+            }
+            rep.marked_stale.push(name.clone());
+        }
+    }
+    Ok(rep)
+}
+
+pub fn curator_report_text(r: &CuratorReport) -> String {
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", v.join(", "))
+        }
+    };
+    let mut out = String::new();
+    if r.dry_run {
+        out.push_str("（演练模式：只报告不改动；加 --apply 生效）\n");
+    }
+    out.push_str(&format!("标 stale {} 个{}\n", r.marked_stale.len(), list(&r.marked_stale)));
+    out.push_str(&format!("归档 {} 个{}\n", r.archived.len(), list(&r.archived)));
+    out.push_str(&format!("重新激活 {} 个{}\n", r.reactivated.len(), list(&r.reactivated)));
+    if !r.kept_pinned.is_empty() {
+        out.push_str(&format!("pinned 豁免 {} 个（不参与任何自动转换）\n", r.kept_pinned.len()));
+    }
+    if !r.skipped_unmanaged.is_empty() {
+        out.push_str(&format!(
+            "🔶 超期但未纳管（只标 stale 不自动归档，要归档先 `lyzbot curator adopt <名|--all>`）: {}\n",
+            r.skipped_unmanaged.join(", ")
+        ));
+    }
+    if let Some(b) = &r.backup {
+        out.push_str(&format!("归档前已备份: {b}\n"));
+    }
+    out
+}
+
+/// 进程启动时调用（节流）：到 interval 就跑一遍 apply 转换并记录 .curator_state
+pub fn curator_maybe_tick(dir: &Path, policy: &CuratorPolicy) -> Option<String> {
+    if !policy.enabled || !policy.auto || !dir.is_dir() {
+        return None;
+    }
+    let st_path = dir.join(".curator_state");
+    let now = now_unix();
+    let last = std::fs::read_to_string(&st_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("last_run").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    if last > 0 && now.saturating_sub(last) < policy.interval_hours * 3600 {
+        return None;
+    }
+    let rep = curator_run(dir, policy, now, true, "curator").ok()?;
+    let _ = std::fs::write(&st_path, json!({"last_run": now}).to_string());
+    Some(curator_report_text(&rep))
+}
+
+pub fn curator_status_text(dir: &Path, policy: &CuratorPolicy) -> String {
+    let now = now_unix();
+    let day = 86_400u64;
+    let usage = load_usage_map(dir);
+    let idx = index(dir);
+    let (mut active, mut stale, mut agent, mut unmanaged) = (0usize, 0usize, 0usize, 0usize);
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    for s in &idx {
+        if locate(dir, &s.name).is_none() {
+            continue;
+        }
+        let rec = usage.get(&s.name);
+        let st = rec
+            .and_then(|r| r.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        if st == "stale" {
+            stale += 1;
+        } else {
+            active += 1;
+        }
+        let cb = rec
+            .and_then(|r| r.get("created_by"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if cb == "agent" {
+            agent += 1;
+        } else if cb.is_empty() || cb == "unknown" {
+            unmanaged += 1;
+        }
+        let last = last_activity_unix(dir, &s.name, rec);
+        let idle = now.saturating_sub(last) / day;
+        let uses = rec.and_then(|r| r.get("use_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let patches = rec.and_then(|r| r.get("patch_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let pin = if rec.and_then(|r| r.get("pinned")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            " 📌"
+        } else {
+            ""
+        };
+        let tag = if cb == "agent" { "纳管" } else { "未纳管" };
+        rows.push((
+            last,
+            format!(
+                "{:<30} 闲置 {:>4} 天  用 {:>3} 次  改 {:>3} 次  [{}]{}",
+                s.name, idle, uses, patches, tag, pin
+            ),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let last_run = std::fs::read_to_string(dir.join(".curator_state"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("last_run").and_then(|x| x.as_u64()));
+    let mut out = format!(
+        "curator: {}（auto={}，间隔 {}h）\n规则: 闲置>{}天 标 stale；>{}天 且已纳管（created_by=agent）自动归档到 .archive/（可 restore）\n\
+在用 {} 个（active {} / stale {}）· 已归档 {} 个\n\
+纳管 {} · 未纳管 {}（只标 stale，不自动归档；`lyzbot curator adopt <名|--all>` 纳管）\n",
+        if policy.enabled { "ENABLED" } else { "DISABLED" },
+        policy.auto,
+        policy.interval_hours,
+        policy.stale_after_days,
+        policy.archive_after_days,
+        idx.len(),
+        active,
+        stale,
+        list_archived(dir).len(),
+        agent,
+        unmanaged
+    );
+    match last_run {
+        Some(t) => {
+            let ago_d = now.saturating_sub(t) / 3600;
+            out.push_str(&format!("上次自动巡检: {} 小时前\n", ago_d));
+        }
+        None => out.push_str("上次自动巡检: 尚未运行\n"),
+    }
+    if !rows.is_empty() {
+        out.push_str("\n最久未活动（前 8）:\n");
+        for (_, l) in rows.iter().take(8) {
+            out.push_str(&format!("  {l}\n"));
+        }
+    }
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,4 +1030,163 @@ mod tests {
         assert!(!dir.join("bioinfo/qc.md").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---------- 技能进化（遥测 / 归档 / curator）----------
+
+    fn tmp_sk_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyzbot_skills_evo_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn truncate_desc_and_usage_reactivate() {
+        let dir = tmp_sk_dir("usage");
+        assert_eq!(truncate_desc("短描述", 80), "短描述");
+        let long: String = "字".repeat(100);
+        let t = truncate_desc(&long, 80);
+        assert_eq!(t.chars().count(), 81); // 80 + …
+        assert!(t.ends_with('…'));
+
+        // 记录：新建 → view×2 → 人工置 stale → 再 view 自动回 active
+        record_save(&dir, "s1", true);
+        record_view(&dir, "s1");
+        record_view(&dir, "s1");
+        let m = load_usage_map(&dir);
+        let r = &m["s1"];
+        assert_eq!(r["use_count"], 2);
+        assert_eq!(r["created_by"], "agent");
+        assert_eq!(r["state"], "active");
+        assert!(r["last_used_at"].as_u64().unwrap() > 0);
+        record_save(&dir, "s1", false);
+        let m = load_usage_map(&dir);
+        assert_eq!(m["s1"]["patch_count"], 1);
+        set_state(&dir, "s1", "stale");
+        record_view(&dir, "s1");
+        let m = load_usage_map(&dir);
+        assert_eq!(m["s1"]["state"], "active");
+        assert_eq!(m["s1"]["use_count"], 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attached_listing_and_archive_restore() {
+        let dir = tmp_sk_dir("arch");
+        save(&dir, "demo", "---\ndescription: 演示\n---\n正文", Some("cat1")).unwrap();
+        write_attached(&dir, "demo", "references/a.md", "A").unwrap();
+        write_attached(&dir, "demo", "scripts/run.py", "print(1)").unwrap();
+        let att = list_attached(&dir, "demo", 40);
+        assert_eq!(att, vec!["references/a.md".to_string(), "scripts/run.py".to_string()]);
+
+        // 归档：主文件+附属目录都进 .archive/，index 不再包含它
+        let msg = archive(&dir, "demo").unwrap();
+        assert!(msg.contains(".archive"));
+        assert!(dir.join(".archive/demo.md").is_file());
+        assert!(dir.join(".archive/demo/references/a.md").is_file());
+        assert!(!dir.join("cat1/demo.md").exists());
+        assert!(index(&dir).iter().all(|s| s.name != "demo"));
+        assert_eq!(list_archived(&dir), vec!["demo".to_string()]);
+        let m = load_usage_map(&dir);
+        assert_eq!(m["demo"]["state"], "archived");
+        assert_eq!(m["demo"]["archived_from"], "cat1/demo.md");
+
+        // 恢复：回原分类路径，附属文件回来，state=active
+        restore(&dir, "demo").unwrap();
+        assert!(dir.join("cat1/demo.md").is_file());
+        assert!(dir.join("cat1/demo/references/a.md").is_file());
+        assert!(index(&dir).iter().any(|s| s.name == "demo"));
+        let m = load_usage_map(&dir);
+        assert_eq!(m["demo"]["state"], "active");
+        assert!(m["demo"].get("archived_from").is_none());
+
+        assert!(restore(&dir, "nope").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curator_transitions_pinned_unmanaged_backup() {
+        let dir = tmp_sk_dir("cur");
+        let now = 1_800_000_000u64;
+        let day = 86_400u64;
+        // 四个技能：dead（agent, 100 天未用）→ 归档；worn（agent, 40 天）→ stale；
+        // pinned（agent, 100 天但 pin）→ 豁免；legacy（无 created_by, 100 天）→ 只 stale 不归档
+        for n in ["dead", "worn", "pinned", "legacy"] {
+            save(&dir, n, &format!("---\ndescription: {n}\n---\n正文"), None).unwrap();
+        }
+        let old = now - 100 * day;
+        let mid = now - 40 * day;
+        usage_update(&dir, |m| {
+            m.insert("dead".into(), json!({"created_by":"agent","state":"active","created_at":old,"last_used_at":old}));
+            m.insert("worn".into(), json!({"created_by":"agent","state":"active","created_at":old,"last_used_at":mid}));
+            m.insert("pinned".into(), json!({"created_by":"agent","state":"active","pinned":true,"created_at":old,"last_used_at":old}));
+            m.insert("legacy".into(), json!({"state":"active","created_at":old,"last_used_at":old}));
+        });
+        let pol = CuratorPolicy::default();
+
+        // 演练：不改动
+        let rep = curator_run(&dir, &pol, now, false, "test").unwrap();
+        assert!(rep.dry_run);
+        assert!(rep.archived.contains(&"dead".to_string()));
+        assert!(rep.marked_stale.contains(&"worn".to_string()));
+        assert!(rep.kept_pinned.contains(&"pinned".to_string()));
+        assert!(rep.marked_stale.contains(&"legacy".to_string()));
+        assert!(rep.skipped_unmanaged.contains(&"legacy".to_string()));
+        assert!(dir.join("dead.md").is_file(), "演练不应动文件");
+
+        // 应用：dead 归档 + 自动备份；worn stale；legacy 仍在但 state=stale；pinned 不动
+        let rep = curator_run(&dir, &pol, now, true, "test").unwrap();
+        assert!(rep.archived.contains(&"dead".to_string()));
+        assert!(!dir.join("dead.md").exists());
+        assert!(dir.join(".archive/dead.md").is_file());
+        assert!(rep.backup.is_some());
+        assert!(dir.join(".curator_backups").is_dir());
+        let m = load_usage_map(&dir);
+        assert_eq!(m["worn"]["state"], "stale");
+        assert_eq!(m["legacy"]["state"], "stale");
+        assert_eq!(m["pinned"]["state"], "active");
+        assert!(dir.join("legacy.md").is_file(), "未纳管不自动归档");
+        // pinned 与 legacy 不新归档；只有 dead
+        assert_eq!(rep.archived, vec!["dead".to_string()]);
+
+        // ledger 有记录（回滚会重置 ledger，所以先断言）
+        let led = read_ledger_tail(&dir, 10);
+        assert!(led.iter().any(|l| l.contains("\"op\":\"archive\"") && l.contains("dead")), "{led:?}");
+
+        // 滚动：备份可回滚（把 dead 找回来）
+        let ts = rep.backup.as_ref().unwrap();
+        let ts = std::path::Path::new(ts).file_name().unwrap().to_string_lossy().to_string();
+        rollback(&dir, &ts).unwrap();
+        assert!(dir.join("dead.md").is_file(), "回滚后 dead 回来");
+
+        // adopt 纳管后，下次 curator 会归档 legacy
+        curator_adopt(&dir, "legacy");
+        let rep2 = curator_run(&dir, &pol, now, true, "test").unwrap();
+        assert!(rep2.archived.contains(&"legacy".to_string()));
+        assert!(dir.join(".archive/legacy.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curator_policy_from_cfg_and_status_text() {
+        let dir = tmp_sk_dir("status");
+        save(&dir, "s1", "---\ndescription: x\n---\n正文", None).unwrap();
+        record_save(&dir, "s1", true);
+        let c = crate::config::CuratorCfg {
+            enabled: Some(true),
+            auto: Some(false),
+            stale_after_days: Some(10),
+            archive_after_days: Some(20),
+            interval_hours: Some(6),
+        };
+        let p = CuratorPolicy::from_cfg(Some(&c));
+        assert_eq!((p.stale_after_days, p.archive_after_days, p.interval_hours, p.auto), (10, 20, 6, false));
+        let p0 = CuratorPolicy::from_cfg(None);
+        assert_eq!((p0.stale_after_days, p0.archive_after_days, p0.interval_hours), (30, 90, 168));
+        let txt = curator_status_text(&dir, &p);
+        assert!(txt.contains("s1") && txt.contains("纳管"));
+        assert!(curator_maybe_tick(&dir, &p).is_none(), "auto=false 不自动跑");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

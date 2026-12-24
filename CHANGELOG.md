@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+- **技能进化补齐（学 Hermes：遥测 / curator 生命周期 / 审计）**：
+  - 遥测 sidecar `skills/.usage.json`（跨进程 O_EXCL 锁）：`skill_view` 记 `use_count/last_used_at`（stale/archived 被重新使用自动 reactivate）；`skill_manage` create 记 `created_at/created_by=agent`，update/write_file 记 `patch_count/last_patched_at`；`pin/unpin` 豁免 curator
+  - curator 生命周期：闲置 >30 天标 stale；>90 天且已纳管（`created_by=agent`，历史技能用 `lyzbot curator adopt <名|--all>` 纳管）自动**归档**到 `skills/.archive/`（索引自动忽略，`curator restore` 可恢复；未纳管只标 stale 不归档；pinned 全豁免）；自动巡检挂在进程启动（节流 168h，状态 `.curator_state`），可 `curator.auto=false` 关
+  - CLI `lyzbot curator status|run [--apply]|archive|restore|pin|unpin|adopt|ledger|backup|rollback`；变更审计 `skills/.curator_ledger.jsonl`；归档前自动备份 `skills/.curator_backups/<ts>/`（保留 8 份，`rollback` 整目录回滚）
+  - `skill_manage delete` 改为**归档**（不再直接删文件，数据不丢）；`skill_view` 正文后附**附属文件清单**（file_path 可读）；索引里 description 截断 80 字（`skills::DESC_LIMIT_DEF`）；`/skills` 显示已归档数；测试 103→107
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

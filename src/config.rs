@@ -46,6 +46,25 @@ pub struct Config {
     /// agent 工具循环最大步数（默认 40）；到上限会请求模型做一次总结收尾（学 Hermes）
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// 技能生命周期维护（curator）
+    #[serde(default)]
+    pub curator: Option<CuratorCfg>,
+}
+
+/// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CuratorCfg {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// 进程启动时按间隔自动巡检（false = 只能手动 `lyzbot curator run`）
+    #[serde(default)]
+    pub auto: Option<bool>,
+    #[serde(default)]
+    pub stale_after_days: Option<u64>,
+    #[serde(default)]
+    pub archive_after_days: Option<u64>,
+    #[serde(default)]
+    pub interval_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

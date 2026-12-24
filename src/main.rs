@@ -191,6 +191,11 @@ enum Cmd {
     Resume,
     /// 状态一览：配置 / 模型 / 通道 / 会话与 cron 计数 / 工具技能 / 常驻服务 / 是否暂停
     Status,
+    /// 技能生命周期维护（curator）：status | run [--apply] | archive <名> | restore <名> | pin/unpin <名> | adopt <名|--all> | ledger | backup | rollback <ts>
+    Curator {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Web 控制台：概览/会话/用量/Cron/记忆/日志/子代理；默认只读（P0）
     /// --allow-write 开 pause/resume、cron 启停、记忆编辑（P1，POST 需 X-Requested-With 头防 CSRF）
     /// --all 可查看其他 profile（P2，?profile= 参数）
@@ -315,6 +320,15 @@ async fn main() -> Result<()> {
     }
     if !config::profile().is_empty() {
         tracing::info!(profile = %config::profile(), dir = %config::data_dir().display(), "使用 profile");
+    }
+    // 技能 curator 自动巡检（节流：默认 7 天跑一次；只标 stale / 归档 agent 创建的长期闲置技能，可 restore）
+    if !matches!(&cli.cmd, Cmd::Curator { .. }) {
+        if let Ok(c) = config::Config::load() {
+            let pol = skills::CuratorPolicy::from_cfg(c.curator.as_ref());
+            if let Some(rep) = skills::curator_maybe_tick(&c.skills_dir(), &pol) {
+                tracing::info!("技能 curator 自动巡检:\n{rep}");
+            }
+        }
     }
     match cli.cmd {
         Cmd::Init => {
@@ -524,6 +538,77 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     println!("（VACUUM 需要独占；服务在跑时先停：systemctl --user stop lyzbot lyzbot-wecom lyzbot-weixin，跑完再 start）");
                     std::process::exit(1);
                 }
+            }
+        }
+        Cmd::Curator { args } => {
+            let cfg = config::Config::load()?;
+            let dir = cfg.skills_dir();
+            let pol = skills::CuratorPolicy::from_cfg(cfg.curator.as_ref());
+            let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+            let need = |i: usize| -> Result<String, anyhow::Error> {
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("用法: lyzbot curator {sub} <技能名>"))
+            };
+            match sub {
+                "status" => println!("{}", skills::curator_status_text(&dir, &pol)),
+                "run" => {
+                    let apply = args.iter().any(|a| a == "--apply");
+                    let rep = skills::curator_run(&dir, &pol, skills::now_unix(), apply, "user").map_err(|e| anyhow::anyhow!(e))?;
+                    println!("{}", skills::curator_report_text(&rep));
+                }
+                "archive" => {
+                    let n = need(1)?;
+                    println!("{}", skills::archive(&dir, &n).map_err(|e| anyhow::anyhow!(e))?);
+                    skills::append_ledger(&dir, "user", "archive", &n, "手动归档");
+                }
+                "restore" => {
+                    let n = need(1)?;
+                    println!("{}", skills::restore(&dir, &n).map_err(|e| anyhow::anyhow!(e))?);
+                    skills::append_ledger(&dir, "user", "restore", &n, "手动恢复");
+                }
+                "pin" | "unpin" => {
+                    let n = need(1)?;
+                    let p = sub == "pin";
+                    skills::set_pinned(&dir, &n, p);
+                    skills::append_ledger(&dir, "user", if p { "pin" } else { "unpin" }, &n, "");
+                    println!("{} {}", n, if p { "已 pin（豁免 curator 自动转换）" } else { "已 unpin" });
+                }
+                "adopt" => {
+                    let arg = need(1)?;
+                    if arg == "--all" {
+                        let names: Vec<String> = skills::index(&dir)
+                            .into_iter()
+                            .map(|s| s.name)
+                            .filter(|n| skills::locate(&dir, n).is_some())
+                            .collect();
+                        for n in &names {
+                            skills::curator_adopt(&dir, n);
+                        }
+                        skills::append_ledger(&dir, "user", "adopt", "--all", &format!("{} 个", names.len()));
+                        println!("已纳管 {} 个技能（curator 以后会对长期闲置的执行自动归档）", names.len());
+                    } else {
+                        skills::curator_adopt(&dir, &arg);
+                        skills::append_ledger(&dir, "user", "adopt", &arg, "");
+                        println!("已纳管 {arg}");
+                    }
+                }
+                "ledger" => {
+                    for l in skills::read_ledger_tail(&dir, 30) {
+                        println!("{l}");
+                    }
+                }
+                "backup" => {
+                    let p = skills::backup(&dir, skills::now_unix()).map_err(|e| anyhow::anyhow!(e))?;
+                    println!("已备份 skills 目录 → {}", p.display());
+                }
+                "rollback" => {
+                    let ts = need(1)?;
+                    println!("{}", skills::rollback(&dir, &ts).map_err(|e| anyhow::anyhow!(e))?);
+                }
+                _ => println!(
+                    "用法: lyzbot curator status | run [--apply] | archive <名> | restore <名> | pin <名> | unpin <名> | adopt <名|--all> | ledger | backup | rollback <备份时间戳>"
+                ),
             }
         }
         Cmd::Doctor => {
@@ -3148,6 +3233,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            curator: None,
             mcp_servers: vec![],
         })
     }

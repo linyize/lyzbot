@@ -280,6 +280,7 @@ mod tests {
             user_budget: None,
             owners: vec![],
             max_steps: None,
+            curator: None,
             mcp_servers: vec![],
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
