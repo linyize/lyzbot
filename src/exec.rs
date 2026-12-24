@@ -128,6 +128,11 @@ pub fn session_command(
             Ok(None) => "没有可撤销的对话".to_string(),
             Err(e) => format!("撤销失败: {e}"),
         }),
+        "/rollback" | "/恢复文件" => Some(match crate::snapshot::restore_latest() {
+            Ok(Some(msg)) => format!("✅ 已回滚最近一次写文件快照:\n{msg}"),
+            Ok(None) => "没有可回滚的文件快照（写文件工具写入前会自动快照）".to_string(),
+            Err(e) => format!("回滚失败: {e}"),
+        }),
         "/usage" => Some(match store.usage_for_session(session) {
             Ok((p, c)) => format!("本会话 token 用量: prompt={p} completion={c} 合计={}", p + c),
             Err(e) => format!("查询失败: {e}"),
@@ -199,6 +204,7 @@ fn help_text() -> String {
         "可用指令：",
         "/new — 清空本会话上下文，开新对话（也认 /reset 新对话）",
         "/undo — 撤销上一轮对话",
+        "/rollback — 把文件回滚到最近一次写文件工具前的状态（快照自动生成）",
         "/retry — 重发上一条消息",
         "/stop — 中断正在执行的任务（也认 停/停止）",
         "/restart — 重启 lyzbot 服务（也认 /重启）",
@@ -283,6 +289,7 @@ mod tests {
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
+            retain_tool_outputs: None,
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
         (cfg, st, dir)
@@ -296,7 +303,7 @@ mod tests {
         assert!(session_command("hello", &st, &cfg, s).is_none());
         // /help 列出全部命令
         let h = session_command("/help", &st, &cfg, s).unwrap();
-        for k in ["/new", "/undo", "/retry", "/stop", "/compress", "/model", "/usage", "/status", "/agents", "/skills", "/tools"] {
+        for k in ["/new", "/undo", "/rollback", "/retry", "/stop", "/compress", "/model", "/usage", "/status", "/agents", "/skills", "/tools"] {
             assert!(h.contains(k), "help 缺少 {k}");
         }
         // 空会话

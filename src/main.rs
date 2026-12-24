@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
 mod agents;
+mod apply_patch;
 mod approve;
 mod audit;
 mod channel;
@@ -22,6 +23,7 @@ mod qqbind;
 mod sandbox;
 mod service;
 mod skills;
+mod snapshot;
 mod steer;
 mod store;
 mod subagents;
@@ -106,6 +108,14 @@ enum CronCmd {
     Run { id: i64 },
 }
 
+#[derive(Subcommand)]
+enum SnapshotCmd {
+    /// 列出快照（新 → 旧）
+    List,
+    /// 恢复快照（不给 ts = 最新一份）
+    Restore { ts: Option<String> },
+}
+
 #[derive(Parser)]
 #[command(
     name = "lyzbot",
@@ -162,6 +172,21 @@ enum Cmd {
     Balance,
     /// 列出模型（GET /models）
     Models,
+    /// 导出整个会话（markdown；--json 出 JSON；--out 写文件）
+    Export {
+        /// 会话 key（如 local / qq:c2c:<openid>）
+        session: String,
+        #[arg(long)]
+        json: bool,
+        /// 写到文件而不是 stdout
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// 文件写前快照：list 列出快照；restore [ts] 恢复（不给 ts = 最新一份）
+    Snapshot {
+        #[command(subcommand)]
+        sub: SnapshotCmd,
+    },
     /// 查看 token 用量统计（按天+会话）
     Usage,
     /// 列出历史会话（消息数/最后时间）
@@ -517,6 +542,58 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 .await?;
             println!("{v}");
         }
+        Cmd::Export { session, json, out } => {
+            let cfg = config::Config::load()?;
+            let store = store::Store::open(&cfg.db_path())?;
+            let rows = store.all_messages(&session)?;
+            if rows.is_empty() {
+                let mut hint = String::new();
+                if let Ok(ss) = store.session_list() {
+                    let keys: Vec<String> = ss.iter().take(6).map(|r| r.0.clone()).collect();
+                    if !keys.is_empty() {
+                        hint = format!("（本地已知会话: {}）", keys.join(" , "));
+                    }
+                }
+                anyhow::bail!("会话 {session} 没有消息{hint}");
+            }
+            let text = if json {
+                let arr: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|(id, role, content, ts)| {
+                        serde_json::json!({"id": id, "role": role, "content": content, "ts": ts})
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&arr)?
+            } else {
+                let mut s = format!("# lyzbot 会话导出: {session}\n（共 {} 条消息）\n", rows.len());
+                for (_id, role, content, ts) in &rows {
+                    let r = match role.as_str() {
+                        "user" => "用户",
+                        "assistant" => "助手",
+                        o => o,
+                    };
+                    s.push_str(&format!("\n## {r}（ts {ts}）\n\n{content}\n"));
+                }
+                s
+            };
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, &text)?;
+                    println!("已导出 {} 条消息 → {}", rows.len(), p);
+                }
+                None => println!("{text}"),
+            }
+        }
+        Cmd::Snapshot { sub } => match sub {
+            SnapshotCmd::List => println!("{}", snapshot::list_text()),
+            SnapshotCmd::Restore { ts } => match ts {
+                Some(t) => println!("{}", snapshot::restore_ts(&t)?),
+                None => match snapshot::restore_latest()? {
+                    Some(msg) => println!("{msg}"),
+                    None => println!("没有可恢复的快照"),
+                },
+            },
+        },
         Cmd::Models => {
             let cfg = config::Config::load()?;
             let url = format!("{}/models", cfg.model.api_base.trim_end_matches('/'));
@@ -782,6 +859,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         problems += 1;
                         println!("❌ 工具 JSON {ok_n} 合法，{} 个非法: {}", bad.len(), bad.join(", "));
                     }
+                    // 沙箱档 + execpolicy 规则
+                    match sandbox::SandboxMode::parse(cfg.sandbox.as_deref().unwrap_or("")) {
+                        Some(m) => println!("✅ 沙箱档: {}（{}）", m.as_str(), m.hint_cn()),
+                        None => {
+                            problems += 1;
+                            println!(
+                                "❌ sandbox = {:?} 无效（应为 read-only / workspace-write / danger-full-access）",
+                                cfg.sandbox
+                            );
+                        }
+                    }
+                    let ep = execpolicy::rules_path();
+                    match std::fs::read_to_string(&ep) {
+                        Ok(text) => {
+                            let rules = execpolicy::parse_rules(&text);
+                            let probs = execpolicy::lint(&text);
+                            if probs.is_empty() {
+                                println!("✅ execpolicy: {} 条规则（{}）", rules.len(), ep.display());
+                            } else {
+                                problems += 1;
+                                println!(
+                                    "❌ execpolicy 有 {} 行有问题（{}）:",
+                                    probs.len(),
+                                    ep.display()
+                                );
+                                for l in probs {
+                                    println!("   {l}");
+                                }
+                            }
+                        }
+                        Err(_) => println!(
+                            "ℹ️ execpolicy: 未配置（{} 不存在，不表态）",
+                            ep.display()
+                        ),
+                    }
                     // 技能 / 插件 / 钩子
                     let nskills = skills::index(&cfg.skills_dir()).len();
                     println!("ℹ️ 技能 {nskills} 个（{}）", cfg.skills_dir().display());
@@ -997,6 +1109,12 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         ch.push("weixin");
                     }
                     println!("通道: {}", if ch.is_empty() { "（未配置任何通道）".to_string() } else { ch.join(" ") });
+                    let sb = sandbox::SandboxMode::parse(c.sandbox.as_deref().unwrap_or(""))
+                        .unwrap_or(sandbox::SandboxMode::WorkspaceWrite);
+                    let epn = std::fs::read_to_string(execpolicy::rules_path())
+                        .map(|t| execpolicy::parse_rules(&t).len())
+                        .unwrap_or(0);
+                    println!("沙箱: {}  execpolicy: {} 条规则", sb.as_str(), epn);
                 }
                 Err(e) => println!("配置: ❌ {e:#}"),
             }
@@ -3291,6 +3409,7 @@ mod tests {
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
+            retain_tool_outputs: None,
         })
     }
 

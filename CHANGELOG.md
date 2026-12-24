@@ -53,6 +53,15 @@
 - **AGENTS.md 层级发现**（学 Codex）：从 cwd 逐级向上收集 AGENTS.md（最多 4 个、每个 1500 字、合计 4000 字，远→近）注入 system prompt `[项目指令 AGENTS.md]`
 - 单测 118→122（execpolicy 解析/分段/防绕过、sandbox gate、agents_md 层级+截断）；e2e `tests/verify_sandbox_execpolicy.sh`（7 项断言）
 
+### Added
+- **提示词缓存友好化**：`[环境]` 块（时间/git 等易变内容）挪到 system prompt 最末尾，前面静态段（基础提示/关于你自己/soul/AGENTS.md/记忆/技能索引）可被 API 前缀缓存命中
+- **doctor/status 可观测性**：`lyzbot status` 显示「沙箱: <档>  execpolicy: N 条规则」；`lyzbot doctor` 校验 sandbox 值合法性 + execpolicy 逐行 lint（坏行报行号、退出码非 0）
+- **`lyzbot export <session> [--json] [--out 文件]`**：导出会话全部消息（markdown/JSON）
+- **`apply_patch` 内置工具**（学 Codex apply-patch）：`*** Begin Patch … *** End Patch` 信封，一次补丁完成多文件 Add/Update/Delete；`@@` 锚点 + 行首 空格/-/+ hunks；坏 hunk 报错且**整体不落盘**（原子）；read-only 沙箱拒；写盘前自动快照
+- **上下文保护**（学 Codex `compact_retained_tool_outputs`）：会话内总字符超预算时，较早的工具输出压成开头 400 字 + 说明，最近 `retain_tool_outputs`（默认 3）个保留原文；幂等
+- **文件写前快照 + 回滚**（学 opencode snapshot/revert 简化版）：write_text_file / patch_file（tools.rs 统一入口）/ apply_patch 写前自动备份到 `<data_dir>/snapshots/<ts>/`（保留 20 份）；`/rollback` 会话命令、`lyzbot snapshot list|restore [ts]`；恢复后快照移入 `.done/`
+- 单测 122→127（lint / 快照循环 / apply_patch 增改删+原子性+锚点 / trim 保留最近）；e2e `tests/verify_batch6.sh`（15 项）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

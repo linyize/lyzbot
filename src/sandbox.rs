@@ -44,7 +44,7 @@ impl SandboxMode {
 }
 
 /// 写文件类工具（read-only 档直接拒）
-pub const WRITE_TOOLS: &[&str] = &["write_text_file", "patch_file"];
+pub const WRITE_TOOLS: &[&str] = &["write_text_file", "patch_file", "apply_patch"];
 
 /// 审批链最前端（先于 hooks/needs_approval）的沙箱判定；None = 不表态。
 /// `policy` 是调用方对 terminal/ssh_exec 的 execpolicy 求值结果（其它工具传 None）。

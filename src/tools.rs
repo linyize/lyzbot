@@ -172,6 +172,8 @@ impl ToolRegistry {
             .find(|d| d.name == name)
             .ok_or_else(|| anyhow!("未知工具: {name}"))?;
         let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+        // 文件写前快照（write_text_file / patch_file）：改之前备份旧内容，可 /rollback 恢复
+        crate::snapshot::backup_for_tool(name, arguments);
         if let Some((srv, tool)) = def.mcp.clone() {
             let args2 = args.clone();
             return tokio::task::spawn_blocking(move || crate::mcp::call_tool(&srv, &tool, args2))

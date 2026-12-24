@@ -52,6 +52,9 @@ pub struct Config {
     /// 沙箱语义档（学 Codex SandboxPolicy）：read-only / workspace-write（默认）/ danger-full-access
     #[serde(default)]
     pub sandbox: Option<String>,
+    /// 长任务上下文保护：较早的工具输出压缩时保留最近多少个原文（默认 3）
+    #[serde(default)]
+    pub retain_tool_outputs: Option<usize>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）

@@ -130,6 +130,7 @@ impl<'a> Agent<'a> {
         // （web_search.py 调的也是 DeepSeek /v1/tools/search），不再重复下发，避免模型面对两套搜索工具混淆；
         // web_fetch 保留（多了直连 HTTP / Playwright 渲染降级，服务端 read_url 做不到）
         dedupe_web_tools(&mut schemas, self.cfg.model.web_tools);
+        schemas.push(builtin_apply_patch_schema());
         schemas.push(builtin_send_media_schema());
         schemas.push(builtin_send_voice_schema());
         schemas.push(builtin_search_history_schema());
@@ -178,6 +179,34 @@ impl<'a> Agent<'a> {
                     "user",
                     &format!("{txt}\n\n（以上是后台子代理的完成结果，请整合后回复用户）"),
                 ));
+            }
+            // 上下文保护（学 Codex compact_retained_tool_outputs）：总字符超预算时，
+            // 把较早的工具输出压成开头 400 字 + 说明；最近 retain 个（默认 3）保留原文
+            {
+                let total_chars: usize = msgs
+                    .iter()
+                    .map(|m| match &m.content {
+                        Some(serde_json::Value::String(s)) => s.chars().count(),
+                        Some(other) => other.to_string().chars().count(),
+                        None => 0,
+                    })
+                    .sum();
+                let budget_chars = match self.cfg.context_tokens {
+                    Some(t) => t * 3, // token 预算 → 粗略字符预算
+                    None => self.cfg.context_budget.unwrap_or(24_000),
+                };
+                if total_chars > budget_chars {
+                    let n = trim_old_tool_outputs(
+                        &mut msgs,
+                        self.cfg.retain_tool_outputs.unwrap_or(3),
+                        400,
+                    );
+                    if n > 0 {
+                        tracing::info!(
+                            "较早工具输出已压缩 {n} 条（总字符 {total_chars} > 预算 {budget_chars}）"
+                        );
+                    }
+                }
             }
             let reply = model::chat_stream(&self.cfg.model, &msgs, schemas.clone()).await?;
             if let Some((pt, ct)) = reply.usage {
@@ -342,6 +371,31 @@ impl<'a> Agent<'a> {
             }
             if !did_parallel {
             for tc in &reply.tool_calls {
+                if tc.name == "apply_patch" {
+                    let args: serde_json::Value =
+                        serde_json::from_str(&tc.arguments).unwrap_or_default();
+                    let patch = args["patch"].as_str().unwrap_or("");
+                    let sb = crate::sandbox::SandboxMode::parse(
+                        self.cfg.sandbox.as_deref().unwrap_or(""),
+                    )
+                    .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
+                    let out = if sb == crate::sandbox::SandboxMode::ReadOnly {
+                        "ERROR: read-only 沙箱模式禁止写文件（工具 apply_patch）".to_string()
+                    } else if patch.trim().is_empty() {
+                        "ERROR: patch 不能为空".to_string()
+                    } else {
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        match crate::apply_patch::apply(patch, &cwd) {
+                            Ok(summary) => {
+                                tracing::info!("apply_patch 成功");
+                                summary
+                            }
+                            Err(e) => format!("ERROR: {e}"),
+                        }
+                    };
+                    msgs.push(Message::tool_result(&tc.id, out));
+                    continue;
+                }
                 if tc.name == "send_media" {
                     attempted_send = true;
                     let args: serde_json::Value =
@@ -2051,7 +2105,7 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论；回复长度随问题分量，默认简短，没必要的客套一律省掉。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n";
+        let default_base = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论；回复长度随问题分量，默认简短，没必要的客套一律省掉。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、apply_patch（一个补丁批量增/改/删多个文件，原子，改已有文件优先用它）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n";
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
@@ -2065,21 +2119,21 @@ impl<'a> Agent<'a> {
         for (name, out) in run_hooks("before_prompt") {
             p.push_str(&format!("\n[hook: {name}]\n{out}\n"));
         }
-        // 环境块：当前时间/目录/系统/git（每次组 prompt 现算，模型据此答「今天几号/在哪」）
+        // 环境块内容在这里算好，但拼到 prompt 最后（prompt 缓存：前缀静态、易变量——时间/git——放尾部）
         let cwd = std::env::current_dir().unwrap_or_default();
-        p.push_str(&format!(
+        let mut env_block = format!(
             "\n[环境]\n- 当前时间：{}\n- 当前目录：{}\n- 系统：{}\n",
             local_now_str(),
             cwd.display(),
             std::env::consts::OS,
-        ));
+        );
         if let Some(g) = git_brief(&cwd) {
-            p.push_str(&format!("- git：{g}\n"));
+            env_block.push_str(&format!("- git：{g}\n"));
         }
         let sb_mode = crate::sandbox::SandboxMode::parse(self.cfg.sandbox.as_deref().unwrap_or(""))
             .unwrap_or(crate::sandbox::SandboxMode::WorkspaceWrite);
         if sb_mode != crate::sandbox::SandboxMode::WorkspaceWrite {
-            p.push_str(&format!(
+            env_block.push_str(&format!(
                 "- 沙箱模式：{}（{}）\n",
                 sb_mode.as_str(),
                 sb_mode.hint_cn()
@@ -2202,6 +2256,8 @@ impl<'a> Agent<'a> {
                 p.push_str(&format!("- {}: {}\n", d.name, desc));
             }
         }
+        // 易变的 [环境] 块放最后：前面静态段（基础提示/关于你自己/soul/AGENTS.md/记忆/技能）可被 API 前缀缓存命中
+        p.push_str(&env_block);
         Ok(p)
     }
 }
@@ -2423,6 +2479,7 @@ pub(crate) fn run_hooks_ctx(
 
 /// 内置工具名（走 agent loop 内部拦截，不能并行执行）
 const BUILTIN_TOOLS: &[&str] = &[
+    "apply_patch",
     "send_media",
     "skill_view",
     "remember",
@@ -2603,6 +2660,44 @@ pub fn detect_systemd_unit(arguments: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 上下文保护：把「较早的工具输出（role=tool）」压成开头 head_chars 字 + 说明；
+/// 最近 retain 个工具输出保留原文。幂等（已压缩过的跳过）。返回被压缩条数。
+pub fn trim_old_tool_outputs(
+    msgs: &mut [crate::model::Message],
+    retain: usize,
+    head_chars: usize,
+) -> usize {
+    let tool_idx: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "tool")
+        .map(|(i, _)| i)
+        .collect();
+    if tool_idx.len() <= retain {
+        return 0;
+    }
+    let cut = tool_idx.len() - retain;
+    let mut n = 0;
+    for &i in &tool_idx[..cut] {
+        let Some(serde_json::Value::String(s)) = &msgs[i].content else {
+            continue;
+        };
+        if s.contains("较早的工具输出已压缩") {
+            continue;
+        }
+        let total = s.chars().count();
+        if total <= head_chars + 60 {
+            continue; // 本来就短，不动
+        }
+        let head: String = s.chars().take(head_chars).collect();
+        msgs[i].content = Some(serde_json::Value::String(format!(
+            "{head}\n…（较早的工具输出已压缩：原 {total} 字，只留开头 {head_chars} 字；需要原文请重新执行该工具）"
+        )));
+        n += 1;
+    }
+    n
 }
 
 /// 单次工具输出字符上限：防大输出撑爆上下文与进程内存（曾见 45GB 内存峰值）
@@ -2813,6 +2908,27 @@ fn load_soul(dir: &std::path::Path) -> Option<String> {
 }
 
 /// 内置 send_media 工具 schema（不走子进程，由 agent 循环直接拦截）
+/// 内置 apply_patch 工具 schema（学 Codex apply-patch 格式）
+pub fn builtin_apply_patch_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": "用一个补丁（*** Begin Patch … *** End Patch 信封）一次完成多个文件的增/改/删。原子：任何 hunk 对不上就整体不落盘。改已有文件优先用这个而不是多次 patch_file。格式：*** Add File: 路径（+ 开头逐行） / *** Update File: 路径（@@ 可选锚点，行首 空格=上下文、-=删、+=加，hunk 里上下文行要对上原文） / *** Delete File: 路径。相对路径按当前目录解析。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "description": "完整补丁文本：*** Begin Patch\n*** Update File: a.txt\n@@\n 上下文\n-旧行\n+新行\n*** End Patch"
+                    }
+                },
+                "required": ["patch"]
+            }
+        }
+    })
+}
+
 pub fn builtin_send_media_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
@@ -3421,6 +3537,7 @@ mod tests {
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
+            retain_tool_outputs: None,
         };
         let st = Store::open(&cfg.db_path()).unwrap();
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();
@@ -3487,6 +3604,37 @@ mod tests {
         let c = got.iter().find(|(p, _)| p == &deep.join("AGENTS.md")).unwrap();
         assert!(c.1.chars().count() <= 1500, "单文件应截到 1500 字");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_old_tool_outputs_keeps_recent() {
+        let mut msgs: Vec<crate::model::Message> = vec![crate::model::Message::text("system", "s")];
+        for i in 0..5 {
+            msgs.push(crate::model::Message::tool_result(&format!("c{i}"), "乱".repeat(1000)));
+        }
+        // retain=2 → 前 3 条压缩，后 2 条保留
+        let n = trim_old_tool_outputs(&mut msgs, 2, 400);
+        assert_eq!(n, 3);
+        let contents: Vec<String> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_ref().unwrap().as_str().unwrap().to_string())
+            .collect();
+        for c in &contents[..3] {
+            assert!(c.contains("较早的工具输出已压缩"), "前 3 条应被压缩");
+            assert!(c.chars().count() < 600, "压缩后应很短: {}", c.chars().count());
+        }
+        for c in &contents[3..] {
+            assert!(!c.contains("较早的工具输出已压缩"), "最近 2 条保留原文");
+            assert_eq!(c.chars().count(), 1000);
+        }
+        // 幂等：再压一次不重复改
+        assert_eq!(trim_old_tool_outputs(&mut msgs, 2, 400), 0);
+        // 短输出不动
+        let mut small: Vec<crate::model::Message> = (0..4)
+            .map(|i| crate::model::Message::tool_result(&format!("c{i}"), "short".to_string()))
+            .collect();
+        assert_eq!(trim_old_tool_outputs(&mut small, 1, 400), 0);
     }
 
     #[test]

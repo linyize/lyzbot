@@ -24,6 +24,7 @@
 - 上下文压缩：历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
 - 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `replace_memory`
 - 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀
+- 上下文保护：会话内总字符超预算时，较早的工具输出自动压缩（`retain_tool_outputs` 默认保留最近 3 条原文，学 Codex）；`/rollback` 或 `lyzbot snapshot restore` 回滚最近一次写文件（write_text_file/patch_file/apply_patch 写前自动快照，<data_dir>/snapshots 保留 20 份）
 - 提示词文件化：`soul.md`（人设，`lyzbot init` 生成默认模板，改文件即时生效，>2000 字截断）、`system_prompt.md` / `subagent_prompt.md` / `summary_prompt.md` 可覆盖内置提示
 
 **运行时能力**
@@ -68,6 +69,7 @@ cargo build --release      # → target/release/lyzbot（约 11 MB，无运行�
 | `tools` / `plugins` | 列出工具 / 插件包 |
 | `memory` / `remember` | 双记忆库查看 / 增删改 |
 | `sessions` / `usage` / `balance` / `models` | 会话历史 / token 用量 / 余额 / 模型列表 |
+| `export <session> [--json] [--out f]` / `snapshot list\|restore [ts]` | 会话导出（markdown/JSON）/ 文件写前快照查看与回滚 |
 | `cron` / `approve` | 定时任务（`--script` 可挂 `<data_dir>/scripts/` 脚本）/ 审批「始终允许」白名单 |
 | `doctor` / `optimize` | 体检 / 数据库维护 |
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |

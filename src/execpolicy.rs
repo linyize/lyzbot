@@ -228,6 +228,31 @@ pub fn evaluate(rules: &[Rule], command: &str) -> Option<PolicyDecision> {
     None
 }
 
+/// 校验规则文本：返回「第 N 行: 问题」列表（doctor 用；parse_rules 对坏行是跳过不报错）
+pub fn lint(text: &str) -> Vec<String> {
+    let mut probs = Vec::new();
+    for (no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let head = match line.find(" | ") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        let mut it = head.split_whitespace();
+        let Some(verb) = it.next() else { continue };
+        if !matches!(verb, "allow" | "prompt" | "ask" | "forbidden" | "deny") {
+            probs.push(format!("第 {} 行: 未知决策「{verb}」（应为 allow/prompt/forbidden）", no + 1));
+            continue;
+        }
+        if it.next().is_none() {
+            probs.push(format!("第 {} 行: 缺少命令 token（例: allow git status）", no + 1));
+        }
+    }
+    probs
+}
+
 /// 规则文件路径：<data_dir>/execpolicy.rules
 pub fn rules_path() -> std::path::PathBuf {
     crate::config::data_dir().join("execpolicy.rules")
@@ -270,6 +295,16 @@ mod tests {
         assert!(evaluate(&r, "curl http://x").is_none());
         // 前缀必须从命令开头算：sudo rm foo 不命中 rm（None）
         assert!(evaluate(&r, "sudo rm foo").is_none());
+    }
+
+    #[test]
+    fn lint_reports_bad_lines() {
+        let t = "allow git status\nbadverb x\nprompt\n# 注释\n\nforbidden rm | 原因\n";
+        let p = lint(t);
+        assert_eq!(p.len(), 2, "两行有问题: {p:?}");
+        assert!(p[0].contains("第 2 行"));
+        assert!(p[1].contains("第 3 行"));
+        assert!(lint("allow ls\n").is_empty());
     }
 
     #[test]

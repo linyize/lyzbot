@@ -161,6 +161,22 @@ impl Store {
         Ok(())
     }
 
+    /// 整个会话的全部消息（按 id 升序；id, role, content, ts）
+    pub fn all_messages(&self, session: &str) -> Result<Vec<(i64, String, String, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, role, content, ts FROM messages WHERE session=?1 ORDER BY id ASC",
+        )?;
+        let rows = st.query_map(rusqlite::params![session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// 最近 N 条（按时间正序返回）
     #[allow(dead_code)]
     pub fn history(&self, session: &str, limit: usize) -> Result<Vec<(String, String)>> {
