@@ -2489,7 +2489,9 @@ impl<'a> Agent<'a> {
         schemas.push(builtin_replace_memory_schema());
         schemas.push(builtin_search_history_schema());
         let mut schema_retries = 0usize; // output_schema 校验失败后的纠偏重试（最多 1 次）
-        for _ in 0..6 {
+        // 子代理步数跟主循环同一个预算（cfg.max_steps，默认 40；之前硬编码 6 步，复杂子任务易提前收尾）
+        let sub_max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+        for _step in 0..sub_max_steps {
             // 子代理中途补充（delegate_task action=steer 或用户中途插话转发）
             if let Some(sid) = steer_id {
                 if let Some(s) = crate::subagents::take_steer(sid) {
@@ -2555,6 +2557,69 @@ impl<'a> Agent<'a> {
                 return Ok(text);
             }
             msgs.push(Message::assistant_raw(&reply.message));
+            // 并行：同回复多个调用且全部安全（非内置、无审批需求、钩子判定 None、terminal 非后台）→ 并发执行
+            // （对齐主循环 parallel_ok；子代理没有审批通道，所以要求更严：smart_approve 必须直接 None）
+            let inline_builtin = |n: &str| {
+                matches!(
+                    n,
+                    "skills_list"
+                        | "skill_view"
+                        | "remember"
+                        | "forget_memory"
+                        | "replace_memory"
+                        | "search_history"
+                )
+            };
+            let sub_parallel_ok = |tc: &model::ToolCall| -> bool {
+                if inline_builtin(&tc.name) || BUILTIN_TOOLS.contains(&tc.name.as_str()) {
+                    return false;
+                }
+                let Some(d) = self.tools.defs.iter().find(|d| d.name == tc.name) else {
+                    return false;
+                };
+                if d.needs_approval && !self.store.approve_is_allowed(&tc.name).unwrap_or(false) {
+                    return false;
+                }
+                if tc.name == "terminal" {
+                    let bg = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                        .map(|a| a["background"].as_bool().unwrap_or(false))
+                        .unwrap_or(false);
+                    if bg {
+                        return false;
+                    }
+                }
+                smart_approve(self.cfg, &tc.name, &tc.arguments).is_none()
+            };
+            let mut sub_parallel = false;
+            if reply.tool_calls.len() > 1
+                && reply.tool_calls.iter().all(|tc| sub_parallel_ok(tc))
+            {
+                let futs = reply.tool_calls.iter().map(|tc| {
+                    let id = tc.id.clone();
+                    let name = tc.name.clone();
+                    let args = tc.arguments.clone();
+                    async move {
+                        let o = match self.tools.call(&id, &name, &args).await {
+                            Ok(s) => s,
+                            Err(e) => format!("ERROR: {e}"),
+                        };
+                        let out = cap_tool_output(
+                            "subagent",
+                            apply_after_tool_hook(&name, humanize_tool_error(&name, o)),
+                        );
+                        (id, out)
+                    }
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (id, out) in results {
+                    msgs.push(Message::tool_result(&id, out));
+                }
+                tracing::info!("子代理并行执行 {} 个工具调用", reply.tool_calls.len());
+                sub_parallel = true;
+            }
+            if sub_parallel {
+                continue;
+            }
             for tc in &reply.tool_calls {
                 // 子代理内置小工具：skills_list/skill_view/记忆/search_history
                 if let Some(out) = self.builtin_safe(&tc.name, &tc.arguments) {
