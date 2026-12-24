@@ -35,6 +35,11 @@ pub fn backup_paths(paths: &[PathBuf]) -> Option<PathBuf> {
     backup_paths_in(&root(), paths)
 }
 
+/// 备份到指定快照根目录（apply_patch 等需要显式 base 的调用/单测）
+pub fn backup_paths_to(base: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+    backup_paths_in(base, paths)
+}
+
 fn backup_paths_in(base: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     let paths: Vec<&PathBuf> = paths.iter().filter(|p| !p.as_os_str().is_empty()).collect();
     if paths.is_empty() {

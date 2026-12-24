@@ -193,6 +193,11 @@ enum Final {
 
 /// 应用补丁：解析 → 内存计算校验 → 快照备份 → 写盘。返回给模型看的摘要。
 pub fn apply(text: &str, cwd: &Path) -> Result<String> {
+    apply_in(text, cwd, &crate::snapshot::root())
+}
+
+/// 同 apply，但快照写到指定的快照根目录（单测用，避免写进真实 ~/.lyzbot）
+pub fn apply_in(text: &str, cwd: &Path, snap_base: &Path) -> Result<String> {
     let ops = parse(text)?;
     let resolve = |p: &Path| -> PathBuf {
         if p.is_absolute() {
@@ -253,7 +258,7 @@ pub fn apply(text: &str, cwd: &Path) -> Result<String> {
         }
     }
     // 快照（写盘之前，全部目标一起备份）
-    let _ = crate::snapshot::backup_paths(&order);
+    let _ = crate::snapshot::backup_paths_to(snap_base, &order);
     for path in &order {
         match state.get(path) {
             Some(Final::Write(content)) => {
@@ -285,7 +290,8 @@ mod tests {
         std::fs::write(dir.join("exist.txt"), "line1\nold line\nline3\n").unwrap();
         let patch = "*** Begin Patch\n*** Add File: new.txt\n+hello\n+world\n*** Update File: exist.txt\n@@\n line1\n-old line\n+new line\n line3\n*** Delete File: gone.txt\n*** End Patch\n";
         std::fs::write(dir.join("gone.txt"), "bye\n").unwrap();
-        let out = apply(patch, &dir).unwrap();
+        let snap = dir.join("snapshottest");
+        let out = apply_in(patch, &dir, &snap).unwrap();
         assert!(out.contains("新增"));
         assert!(out.contains("更新"));
         assert!(out.contains("删除"));
@@ -307,17 +313,18 @@ mod tests {
         // 第二个文件 hunk 对不上 → 整体不落盘（a.txt 也不能被改）
         let bad = "*** Begin Patch\n*** Update File: a.txt\n@@\n alpha\n-beta\n+gamma\n*** Update File: b.txt\n@@\n nope\n*** End Patch\n";
         std::fs::write(dir.join("b.txt"), "zzz\n").unwrap();
-        let e = apply(bad, &dir).unwrap_err().to_string();
+        let snap2 = dir.join("snapshottest");
+        let e = apply_in(bad, &dir, &snap2).unwrap_err().to_string();
         assert!(e.contains("找不到匹配"), "错误信息要指明 hunk 对不上: {e}");
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\nbeta\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "zzz\n");
         // Add 已存在的文件 → 拒绝
         let add_exist = "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n";
-        assert!(apply(add_exist, &dir).unwrap_err().to_string().contains("已存在"));
+        assert!(apply_in(add_exist, &dir, &snap2).unwrap_err().to_string().contains("已存在"));
         // 锚点生效：同名上下文只从锚点后开始找
         std::fs::write(dir.join("m.txt"), "dup\nX\nmid\ndup\nY\n").unwrap();
         let p = "*** Begin Patch\n*** Update File: m.txt\n@@ mid\n dup\n-Y\n+Z\n*** End Patch\n";
-        apply(p, &dir).unwrap();
+        apply_in(p, &dir, &snap2).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("m.txt")).unwrap(), "dup\nX\nmid\ndup\nZ\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
