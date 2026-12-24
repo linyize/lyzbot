@@ -104,6 +104,14 @@
   - 单测 138→140（fuzzy 变参 / progress 生命周期）；e2e `tests/verify_batch12.sh`（8 项：变参拦截 / 预算提示 / 预算后拒执行+总结 / 看门狗进度先于最终回复）
   - 另修：e2e 脚本后台进程泄漏（`(cd … && HOME=$H exec $B qq …) &` + `trap … EXIT INT TERM`；清理了 20 个泄漏测试进程）
 
+### Added
+- **dsh 移植批（第一梯队）**：
+  - **skill 双面可调用**（学 dsh skill-filesystem）：frontmatter `disable-model-invocation: true` 隐藏出模型目录（系统提示索引 / skills_list / skill_view 均拒并报错"只能由用户 /名 直呼"）；`user-invocable: false` 不许用户 /名 直呼（仅模型 skill_view）。布尔支持 true/yes/on/1/y 与 false/no/off/0/n
+  - **`/<技能名> [请求]` 直呼**（学 dsh /name）：消息首 token 是已装技能名（且 user-invocable）→ 技能正文（去 frontmatter）拼进本轮 user 消息再走正常流程，省一次 skill_view；三通道 + chat CLI 都生效；`/skills` 列表标注「仅人工·/名直呼」「仅模型」；/help 增行
+  - **压缩边界配对对齐**（学 dsh toolPairingBalanced 适配 lyzbot 只存 user/assistant 的历史）：`align_pair_cut` 切点落在 assistant 就退到该问答对之前，不把一问一答拆到摘要两侧
+  - 说明：dsh 的「悬空 tool_call 修复」与「tool 配对平衡」两项经核对 lyzbot 架构上不适用——messages 表只存 user/assistant 纯文本（不存 tool_calls/tool 消息），中断工具调用已有 tool_calls 表 running→interrupted 注入（1610aff）；固改为上面第三条的配对边界对齐
+  - 单测 140→143（skill flags+/name 直呼、/skills 标注、align_pair_cut）；e2e `tests/verify_batch13.sh`（4 项）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式

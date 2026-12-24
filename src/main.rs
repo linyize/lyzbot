@@ -944,6 +944,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     agents::side_question(&cfg, &store, "local", &q).await?
                 }
             } else {
+                let prompt = crate::skills::expand_slash_skill(&cfg.skills_dir(), prompt);
                 agent.run("local", &prompt).await?
             };
             println!("{out}");
@@ -1436,7 +1437,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         };
                         tracing::info!(%session, "收到: {}", &inb.content);
                         // QQ 语音（silk）自动转写成文字再交给模型
-                        let user_text = maybe_transcribe_voice(&inb.content).await;
+                        let user_text = crate::skills::expand_slash_skill(
+                            &cfg3.skills_dir(),
+                            maybe_transcribe_voice(&inb.content).await,
+                        );
                         let store = match store::Store::open(&cfg3.db_path()) {
                             Ok(s) => s,
                             Err(e) => {
@@ -1867,7 +1871,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
                         let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
-                        let mut reply = match agent.run(&session, &inb.content).await {
+                        let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
+                        let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
                         };
@@ -2230,7 +2235,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
                         let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
-                        let mut reply = match agent.run(&session, &inb.content).await {
+                        let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
+                        let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
                         };

@@ -7,6 +7,20 @@ pub struct SkillInfo {
     pub description: String,
     /// 分类目录名（"" = 根目录平铺）
     pub category: String,
+    /// 模型可调用：frontmatter `disable-model-invocation: true` 时 false（只能由用户 /<技能名> 直呼）
+    pub model_invocable: bool,
+    /// 用户可 /<技能名> 直呼：frontmatter `user-invocable: false` 时 false（只能由模型 skill_view 加载）
+    pub user_invocable: bool,
+}
+
+/// frontmatter 布尔解析（学 dsh skill-filesystem）：true/yes/on/1/y 与 false/no/off/0/n，大小写不敏感；
+/// 其它值返回 None（按未设置处理）
+fn fm_bool(v: Option<&String>) -> Option<bool> {
+    match v?.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" | "y" => Some(true),
+        "false" | "no" | "off" | "0" | "n" => Some(false),
+        _ => None,
+    }
 }
 
 /// 技能名/分类名只允许字母数字下划线横线（防路径穿越）
@@ -98,7 +112,16 @@ fn describe_of(p: &Path, name: &str) -> SkillInfo {
             .take(200)
             .collect()
     });
-    SkillInfo { name: name.to_string(), description: desc, category: String::new() }
+    // 双面可调用（学 dsh）：disable-model-invocation 隐藏出模型目录；user-invocable=false 不许用户 /名 直呼
+    let model_invocable = !fm_bool(fm.get("disable-model-invocation")).unwrap_or(false);
+    let user_invocable = fm_bool(fm.get("user-invocable")).unwrap_or(true);
+    SkillInfo {
+        name: name.to_string(),
+        description: desc,
+        category: String::new(),
+        model_invocable,
+        user_invocable,
+    }
 }
 
 fn scan_dir(d: &Path, out: &mut Vec<SkillInfo>) {
@@ -147,6 +170,54 @@ pub fn index(dir: &Path) -> Vec<SkillInfo> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// 模型可见的技能目录（过滤掉 disable-model-invocation 的；系统提示与模型名单用）
+pub fn index_for_model(dir: &Path) -> Vec<SkillInfo> {
+    index(dir).into_iter().filter(|s| s.model_invocable).collect()
+}
+
+/// 该技能是否允许模型调用（skill_view）；不存在时按 true（让后续报"没有这个技能"）
+pub fn model_invocable(dir: &Path, name: &str) -> bool {
+    match locate(dir, name) {
+        Some((p, _)) => {
+            let txt = std::fs::read_to_string(&p).unwrap_or_default();
+            let (fm, _) = split_frontmatter(&txt);
+            !fm_bool(fm.get("disable-model-invocation")).unwrap_or(false)
+        }
+        None => true,
+    }
+}
+
+/// `/<技能名> [请求]` 直呼（学 dsh 的 /name）：用户消息以 / 开头且首 token 是已装技能名
+/// （且该技能 user-invocable）→ 把技能正文（去 frontmatter）拼进消息，交给正常模型流程；
+/// 不匹配/不可直呼时原样返回。
+pub fn expand_slash_skill(dir: &Path, text: String) -> String {
+    let t = text.trim_start();
+    let Some(rest0) = t.strip_prefix('/') else { return text };
+    let (tok, rest) = match rest0.split_once(|c: char| c.is_whitespace()) {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (rest0.trim(), ""),
+    };
+    if !sanitize(tok) {
+        return text;
+    }
+    let Some(info) = index(dir).into_iter().find(|s| s.name.eq_ignore_ascii_case(tok)) else {
+        return text;
+    };
+    if !info.user_invocable {
+        return text;
+    }
+    let Some(body) = load(dir, &info.name) else { return text };
+    let (_, body_wo_fm) = split_frontmatter(&body);
+    let ask = if rest.is_empty() { "（未附带具体要求：按技能说明执行）" } else { rest };
+    format!(
+        "（用户用 /{} 直接调用了技能「{}」，以下为技能全文，请照它的流程执行）\n{}\n\n用户请求：{}",
+        info.name,
+        info.name,
+        body_wo_fm.trim(),
+        ask
+    )
 }
 
 /// 读取技能全文（按需加载）；核心目录优先，其次插件 skills
@@ -983,6 +1054,50 @@ pub fn curator_status_text(dir: &Path, policy: &CuratorPolicy) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skill_invocation_flags_and_slash_expand() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_skflags_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("normal.md"),
+            "---\ndescription: 普通技能\n---\n# 普通\n正文A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("humanonly.md"),
+            "---\ndescription: 仅人工\ndisable-model-invocation: true\n---\n# 仅人工\n正文B\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("modelonly.md"),
+            "---\ndescription: 仅模型\nuser-invocable: no\n---\n# 仅模型\n正文C\n",
+        )
+        .unwrap();
+        let all = index(&dir);
+        assert_eq!(all.len(), 3);
+        let model_names: Vec<String> = index_for_model(&dir).into_iter().map(|s| s.name).collect();
+        assert!(!model_names.contains(&"humanonly".to_string()));
+        assert!(model_names.contains(&"normal".to_string()));
+        assert!(model_names.contains(&"modelonly".to_string()));
+        assert!(!model_invocable(&dir, "humanonly"));
+        assert!(model_invocable(&dir, "normal"));
+        assert!(model_invocable(&dir, "不存在的技能")); // 交给后续报"没有这个技能"
+        // /name 直呼：普通技能 → 拼正文；humanonly 也可直呼（仅禁止模型）；modelonly 不可直呼
+        let e = expand_slash_skill(&dir, "/normal 帮我做X".to_string());
+        assert!(e.contains("正文A") && e.contains("用户请求：帮我做X"), "{e}");
+        let e2 = expand_slash_skill(&dir, "/humanonly".to_string());
+        assert!(e2.contains("正文B") && e2.contains("按技能说明执行"), "{e2}");
+        let e3 = expand_slash_skill(&dir, "/modelonly 试试".to_string());
+        assert_eq!(e3, "/modelonly 试试"); // 原样返回
+        // 非技能 / 普通文本 原样
+        let e4 = expand_slash_skill(&dir, "/unknown_cmd x".to_string());
+        assert_eq!(e4, "/unknown_cmd x");
+        let e5 = expand_slash_skill(&dir, "普通消息".to_string());
+        assert_eq!(e5, "普通消息");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn verification_section_extracts_and_stops_at_next_h2() {
         use super::*;

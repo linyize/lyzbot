@@ -177,14 +177,27 @@ pub fn session_command(
             ))
         }
         "/skills" => {
-            let names: Vec<String> = crate::skills::index(&cfg.skills_dir())
+            let items: Vec<String> = crate::skills::index(&cfg.skills_dir())
                 .into_iter()
-                .map(|s| s.name)
+                .map(|s| {
+                    let mut t = s.name.clone();
+                    if !s.model_invocable {
+                        t.push_str("（仅人工·/名直呼）");
+                    }
+                    if !s.user_invocable {
+                        t.push_str("（仅模型）");
+                    }
+                    t
+                })
                 .collect();
-            Some(if names.is_empty() {
+            Some(if items.is_empty() {
                 "（还没有技能；可用 skill_manage 创建）".to_string()
             } else {
-                format!("可用技能 {} 个: {}", names.len(), names.join(", "))
+                format!(
+                    "可用技能 {} 个: {}\n（可直接发 /<技能名> [请求] 直呼某个技能）",
+                    items.len(),
+                    items.join(", ")
+                )
             })
         }
         "/tools" => {
@@ -252,6 +265,7 @@ fn help_text() -> String {
         "/status — 会话状态（模型/消息数/摘要）",
         "/plan [on|off] — 规划模式：只读调研并给执行计划，不执行改动",
         "/btw <问题> — 旁路提问：一次性回答，不进历史、不打断在跑任务、无工具",
+        "/<技能名> [请求] — 直接调用某个技能（/skills 看名单）",
         "/agents — 本会话执行中的任务数",
         "/skills — 已装技能列表",
         "/tools — 工具列表",
@@ -264,6 +278,29 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_command_flags_annotate() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_skcmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sk = dir.join("skills");
+        std::fs::create_dir_all(&sk).unwrap();
+        std::fs::write(sk.join("plain.md"), "---\ndescription: 普通\n---\n正文").unwrap();
+        std::fs::write(sk.join("human.md"), "---\ndescription: 人\ndisable-model-invocation: true\n---\n正文").unwrap();
+        std::fs::write(sk.join("model.md"), "---\ndescription: 模\nuser-invocable: false\n---\n正文").unwrap();
+        let db = dir.join("t.db");
+        let st = crate::store::Store::open(&db).unwrap();
+        let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": {"api_base": "http://x", "api_key": "k", "model": "m"},
+            "skills_dir": sk.to_string_lossy()
+        }))
+        .unwrap();
+        let out = session_command("/skills", &st, &cfg, "s1").unwrap();
+        assert!(out.contains("human（仅人工·/名直呼）"), "{out}");
+        assert!(out.contains("model（仅模型）"), "{out}");
+        assert!(out.contains("plain") && !out.contains("plain（"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_btw_cases() {

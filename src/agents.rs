@@ -813,7 +813,11 @@ impl<'a> Agent<'a> {
                             serde_json::from_str(&tc.arguments).unwrap_or_default();
                         let name = args["name"].as_str().unwrap_or("").trim();
                         let file_path = args["file_path"].as_str().unwrap_or("").trim();
-                        let out = if !file_path.is_empty() {
+                        let out = if !name.is_empty() && !skills::model_invocable(&self.cfg.skills_dir(), name) {
+                            format!(
+                                "ERROR: 技能「{name}」声明了 disable-model-invocation：只能由用户用 /{name} 直接调用，模型不能主动加载。"
+                            )
+                        } else if !file_path.is_empty() {
                             // 读技能附属文件（references/x.md 等）
                             match skills::load_attached(&self.cfg.skills_dir(), name, file_path) {
                                 Ok(t) => {
@@ -2207,7 +2211,11 @@ impl<'a> Agent<'a> {
         if hist.len() <= 1 {
             return Ok(None);
         }
-        let cut = hist.len() - keep;
+        // 压缩边界对齐（学 dsh toolPairingBalanced）：不把 user 问题和它的 assistant 回复拆到摘要两侧
+        let cut = align_pair_cut(&hist, keep);
+        if cut == 0 {
+            return Ok(None);
+        }
         let old = &hist[..cut];
         let new_upto = old.last().unwrap().0;
 
@@ -2340,6 +2348,11 @@ impl<'a> Agent<'a> {
             "skill_view" => {
                 let n = args["name"].as_str().unwrap_or("").trim();
                 let fp = args["file_path"].as_str().unwrap_or("").trim();
+                if !n.is_empty() && !skills::model_invocable(&self.cfg.skills_dir(), n) {
+                    return Some(format!(
+                        "ERROR: 技能「{n}」声明了 disable-model-invocation：只能由用户用 /{n} 直接调用，模型不能主动加载。"
+                    ));
+                }
                 if !fp.is_empty() {
                     Some(match skills::load_attached(&self.cfg.skills_dir(), n, fp) {
                         Ok(t) => {
@@ -2702,9 +2715,9 @@ impl<'a> Agent<'a> {
                 p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——replace_memory 替换、forget_memory 删除）\n");
             }
         }
-        let idx = skills::index(&self.cfg.skills_dir());
+        let idx = skills::index_for_model(&self.cfg.skills_dir());
         if !idx.is_empty() {
-            p.push_str("\n[可用技能]（用 skill_view 加载全文；按分类分组）\n");
+            p.push_str("\n[可用技能]（用 skill_view 加载全文；用户也可用 /<技能名> 直接调用；按分类分组）\n");
             let mut cats: Vec<String> = idx
                 .iter()
                 .map(|s| s.category.clone())
@@ -3311,6 +3324,25 @@ pub fn memory_injected_for(session: &str) -> bool {
 }
 
 /// 上下文保护：把「较早的工具输出（role=tool）」压成开头 head_chars 字 + 说明；
+
+/// 压缩边界对齐（学 dsh 工具配对平衡思想，适配 lyzbot「只存 user/assistant」的历史）：
+/// 若切点落在 assistant 消息上，就往前退到该问答对的 user 消息之前——不把一问一答拆到摘要两侧。
+/// 返回对齐后的 cut（hist[..cut] 进摘要，hist[cut..] 保留原文）；cut==0 表示没得压。
+pub fn align_pair_cut(hist: &[(i64, String, String)], keep: usize) -> usize {
+    if hist.len() <= keep {
+        return 0;
+    }
+    let mut cut = hist.len() - keep;
+    while cut > 0 && hist.get(cut).map(|m| m.1.as_str()) == Some("assistant") {
+        cut -= 1;
+    }
+    if cut == 0 || cut >= hist.len() {
+        return 0;
+    }
+    cut
+}
+
+
 /// 最近 retain 个工具输出保留原文。幂等（已压缩过的跳过）。返回被压缩条数。
 pub fn trim_old_tool_outputs(
     msgs: &mut [crate::model::Message],
@@ -3810,7 +3842,7 @@ fn truncate_skill_text(t: &str) -> String {
 
 /// 技能列表文本：按分类分组（[分类] 段，未分类在最后）
 fn skills_list_text(dir: &std::path::Path) -> String {
-    let idx = skills::index(dir);
+    let idx = skills::index_for_model(dir);
     if idx.is_empty() {
         return "（没有技能）".to_string();
     }
@@ -4186,6 +4218,26 @@ mod tests {
         let bad = apply_verify("body".into(), Some("echo oops >&2; exit 3")).await;
         assert!(bad.contains("[verify] ⚠️ 校验命令失败（退出码 3）"), "{bad}");
         assert!(bad.contains("oops"), "{bad}");
+    }
+
+    #[test]
+    fn align_pair_cut_keeps_qa_together() {
+        let h = |v: &[(&str, i64)]| -> Vec<(i64, String, String)> {
+            v.iter().map(|(r, id)| (*id, r.to_string(), format!("c{id}"))).collect()
+        };
+        // u a u a u a (6 条) keep=2 → 原 cut=4（hist[4]=u, 合法）
+        let v = h(&[("user",1),("assistant",2),("user",3),("assistant",4),("user",5),("assistant",6)]);
+        assert_eq!(align_pair_cut(&v, 2), 4);
+        // keep=3 → cut=3 落在 assistant(4)?  hist[3]=assistant → 退到 2（user@3 之前）→ 摘要含 u1 a2
+        assert_eq!(align_pair_cut(&h(&[("user",1),("assistant",2),("user",3),("assistant",4),("user",5),("assistant",6)]), 3), 2);
+        // u a（新）后紧跟 assistant —— cut 若落 assistant 会退到 0 → 不压
+        let v2 = h(&[("user",1),("assistant",2),("user",3),("assistant",4)]);
+        assert_eq!(align_pair_cut(&v2, 3), 0); // cut=1? hist[0]=user → cut=1 合法…wait
+        // 全是 assistant 开头（异常数据）→ 不压
+        let v3 = h(&[("assistant",1),("assistant",2),("assistant",3)]);
+        assert_eq!(align_pair_cut(&v3, 1), 0);
+        // hist 不够 keep → 0
+        assert_eq!(align_pair_cut(&v2, 10), 0);
     }
 
     #[test]
