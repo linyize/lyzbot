@@ -19,7 +19,7 @@ cat > $T/scen.json <<'EOF'
     {"tool": "terminal", "arguments": {"command": "sleep 1.2; echo SLOW_A"}, "id": "c1"},
     {"tool": "terminal", "arguments": {"command": "sleep 1.2; echo SLOW_B"}, "id": "c2"}
   ]},
-  {"text": "两个都跑完了"}
+  {"text": "两个都跑完了\n<evidence>\n- 需求：并行跑两个慢命令 | 证据：tool:terminal\n</evidence>"}
 ]
 EOF
 python3 "$MOCK" $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &

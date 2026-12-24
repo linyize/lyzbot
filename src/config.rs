@@ -129,6 +129,11 @@ pub struct ModelCfg {
     /// 供应商名字（仅 providers 条目用；对 [model]/fallback 无意义）
     #[serde(default)]
     pub name: Option<String>,
+    /// 模型档位："weak" | "standard"。缺省自动判：本机端点（127.0.0.1/localhost）或
+    /// 探测到上下文 <32k → weak。weak 档自动收紧默认值：max_steps 16（原 40）、
+    /// 注入历史 20 条、证据打回 1 次（原 2）
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 /// QQ 开放平台机器人通道配置。app_id/client_secret 必填，其余可选（不写 = 官方/Hermes qqbot 插件同款值）。

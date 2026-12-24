@@ -14,7 +14,7 @@ cat > $T/.lyzbot/hooks/before_prompt/context.sh <<'EOF'
 echo "HOOK_SH_MARK $(pwd | wc -c)"
 EOF
 echo '[{"text":"ok"}]' > $T/scen.json
-python3 /tmp/mock_log_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R/tests/mock_log_full.py" $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
 MPID=$!
 for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
 P=$(cat $T/port)

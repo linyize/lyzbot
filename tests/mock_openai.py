@@ -50,6 +50,12 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(n)
+        # 只把 /chat/completions 当模型请求消费脚本；/api/show 等能力探测 POST 直接 404
+        if "chat/completions" not in self.path:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b'{"error":"not found"}')
+            return
         with lock:
             i = idx["i"]
             idx["i"] += 1

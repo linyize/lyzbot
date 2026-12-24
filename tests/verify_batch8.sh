@@ -22,7 +22,8 @@ run_chat() { # run_chat <scenario.json>
   MPID=$!
   PIDS="$PIDS $MPID"
   rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
+  # max_steps 显式 40：本脚本测 RepeatGuard（第 20 次拦截），不依赖默认步数（本机端点自动 weak 档默认 16）
+  printf 'max_steps = 40\n\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
   : > $T/req.jsonl
   (cd $W && $B chat "hi" 2>/dev/null)
   kill $MPID 2>/dev/null; MPID=

@@ -21,6 +21,9 @@ def main():
     real = os.path.realpath(path)
     home = os.path.realpath(os.path.expanduser("~"))
     tmp = os.path.realpath(tempfile.gettempdir())
+    # 约定就是「/tmp 或主目录」（见文件头注释）：TMPDIR 被外部环境（如 Hermes 终端）改写时
+    # gettempdir() 会变成别的目录，/tmp 应始终允许
+    sys_tmp = os.path.realpath("/tmp")
 
     def _under(child, parent):
         try:
@@ -28,7 +31,7 @@ def main():
         except ValueError:  # 不同盘符
             return False
 
-    if not (_under(real, tmp) or _under(real, home)):
+    if not (_under(real, tmp) or _under(real, sys_tmp) or _under(real, home)):
         return {"type": "result", "ok": False,
                 "text": f"只允许写临时目录({tmp})或主目录({home})下，收到: {path}（改到这两个目录内再写）"}
     parts = re.split(r"[\\/]", real)

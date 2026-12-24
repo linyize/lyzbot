@@ -53,7 +53,7 @@ cat > $T/s2.json <<'EOF'
     {"tool": "terminal", "arguments": {"command": "sleep 1; echo waited"}, "id": "t1"}
   ]},
   {"text": "后台子代理答复"},
-  {"text": "整合完成"}
+  {"text": "整合完成\n<evidence>\n- 需求：整合后台子代理结果 | 证据：tool:terminal\n</evidence>"}
 ]
 EOF
 : > $T/req.jsonl

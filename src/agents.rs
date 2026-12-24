@@ -353,6 +353,43 @@ pub async fn side_question(
     Ok("（没有收到回答，请重试或换个问法）".to_string())
 }
 
+/// ===== 模型档位（自动适配不同参数的模型）=====
+/// 判定：显式 `tier` > 本机端点（127.0.0.1/localhost）或探测上下文 <32k → weak；否则 standard。
+/// weak 档自动收紧默认值：max_steps 16（原 40）、注入历史 20 条（原最多 500）、
+/// 证据打回 1 次（原 2）、压缩 token 预算压到 12k（显式配置永远优先）。
+pub const WEAK_CONTEXT_WINDOW: usize = 32_768;
+pub const WEAK_MAX_STEPS: usize = 16;
+pub const WEAK_HISTORY_MSGS: usize = 20;
+pub const WEAK_TOK_BUDGET: usize = 12_000;
+
+pub fn tier_from(tier_cfg: Option<&str>, is_local: bool, ctx_window: Option<usize>) -> &'static str {
+    match tier_cfg.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("weak") => return "weak",
+        Some("standard") => return "standard",
+        _ => {}
+    }
+    if is_local {
+        return "weak";
+    }
+    if let Some(cw) = ctx_window {
+        if cw < WEAK_CONTEXT_WINDOW {
+            return "weak";
+        }
+    }
+    "standard"
+}
+
+/// 按当前生效端点（含 /model 覆盖）解析档位；探测带缓存（<data_dir>/model_probe.json）
+pub async fn resolve_tier(model_cfg: &crate::config::ModelCfg) -> &'static str {
+    let local = crate::model::is_local_base(&model_cfg.api_base);
+    let cw = if model_cfg.tier.is_some() || local {
+        None // 显式档位 / 本机端点无需探测
+    } else {
+        crate::model::probe_cached(model_cfg).await.context_window
+    };
+    tier_from(model_cfg.tier.as_deref(), local, cw)
+}
+
 pub struct Agent<'a> {
     pub cfg: &'a Config,
     pub store: &'a Store,
@@ -405,7 +442,17 @@ impl<'a> Agent<'a> {
 
         let summary = self.store.summary(session)?;
         let upto = self.store.summary_upto(session)?;
-        let hist = self.store.history_since(session, upto, 500)?;
+        let mut hist = self.store.history_since(session, upto, 500)?;
+        // 模型档位（自动适配不同参数的模型）：显式 tier > 本机端点 / 探测上下文<32k → weak
+        let eff_model = crate::model::resolve_model_cfg(&self.cfg.model);
+        let tier = resolve_tier(&eff_model).await;
+        let weak = tier == "weak";
+        if weak && hist.len() > WEAK_HISTORY_MSGS {
+            hist.drain(..hist.len() - WEAK_HISTORY_MSGS);
+        }
+        if weak {
+            tracing::info!(%session, model = %eff_model.model, "模型档位 weak（自动收紧步数/历史/证据重试）");
+        }
 
         let mut msgs = vec![Message::system(&self.system_prompt(session, summary.as_deref())?)];
         // 规划模式（学 Claude Code plan mode）：/plan 开启 → 只读调研 + 输出计划，不执行改动
@@ -497,8 +544,8 @@ impl<'a> Agent<'a> {
         let mut asked_user = false;
         // 空回复（如上游 finish_reason=length / 空 delta）只自动重试一次
         let mut empty_retried = false;
-        // 工具循环上限（config max_steps，默认 40）；到上限会请模型做一次总结收尾
-        let max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+        // 工具循环上限（config max_steps；默认 weak 档 16、standard 40）；到上限会请模型做一次总结收尾
+        let max_steps = self.cfg.max_steps.unwrap_or(if weak { WEAK_MAX_STEPS } else { 40 }).max(1);
         // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用计数（单轮内，新消息自动重置）
         let mut repeat_guard = RepeatGuard::new();
         // 单轮墙钟预算（turn_max_seconds，默认 900s，0=关）：超时注入收尾提示；模型再要调工具就不执行、强制总结收尾
@@ -513,6 +560,7 @@ impl<'a> Agent<'a> {
         // NOCA 式「完成绑证据」：本轮成功执行过的工具名 + 打回计数
         let mut tools_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut evidence_retries: u32 = 0;
+        let max_ev_retries: u32 = if weak { 1 } else { 2 };
         // 本轮 skill_view 加载过的技能（完成声明证据校验时取它们的 Verification 段）
         let mut used_skills: Vec<String> = Vec::new();
 
@@ -625,9 +673,9 @@ impl<'a> Agent<'a> {
                     if o.found && o.ok {
                         tracing::info!(count = o.count, "完成声明证据校验通过");
                         o.stripped
-                    } else if o.found && !o.ok && evidence_retries < 2 {
+                    } else if o.found && !o.ok && evidence_retries < max_ev_retries {
                         evidence_retries += 1;
-                        tracing::warn!(%session, errs = ?o.errors, "证据校验未通过，打回重写({evidence_retries}/2)");
+                        tracing::warn!(%session, errs = ?o.errors, "证据校验未通过，打回重写({evidence_retries}/{max_ev_retries})");
                         msgs.push(Message::assistant_raw(&reply.message));
                         msgs.push(Message::text(
                             "user",
@@ -638,7 +686,7 @@ impl<'a> Agent<'a> {
                         ));
                         continue;
                     } else if o.found && !o.ok {
-                        tracing::warn!(%session, errs = ?o.errors, "证据校验两次未过，照发并标注");
+                        tracing::warn!(%session, errs = ?o.errors, "证据校验重试用尽，照发并标注");
                         format!("{}\n\n（⚠️ 证据校验未通过：{}）", o.stripped, o.errors.join("；"))
                     } else if !o.found
                         && used_tools
@@ -2204,11 +2252,33 @@ impl<'a> Agent<'a> {
         let upto = self.store.summary_upto(session)?;
         let hist = self.store.history_since(session, upto, 500)?;
         let total: usize = hist.iter().map(|(_, _, c)| c.chars().count()).sum();
-        // token 口径（配置了 context_tokens 或 context_window 时）：字符估算 与 上次 API 的 prompt_tokens 取大者
-        let tok_budget = self
+        // 显式预算（context_tokens / context_window / context_budget 任一）永远优先；
+        // 都没配时才用探测到的窗口（llama-server /props、vLLM max_model_len、OpenRouter
+        // context_length、Ollama /api/show；带缓存，探测不到=不动）
+        let explicit_ctx = self.cfg.context_tokens.is_some()
+            || self.cfg.context_window.is_some()
+            || self.cfg.context_budget.is_some();
+        let cw = match self.cfg.context_window {
+            Some(w) => Some(w),
+            // 测试会话（"test:" 前缀，沿用 audit.rs 约定）不探测：避免测试端口写进真实 model_probe.json
+            None if session.starts_with("test:") || explicit_ctx => None,
+            None => {
+                let eff = crate::model::resolve_model_cfg(&self.cfg.model);
+                crate::model::probe_cached(&eff).await.context_window
+            }
+        };
+        // token 口径（配置了 context_tokens 或 context_window/探测窗口 时）：字符估算 与 上次 API 的 prompt_tokens 取大者
+        let mut tok_budget = self
             .cfg
             .context_tokens
-            .or_else(|| self.cfg.context_window.map(|w| w * 3 / 5));
+            .or_else(|| cw.map(|w| w * 3 / 5));
+        // weak 档默认把 token 预算压到 12k（小模型慢；仅当显式预算全没配时生效，用户配置永远优先）
+        if !explicit_ctx {
+            let eff = crate::model::resolve_model_cfg(&self.cfg.model);
+            if resolve_tier(&eff).await == "weak" {
+                tok_budget = Some(tok_budget.unwrap_or(usize::MAX).min(WEAK_TOK_BUDGET));
+            }
+        }
         let over = match tok_budget {
             Some(tb) => {
                 let est: usize = hist.iter().map(|(_, _, c)| est_tokens(c)).sum();
@@ -2490,7 +2560,11 @@ impl<'a> Agent<'a> {
         schemas.push(builtin_search_history_schema());
         let mut schema_retries = 0usize; // output_schema 校验失败后的纠偏重试（最多 1 次）
         // 子代理步数跟主循环同一个预算（cfg.max_steps，默认 40；之前硬编码 6 步，复杂子任务易提前收尾）
-        let sub_max_steps = self.cfg.max_steps.unwrap_or(40).max(1);
+        let sub_weak = {
+            let eff = crate::model::resolve_model_cfg(&self.cfg.model);
+            resolve_tier(&eff).await == "weak"
+        };
+        let sub_max_steps = self.cfg.max_steps.unwrap_or(if sub_weak { WEAK_MAX_STEPS } else { 40 }).max(1);
         for _step in 0..sub_max_steps {
             // 子代理中途补充（delegate_task action=steer 或用户中途插话转发）
             if let Some(sid) = steer_id {
@@ -4547,6 +4621,7 @@ mod tests {
                 fallback: vec![],
                 providers: vec![],
                 name: None,
+                tier: None,
             },
             qq: None,
             wecom: None,
@@ -4580,12 +4655,12 @@ mod tests {
         let bg = std::sync::Mutex::new(Vec::new());
         let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, approve: None };
         // 空历史：force 也返回 None（不触发模型调用）
-        assert!(agent.maybe_compact("s", true).await.unwrap().is_none());
+        assert!(agent.maybe_compact("test:compact", true).await.unwrap().is_none());
         // 只有 1 条消息也不压
         st.add_message("s", "user", "hi").unwrap();
-        assert!(agent.maybe_compact("s", true).await.unwrap().is_none());
+        assert!(agent.maybe_compact("test:compact", true).await.unwrap().is_none());
         // 非 force 且未超预算 → None
-        assert!(agent.maybe_compact("s", false).await.unwrap().is_none());
+        assert!(agent.maybe_compact("test:compact", false).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4639,6 +4714,25 @@ mod tests {
         let c = got.iter().find(|(p, _)| p == &deep.join("AGENTS.md")).unwrap();
         assert!(c.1.chars().count() <= 1500, "单文件应截到 1500 字");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tier_from_rules() {
+        // 显式 tier 最优先
+        assert_eq!(tier_from(Some("weak"), false, Some(200_000)), "weak");
+        assert_eq!(tier_from(Some("standard"), true, Some(4096)), "standard");
+        assert_eq!(tier_from(Some(" Weak "), false, None), "weak");
+        // 本机端点 → weak（不管窗口多大）
+        assert_eq!(tier_from(None, true, Some(131_072)), "weak");
+        // 远程 + 小窗口 → weak；大窗口 → standard
+        assert_eq!(tier_from(None, false, Some(8_000)), "weak");
+        assert_eq!(tier_from(None, false, Some(32_768)), "standard");
+        assert_eq!(tier_from(None, false, Some(200_000)), "standard");
+        // 未知窗口 → standard
+        assert_eq!(tier_from(None, false, None), "standard");
+        // 非法 tier 值按未设置处理
+        assert_eq!(tier_from(Some("turbo"), false, Some(4096)), "weak");
+        assert_eq!(tier_from(Some("turbo"), false, Some(200_000)), "standard");
     }
 
     #[test]

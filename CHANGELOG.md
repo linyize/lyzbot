@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Added
+- **自动适配不同参数的模型（端点能力探测 + 模型档位）**：
+  - 端点能力探测（`model.rs`：`probe_endpoint`/`probe_cached`，按 `api_base|model` 缓存到 `<data_dir>/model_probe.json`，探测不到也缓存 `source=none` 避免每条消息重探）：llama-server `GET /props`（`n_ctx`）、vLLM `GET /models`（`max_model_len`）、OpenRouter `GET /models`（`context_length` + `supported_parameters` 判 tools）、Ollama `POST /api/show`（`*.context_length` + `capabilities`）；只读、3–5s 超时、失败静默。实测 DeepSeek `/models` 也带 `context_length`（1M）
+  - 探测到的 `context_window` 在**未显式配置** `context_tokens/context_window/context_budget` 时用于压缩阈值（窗口 60%）；显式配置永远优先
+  - 模型档位 `tier`（`[model] tier = "weak"|"standard"`，`/model <供应商>` 切换自带 tier）：缺省自动判——显式 tier > 本机端点（127.0.0.1/localhost）或探测窗口 <32k → **weak**。weak 档自动收紧默认值：`max_steps` 16（原 40）、注入历史 20 条（原最多 500）、evidence 打回 1 次（原 2）、压缩 token 预算 12k（显式配置均不受影响）；子代理步数同享
+  - `lyzbot status` 增加「模型档位: weak/standard（config 指定 / 本机端点 / 探测窗口≥32k / 默认）」；weak 档回合开始时日志标注
+- 单测 153→155（`probe_endpoint_variants_and_cache`、`tier_from_rules`）；e2e `tests/verify_batch19.sh`（/props 探测落盘、weak 自动判定、显式 tier 覆盖）
+- 测试基建修复（此前 ci 里带 ❌ 但退出 0 的陈旧用例，现 0 ❌）：`verify_patch_tool.sh` 变量 R 被输出覆盖、`verify_delegate.sh`/`verify_parallel_tools.sh` 场景终局缺证据块触发打回、`verify_smart_approval.sh` 旧文案、`verify_hooks_before_prompt.sh` 依赖 /tmp 外部 mock（已挪进 tests/mock_log_full.py）；`mock_openai.py`/`mock_openai_full.py`/`mock_log_full.py` 对非 `/chat/completions` 的 POST（如 Ollama 探测 `/api/show`）回 404 不再消费脚本；`mock_openai_full.py` 的 `start_mock_sse` 同口径
+- `tools/write_text_file.py`：/tmp 始终允许（TMPDIR 被外部环境改写时 gettempdir() 会漂移）
+
 ### Fixed
 - **evidence 证据块对弱模型的容错**（本机 35B 实测暴露：9 任务 43 请求里 8 次打回全因模型在证据值后附解释）：
   `tool:terminal（首次运行输出「-2」）` / `file:/tmp/x（write_text_file 返回…）` / `tool:terminal，本轮输出…` 这类带尾部说明的证据，严格校验失败后逐个截掉说明（全/半角括号、逗号、分号、句号、空白处）重试；幻觉工具名 / 不存在的路径仍判失败；单测 152→153（`trailing_notes_tolerated`）

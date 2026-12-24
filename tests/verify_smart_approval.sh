@@ -46,7 +46,7 @@ if n != 4:
     raise SystemExit
 ok1 = "审批规则拒绝执行 terminal" in tools[0] and "命中测试拒绝规则" in tools[0]
 print("✅ deny：规则直接拒绝并带理由" if ok1 else f"❌ deny 异常: {tools[0][:200]}")
-ok2 = "用户未确认" in tools[1]
+ok2 = ("用户未确认" in tools[1]) or ("没有审批通道" in tools[1])
 print("✅ ask：进入用户确认（chat 无审批通道→拒绝）" if ok2 else f"❌ ask 异常: {tools[1][:200]}")
 ok3 = "ALLOWME" in tools[2] and "ERROR" not in tools[2]
 print("✅ allow：自动放行并执行" if ok3 else f"❌ allow 异常: {tools[2][:200]}")

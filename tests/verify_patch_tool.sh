@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-R="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 patch_file 升级：精确匹配+diff / 模糊匹配(空白差异) / 唯一性 / 语法告警 / write_text_file 语法告警
+# 注意：输出变量叫 R，仓库路径必须叫 ROOT（曾因 `R=$(call ...)` 覆盖仓库路径导致 python3 找不到文件）
 set -u
-T=$(mktemp -d); trap 'rm -rf $T' EXIT
-call(){ echo "$1" | python3 $R/tools/patch_file.py; }
-wcall(){ echo "$1" | python3 $R/tools/write_text_file.py; }
+T=$(mktemp -d /tmp/lyzbot-patch.XXXX); trap 'rm -rf $T' EXIT
+call(){ echo "$1" | python3 $ROOT/tools/patch_file.py; }
+wcall(){ echo "$1" | python3 $ROOT/tools/write_text_file.py; }
 
 # 1) 精确匹配 + diff
 printf 'x = 1\nprint(x)\n' > $T/a.py

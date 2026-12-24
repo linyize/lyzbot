@@ -92,6 +92,9 @@ pub struct ModelOverride {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub web_tools: bool,
+    /// 档位（供应商自带 tier 时随切换一起记；缺省不覆盖 config 的 tier）
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 fn read_override_json(base: &std::path::Path) -> Option<ModelOverride> {
@@ -116,6 +119,9 @@ pub fn resolve_model_cfg_in(base_dir: &std::path::Path, cfg: &ModelCfg) -> Model
         out.model = o.model;
         out.reasoning_effort = o.reasoning_effort;
         out.web_tools = o.web_tools;
+        if o.tier.is_some() {
+            out.tier = o.tier;
+        }
         return out;
     }
     if let Ok(s) = std::fs::read_to_string(base_dir.join("model_override.txt")) {
@@ -130,6 +136,151 @@ pub fn resolve_model_cfg_in(base_dir: &std::path::Path, cfg: &ModelCfg) -> Model
 /// 同 resolve_model_cfg_in，base_dir 取当前 profile 的 data_dir
 pub fn resolve_model_cfg(cfg: &ModelCfg) -> ModelCfg {
     resolve_model_cfg_in(&crate::config::data_dir(), cfg)
+}
+
+/// ===== 端点能力探测（自动适配不同参数的模型）=====
+///
+/// OpenAI 兼容 API 没有标准的上下文/能力字段，只能吃各家事实标准：
+/// - llama-server: `GET {base}/props` → `default_generation_settings.n_ctx`
+/// - vLLM: `GET {base}/models` → `data[].max_model_len`
+/// - OpenRouter: `GET {base}/models` → `data[].context_length` + `supported_parameters`(tools)
+/// - Ollama: `POST {root}/api/show` → `model_info.*.context_length` + `capabilities`(tools)
+/// 探测结果按 `api_base|model` 缓存到 `<data_dir>/model_probe.json`（没有探测结果也缓存
+/// source="none"，避免每条消息重复探测）；只读、单个请求超时 3–5s、失败静默。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ProbeInfo {
+    pub context_window: Option<usize>,
+    pub supports_tools: Option<bool>,
+    /// "props" | "models" | "ollama" | "none"
+    pub source: String,
+}
+
+pub fn probe_key(api_base: &str, model: &str) -> String {
+    format!("{}|{}", api_base.trim_end_matches('/'), model)
+}
+
+/// 本机端点（自动判 weak 档的触发条件之一）
+pub fn is_local_base(api_base: &str) -> bool {
+    let b = api_base.to_ascii_lowercase();
+    b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]") || b.contains("0.0.0.0")
+}
+
+async fn probe_get_json(url: &str, api_key: &str, secs: u64) -> Option<Value> {
+    let mut rb = HTTP.get(url).timeout(std::time::Duration::from_secs(secs));
+    if !api_key.is_empty() {
+        rb = rb.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let resp = rb.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// 探测一个 OpenAI 兼容端点的能力；探测不到返回 source="none" 的空结果（调用方据此缓存）
+pub async fn probe_endpoint(api_base: &str, api_key: &str, model: &str) -> ProbeInfo {
+    let base = api_base.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let none = || ProbeInfo { source: "none".into(), ..Default::default() };
+    // 1) llama-server 系：GET {root}/props（/props 在根路径，不在 /v1 下）
+    if let Some(v) = probe_get_json(&format!("{root}/props"), api_key, 3).await {
+        if let Some(n) = v["default_generation_settings"]["n_ctx"].as_u64() {
+            if n > 0 {
+                return ProbeInfo {
+                    context_window: Some(n as usize),
+                    supports_tools: None, // 取决于启动参数（--jinja 等），/props 不可靠
+                    source: "props".into(),
+                };
+            }
+        }
+    }
+    // 2) GET /models：vLLM(max_model_len) / OpenRouter(context_length + supported_parameters)
+    if let Some(v) = probe_get_json(&format!("{base}/models"), api_key, 5).await {
+        if let Some(arr) = v["data"].as_array() {
+            let pick = arr
+                .iter()
+                .find(|m| m["id"].as_str() == Some(model))
+                .or_else(|| arr.first());
+            if let Some(m) = pick {
+                let cw = m["max_model_len"]
+                    .as_u64()
+                    .or_else(|| m["context_length"].as_u64())
+                    .or_else(|| m["context_window"].as_u64());
+                let tools = m["supported_parameters"]
+                    .as_array()
+                    .map(|sp| sp.iter().any(|p| p.as_str() == Some("tools")));
+                if cw.is_some() || tools.is_some() {
+                    return ProbeInfo {
+                        context_window: cw.map(|x| x as usize),
+                        supports_tools: tools,
+                        source: "models".into(),
+                    };
+                }
+            }
+        }
+    }
+    // 3) Ollama：POST {root}/api/show
+    let mut rb = HTTP
+        .post(format!("{root}/api/show"))
+        .timeout(std::time::Duration::from_secs(3))
+        .json(&json!({"name": model}));
+    if !api_key.is_empty() {
+        rb = rb.header("Authorization", format!("Bearer {api_key}"));
+    }
+    if let Ok(resp) = rb.send().await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                let cw = v["model_info"].as_object().and_then(|o| {
+                    o.iter()
+                        .find(|(k, _)| k.ends_with(".context_length"))
+                        .and_then(|(_, x)| x.as_u64())
+                });
+                let caps = v["capabilities"]
+                    .as_array()
+                    .map(|a| a.iter().any(|c| c.as_str() == Some("tools")));
+                if cw.is_some() || caps.is_some() {
+                    return ProbeInfo {
+                        context_window: cw.map(|x| x as usize),
+                        supports_tools: caps,
+                        source: "ollama".into(),
+                    };
+                }
+            }
+        }
+    }
+    none()
+}
+
+/// 带缓存探测（注入缓存目录，测试用）
+pub async fn probe_cached_in(dir: &std::path::Path, cfg: &ModelCfg) -> ProbeInfo {
+    let path = dir.join("model_probe.json");
+    let key = probe_key(&cfg.api_base, &cfg.model);
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+            if let Some(e) = v.get(&key) {
+                if let Ok(info) = serde_json::from_value::<ProbeInfo>(e.clone()) {
+                    return info;
+                }
+            }
+        }
+    }
+    let info = probe_endpoint(&cfg.api_base, &cfg.api_key, &cfg.model).await;
+    let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(key, serde_json::to_value(&info).unwrap_or(Value::Null));
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(js) = serde_json::to_string_pretty(&Value::Object(map)) {
+        let _ = std::fs::write(&path, js);
+    }
+    info
+}
+
+/// 同 probe_cached_in，缓存目录取 data_dir()
+pub async fn probe_cached(cfg: &ModelCfg) -> ProbeInfo {
+    probe_cached_in(&crate::config::data_dir(), cfg).await
 }
 
 /// hooks/before_model：请求发出前拦截变换（stdin=完整请求体 JSON，env REQUEST_KIND=chat/stream）。
@@ -620,6 +771,7 @@ mod tests {
             fallback: vec![],
             providers: vec![],
             name: None,
+            tier: None,
         };
         // 无覆盖 → 原样
         let r = resolve_model_cfg_in(&base, &cfg);
@@ -637,6 +789,7 @@ mod tests {
             model: "local-qwen".into(),
             reasoning_effort: None,
             web_tools: true,
+            tier: None,
         };
         std::fs::write(base.join("model_override.json"), serde_json::to_string(&o).unwrap()).unwrap();
         let r = resolve_model_cfg_in(&base, &cfg);
@@ -664,5 +817,123 @@ mod tests {
     fn shared_http_client_is_singleton() {
         // 同一地址返回同一个内部实例（指针相等），验证复用连接池不是每次新建
         assert!(std::ptr::eq(&*HTTP, &*HTTP));
+    }
+
+    /// 迷你 HTTP mock：线程内 accept，按 (path → (status, body)) 应答后退出
+    fn spawn_http_mock(
+        routes: Vec<(&'static str, u16, &'static str)>,
+        n_req: usize,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            for _ in 0..n_req {
+                let Ok((mut s, _)) = l.accept() else { break };
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, c, b)| (*c, *b))
+                    .unwrap_or((404, "{}"));
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (port, h)
+    }
+
+    #[tokio::test]
+    async fn probe_endpoint_variants_and_cache() {
+        // 1) llama-server /props
+        let (p, h) = spawn_http_mock(
+            vec![("/props", 200, r#"{"default_generation_settings":{"n_ctx":131072}}"#)],
+            1,
+        );
+        let i = probe_endpoint(&format!("http://127.0.0.1:{p}/v1"), "", "m").await;
+        assert_eq!(i.context_window, Some(131072));
+        assert_eq!(i.source, "props");
+        h.join().unwrap();
+        // 2) vLLM /models max_model_len
+        let (p, h) = spawn_http_mock(
+            vec![(
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"other","context_length":4096},{"id":"m","max_model_len":32768}]}"#,
+            )],
+            2,
+        );
+        let i = probe_endpoint(&format!("http://127.0.0.1:{p}/v1"), "", "m").await;
+        assert_eq!(i.context_window, Some(32768));
+        assert_eq!(i.source, "models");
+        h.join().unwrap();
+        // 3) OpenRouter 风格：context_length + supported_parameters(tools)
+        let (p, h) = spawn_http_mock(
+            vec![(
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"m","context_length":200000,"supported_parameters":["temperature","tools"]}]}"#,
+            )],
+            2,
+        );
+        let i = probe_endpoint(&format!("http://127.0.0.1:{p}/v1"), "", "m").await;
+        assert_eq!(i.context_window, Some(200000));
+        assert_eq!(i.supports_tools, Some(true));
+        h.join().unwrap();
+        // 4) Ollama /api/show（/props 404、/models 无字段 → 落到 /api/show）
+        let (p, h) = spawn_http_mock(
+            vec![
+                ("/v1/models", 200, r#"{"data":[{"id":"m"}]}"#),
+                (
+                    "/api/show",
+                    200,
+                    r#"{"model_info":{"llama.context_length":8192,"general.architecture":"llama"},"capabilities":["completion","tools"]}"#,
+                ),
+            ],
+            3,
+        );
+        let i = probe_endpoint(&format!("http://127.0.0.1:{p}/v1"), "", "m").await;
+        assert_eq!(i.context_window, Some(8192));
+        assert_eq!(i.supports_tools, Some(true));
+        assert_eq!(i.source, "ollama");
+        h.join().unwrap();
+        // 5) 全都探测不到 → source="none"；且缓存避免重复探测
+        let (p, h) = spawn_http_mock(vec![("/v1/models", 200, r#"{"data":[]}"#)], 2);
+        let base = std::env::temp_dir().join(format!("lyzbot_probe_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mcfg = ModelCfg {
+            api_base: format!("http://127.0.0.1:{p}/v1"),
+            api_key: String::new(),
+            model: "m".into(),
+            reasoning_effort: None,
+            web_tools: false,
+            fallback: vec![],
+            providers: vec![],
+            name: None,
+            tier: None,
+        };
+        let i = probe_cached_in(&base, &mcfg).await;
+        assert_eq!(i.source, "none");
+        // 第二次走缓存（不发请求）：mock 只接了 1 个请求后已退出，会话仍返回缓存结果
+        let i2 = probe_cached_in(&base, &mcfg).await;
+        assert_eq!(i2, i);
+        let cache = std::fs::read_to_string(base.join("model_probe.json")).unwrap();
+        assert!(cache.contains("none"));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = h; // mock 线程自然退出（可能还有 1 个未 accept 的请求槽）
+        // is_local_base
+        assert!(is_local_base("http://127.0.0.1:8083/v1"));
+        assert!(is_local_base("http://localhost:11434/v1"));
+        assert!(!is_local_base("https://api.deepseek.com/v1"));
+        assert_eq!(probe_key("http://x/v1/", "m"), "http://x/v1|m");
     }
 }

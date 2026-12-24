@@ -571,6 +571,7 @@ mod tests {
                 fallback: vec![],
                 providers: vec![],
                 name: None,
+                tier: None,
             },
             qq: None,
             wecom: None,

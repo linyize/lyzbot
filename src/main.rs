@@ -1212,6 +1212,20 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         .map(|t| execpolicy::parse_rules(&t).len())
                         .unwrap_or(0);
                     println!("沙箱: {}  execpolicy: {} 条规则", sb.as_str(), epn);
+                    {
+                        let eff = crate::model::resolve_model_cfg(&c.model);
+                        let tier = crate::agents::resolve_tier(&eff).await;
+                        let why = if c.model.tier.is_some() {
+                            "config 指定"
+                        } else if crate::model::is_local_base(&eff.api_base) {
+                            "本机端点"
+                        } else if let Some(cw) = crate::model::probe_cached(&eff).await.context_window {
+                            if cw < crate::agents::WEAK_CONTEXT_WINDOW { "探测窗口<32k" } else { "探测窗口≥32k" }
+                        } else {
+                            "默认"
+                        };
+                        println!("模型档位: {tier}（{why}）");
+                    }
                 }
                 Err(e) => println!("配置: ❌ {e:#}"),
             }
@@ -2587,6 +2601,7 @@ fn model_command_in(base: &std::path::Path, content: &str, cfg: &config::Config)
             model: p.model.clone(),
             reasoning_effort: p.reasoning_effort.clone(),
             web_tools: p.web_tools,
+            tier: p.tier.clone(),
         };
         return Some(match serde_json::to_string_pretty(&o)
             .map_err(|e| e.to_string())
@@ -3791,19 +3806,19 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let reqs2 = reqs.clone();
+        let script = std::sync::Arc::new(script);
+        let idx = std::sync::Arc::new(std::sync::Mutex::new(0usize));
         tokio::spawn(async move {
-            let mut idx = 0usize;
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
-                let item = script
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or(serde_json::json!({"text": "（script 用尽）"}));
-                idx += 1;
                 let reqs3 = reqs2.clone();
+                let script3 = script.clone();
+                let idx3 = idx.clone();
                 tokio::spawn(async move {
                     let mut buf: Vec<u8> = Vec::new();
                     let mut tmp = [0u8; 4096];
+                    let mut head_line = String::new();
+                    let mut body_json: Option<serde_json::Value> = None;
                     // 读头 + Content-Length 指定体
                     'outer: loop {
                         let n = sock.read(&mut tmp).await.unwrap_or(0);
@@ -3813,6 +3828,7 @@ mod tests {
                         buf.extend_from_slice(&tmp[..n]);
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            head_line = head.lines().next().unwrap_or("").to_string();
                             let clen = head
                                 .lines()
                                 .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
@@ -3825,12 +3841,36 @@ mod tests {
                                 buf.extend_from_slice(&tmp[..n2]);
                             }
                             let body = &buf[pos + 4..];
-                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-                                reqs3.lock().unwrap().push(v);
-                            }
+                            body_json = serde_json::from_slice::<serde_json::Value>(body).ok();
                             break;
                         }
                     }
+                    // 只有 POST …/chat/completions 消耗脚本并记入 reqs；
+                    // /props、/models、/api/show 等能力探测请求直接 404（不消耗脚本）
+                    let is_chat = head_line.starts_with("post ") && head_line.contains("chat/completions");
+                    if !is_chat {
+                        let body = b"{\"error\":\"not found\"}";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    if let Some(v) = body_json {
+                        reqs3.lock().unwrap().push(v);
+                    }
+                    let item = {
+                        let mut g = idx3.lock().unwrap();
+                        let it = script3
+                            .get(*g)
+                            .cloned()
+                            .unwrap_or(serde_json::json!({"text": "（script 用尽）"}));
+                        *g += 1;
+                        it
+                    };
                     let body_bytes = sse_body(&item);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3856,6 +3896,7 @@ mod tests {
                 fallback: vec![],
                 providers: vec![],
                 name: None,
+                tier: None,
             },
             qq: None,
             wecom: None,
@@ -4140,6 +4181,7 @@ mod tests {
             fallback: vec![],
             providers: vec![],
             name: Some("local".into()),
+            tier: None,
         }];
         // 无参：列出当前模型 + 可用供应商
         let out = crate::model_command_in(&dir, "/model", &cfg).unwrap();
