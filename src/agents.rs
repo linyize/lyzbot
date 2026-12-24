@@ -2051,7 +2051,7 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n";
+        let default_base = "你是 lyzbot，一个简洁、直接的中文助手。用工具完成任务，回答简短。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 用户需求与某个技能相关时，先调用 skill_view 读取该技能全文再照做。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n";
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
@@ -2064,6 +2064,17 @@ impl<'a> Agent<'a> {
         // hooks：<data_dir>/hooks/before_prompt/* 脚本输出追加进 system prompt（每次组 prompt 现跑，10s 超时）
         for (name, out) in run_hooks("before_prompt") {
             p.push_str(&format!("\n[hook: {name}]\n{out}\n"));
+        }
+        // 环境块：当前时间/目录/系统/git（每次组 prompt 现算，模型据此答「今天几号/在哪」）
+        let cwd = std::env::current_dir().unwrap_or_default();
+        p.push_str(&format!(
+            "\n[环境]\n- 当前时间：{}\n- 当前目录：{}\n- 系统：{}\n",
+            local_now_str(),
+            cwd.display(),
+            std::env::consts::OS,
+        ));
+        if let Some(g) = git_brief(&cwd) {
+            p.push_str(&format!("- git：{g}\n"));
         }
         // 自我信息：被问「你是谁/什么模型/能做什么」时如实回答（含当前模型、真实能力）
         let model_name = model::effective_model(&self.cfg.model);
@@ -2086,7 +2097,9 @@ impl<'a> Agent<'a> {
             "- 你当前通过 {chan} 通道与用户对话（提到通道就说 {chan}，别说错）。\n\
              - 你始终拥有本次请求 tools 里列出的全部工具；被问能力时以工具清单为准，不要说「我没有某工具/没有权限」。\n\
              - 不要在工具里 sleep/轮询等待（会把整轮拖住）：等待类需求用 cron_manage（最小粒度 1 分钟、按分钟触发，做不到秒级）；用户要秒级延迟就直说做不到，别声称「已设定时」。\n\
-             - 用户重复问同一问题（尤其连问两三次）：先怀疑上一条回复可能没送到，直接重发要点，不要嗔怪。\n"
+             - 用户重复问同一问题（尤其连问两三次）：先怀疑上一条回复可能没送到，直接重发要点，不要嗔怪。\n\
+             - 互不依赖的读/搜/查操作在同一次回复里一起发起（系统会并行执行），别一个个串行等。\n\
+             - 用用户说话的语言回复（用户用中文就中文、用英文就英文）。\n"
         ));
         // 通道格式：QQ/本地是纯文本气泡，不渲染 markdown；企微渲染 markdown
         if !session.contains("wecom") {
@@ -2174,6 +2187,66 @@ impl<'a> Agent<'a> {
         }
         Ok(p)
     }
+}
+
+/// 当前本地时间可读串（Linux/macOS 用 date 命令拿本地时区，Windows 用 chrono::Local）
+fn local_now_str() -> String {
+    #[cfg(windows)]
+    {
+        use chrono::Local;
+        Local::now().format("%Y-%m-%d %H:%M %a").to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("date")
+            .arg("+%Y-%m-%d %H:%M %a %Z")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未知".to_string())
+    }
+}
+
+/// 若 dir 在 git 仓库里，返回「分支（干净 / N 个未提交改动）」；否则 None
+fn git_brief(dir: &std::path::Path) -> Option<String> {
+    // 先 rev-parse；空仓库（还没有提交）会失败 → 退回 symbolic-ref 拿未诞生的分支名
+    let mut branch = String::new();
+    for args in [
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        ["symbolic-ref", "--short", "HEAD"],
+    ] {
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+        {
+            if out.status.success() {
+                branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !branch.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if branch.is_empty() {
+        return None; // 不是 git 仓库
+    }
+    let dirty = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+        .unwrap_or(0);
+    Some(if dirty > 0 {
+        format!("{branch}（{dirty} 个未提交改动）")
+    } else {
+        format!("{branch}（干净）")
+    })
 }
 
 /// 从子代理输出里提取 JSON（容忍 ```json 代码块包裹 / 前后有说明文字）
@@ -3272,6 +3345,35 @@ mod tests {
         assert!(agent.maybe_compact("s", true).await.unwrap().is_none());
         // 非 force 且未超预算 → None
         assert!(agent.maybe_compact("s", false).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_time_and_git_brief() {
+        // 时间串非空且像日期
+        let t = local_now_str();
+        assert!(!t.is_empty(), "local_now_str 不应为空");
+        assert!(t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false), "应以年份开头: {t}");
+        // 非仓库/不存在目录 → None
+        assert!(git_brief(std::path::Path::new("/nonexistent_dir_xyz")).is_none());
+        // 临时真仓库：分支名 + 脏标记
+        let dir = std::env::temp_dir().join(format!("lyzbot_gitbrief_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            let g = git_brief(&dir).expect("应识别临时 git 仓库");
+            assert!(g.contains('（'), "应带状态括注: {g}");
+            std::fs::write(dir.join("a.txt"), "x").unwrap();
+            let g2 = git_brief(&dir).unwrap();
+            assert!(g2.contains("未提交改动"), "有未跟踪文件应显示脏: {g2}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

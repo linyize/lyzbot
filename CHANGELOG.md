@@ -37,6 +37,10 @@
 - **`AGENTS.md`**：贡献者铁律（不变量表：工具协议/sqlite schema/技能遥测/调用记录/证据校验/审批；测试必须离线；CHANGELOG 与部署约定）
 - e2e `tests/verify_durable_calls.sh`（落盘行 + audit、中断注入、continue 端到端）；单测 115→117（store tool_calls 生命周期、tools 协议闸）
 
+### Added
+- **系统提示词参照 Claude Code/Codex/OpenCode/Hermes 补强**：新增 `[环境]` 块（每次组 prompt 现算当前时间/目录/系统/git 分支+未提交改动数；空仓库退回 symbolic-ref）；新增两条动态硬规则（互不依赖的调用同回复并行发起、用用户的语言回复）；默认基础提示新增规则 12–16（先 read 再 patch / 只做被要求的事 / 改代码后跑构建或测试当证据 / git 未要求不 commit 不 push 不 force push / 记忆写陈述句事实、密钥不落记忆）
+- 单测 117→118（env_time_and_git_brief）；e2e `tests/verify_prompt_env.sh`（11 项断言：环境块/时间/cwd/git/并行/语言/规则 12–16）
+
 ### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式
