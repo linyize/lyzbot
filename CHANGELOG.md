@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **Terminal-Bench 2.0 适配器**（`bench/terminal-bench/`，harbor 0.31 的 `BaseInstalledAgent` 自定义 agent）：
+  `lyzbot_agent.py`（install 容器内下载 release + configure 写 config.toml/tools/terminal 初始 cwd + run `lyzbot chat`）+ `run.sh` + README；
+  模型走 harbor MODEL_CONNECTION（`-m deepseek/deepseek-flash` + `DEEPSEEK_API_KEY`，或 `LYZBOT_API_KEY`+`LYZBOT_BASE_URL` 接任意 OpenAI 兼容端点）；
+  已用 `harbor agent auth/schema` 验证解析正确（https://api.deepseek.com/v1 | deepseek-flash）；实际跑题需本机 Docker（待装）
+
+### Added
 - **自动适配不同参数的模型（端点能力探测 + 模型档位）**：
   - 端点能力探测（`model.rs`：`probe_endpoint`/`probe_cached`，按 `api_base|model` 缓存到 `<data_dir>/model_probe.json`，探测不到也缓存 `source=none` 避免每条消息重探）：llama-server `GET /props`（`n_ctx`）、vLLM `GET /models`（`max_model_len`）、OpenRouter `GET /models`（`context_length` + `supported_parameters` 判 tools）、Ollama `POST /api/show`（`*.context_length` + `capabilities`）；只读、3–5s 超时、失败静默。实测 DeepSeek `/models` 也带 `context_length`（1M）
   - 探测到的 `context_window` 在**未显式配置** `context_tokens/context_window/context_budget` 时用于压缩阈值（窗口 60%）；显式配置永远优先

@@ -1,0 +1,187 @@
+"""Harbor agent adapter: lyzbot (https://github.com/linyize/lyzbot) on Terminal-Bench 2.0.
+
+Usage (harbor >= 0.31, Docker running):
+    export DEEPSEEK_API_KEY=sk-...            # 或 LYZBOT_API_KEY + LYZBOT_BASE_URL
+    PYTHONPATH=bench/terminal-bench harbor run \
+        -d terminal-bench@2.0 \
+        --agent-import-path lyzbot_agent:LyzbotAgent \
+        -m deepseek/deepseek-flash \
+        -n 4 --jobs-dir ./tb2-lyzbot-results
+"""
+
+from __future__ import annotations
+
+import shlex
+from typing import override
+
+from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
+from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
+from harbor.agents.options import InstalledAgentOptions
+from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext
+from harbor.models.model_api_format import ModelApiFormat
+
+# 容器里安装的 lyzbot 版本（改这里换 release）
+LYZBOT_VERSION = "0.5.0"
+DIST_DIR = "/opt/lyzbot-linux-x64"
+LYZBOT_BIN = f"{DIST_DIR}/lyzbot"
+TARBALL_URL = (
+    f"https://github.com/linyize/lyzbot/releases/download/v{LYZBOT_VERSION}/"
+    f"lyzbot-linux-x64-{LYZBOT_VERSION}.tar.gz"
+)
+# 只装核心工具（terminal/文件/搜索/执行）；browser/voice/ssh/web 等容器里用不上
+TOOLS = [
+    "terminal",
+    "read_file",
+    "write_text_file",
+    "patch_file",
+    "search_files",
+    "find_files",
+    "execute_code",
+]
+
+
+class LyzbotAgent(BaseInstalledAgent):
+    """Install lyzbot inside the task container and run one `lyzbot chat` turn."""
+
+    capabilities = AgentCapabilities(base_url=True)
+    options_model = InstalledAgentOptions
+    MODEL_CONNECTION = ModelConnectionSpec(
+        default_provider="deepseek",
+        agent_provider_access=ProviderAccess(
+            api_key_candidate_names=["LYZBOT_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"],
+            base_url_candidate_names=["LYZBOT_BASE_URL", "DEEPSEEK_BASE_URL", "OPENAI_BASE_URL"],
+        ),
+        supported_api_formats=[ModelApiFormat.OPENAI_CHAT_COMPLETIONS],
+    )
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "lyzbot"
+
+    @override
+    def get_version_command(self) -> str | None:
+        return f"{LYZBOT_BIN} --version"
+
+    @override
+    def parse_version(self, stdout: str) -> str:
+        # "lyzbot 0.5.0 (git abc1234)" → "0.5.0"
+        parts = stdout.strip().split()
+        return parts[1] if len(parts) >= 2 else stdout.strip()
+
+    @override
+    async def install(self, environment: BaseEnvironment) -> None:
+        await self.ensure_system_dependencies(environment, ("curl", "tar", "python3"))
+        await self.exec_as_root(
+            environment,
+            command=(
+                "set -euo pipefail; "
+                f"rm -rf {DIST_DIR}; mkdir -p /opt && "
+                f"curl -fsSL {shlex.quote(TARBALL_URL)} -o /tmp/lyzbot.tgz && "
+                "tar xzf /tmp/lyzbot.tgz -C /opt && rm -f /tmp/lyzbot.tgz && "
+                f"chmod +x {LYZBOT_BIN} && ln -sf {LYZBOT_BIN} /usr/local/bin/lyzbot && "
+                f"{LYZBOT_BIN} --version"
+            ),
+        )
+        # 初始化 ~/.lyzbot（soul / execpolicy 模板等）
+        await self.exec_as_agent(environment, command="lyzbot init >/dev/null 2>&1 || true")
+
+    def _resolve_target(self) -> tuple[str, str, str]:
+        """(api_base, api_key, model) —— 从 harbor 解析好的模型连接里取。"""
+        access = self.model_connection
+        model = self.model_name or ""
+        model_id = access.model_id or (model.split("/", 1)[1] if "/" in model else model)
+        base = access.execution_base_url or access.candidate_base_url or "https://api.deepseek.com/v1"
+        base = base.rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        return base, (access.api_key or ""), model_id
+
+    async def _agent_home(self, environment: BaseEnvironment) -> str:
+        res = await self.exec_as_agent(environment, command='printf %s "$HOME"')
+        home = (res.stdout or "").strip()
+        return home or "/root"
+
+    @override
+    async def configure(self, environment: BaseEnvironment) -> None:
+        """每个 trial 执行一次：写 config.toml（模型/端点/key）、装核心工具 JSON、种 terminal 初始 cwd。"""
+        base, key, model = self._resolve_target()
+        home = await self._agent_home(environment)
+        data_dir = f"{home}/.lyzbot"
+
+        # 1) config.toml：容器即沙箱 → danger-full-access（否则 terminal 会等审批）；
+        #    步数/墙钟放宽（TB2 任务比聊天长）；显式 context_budget 关掉，让探测窗口生效
+        cfg = (
+            'sandbox = "danger-full-access"\n'
+            "max_steps = 200\n"
+            "turn_max_seconds = 1800\n\n"
+            "[model]\n"
+            f'api_base = "{base}"\n'
+            f'api_key = "{key}"\n'
+            f'model = "{model}"\n'
+        )
+        await self._upload_config_text(
+            environment,
+            content=cfg,
+            remote_path=f"{data_dir}/config.toml",
+            filename="config.toml",
+        )
+
+        # 2) 工具 JSON：从发布包 templates/tools/*.json 替换 {PYTHON}/{LYZBOT_TOOLS} 占位符
+        tools_py = (
+            "import json, os, shutil, sys\n"
+            f"src, dst = '{DIST_DIR}/templates/tools', '{data_dir}/tools'\n"
+            f"names = {TOOLS!r}\n"
+            "os.makedirs(dst, exist_ok=True)\n"
+            "py = shutil.which('python3') or '/usr/bin/python3'\n"
+            f"tools_dir = '{DIST_DIR}/tools'\n"
+            "for n in names:\n"
+            "    p = os.path.join(src, n + '.json')\n"
+            "    if not os.path.exists(p):\n"
+            "        print('skip', n); continue\n"
+            "    s = open(p, encoding='utf-8').read()\n"
+            "    s = s.replace('{PYTHON}', py).replace('{LYZBOT_TOOLS}', tools_dir)\n"
+            "    json.loads(s)\n"
+            "    open(os.path.join(dst, n + '.json'), 'w', encoding='utf-8').write(s)\n"
+        )
+        await self.exec_as_agent(
+            environment,
+            command="python3 - <<'PY'\n" + tools_py + "PY\n",
+        )
+
+        # 3) terminal 初始 cwd = 容器默认工作目录（lyzbot terminal 默认 cwd=~，TB 任务通常在 /app 等）
+        pwd_res = await self.exec_as_agent(environment, command="pwd")
+        cwd = (pwd_res.stdout or "").strip() or "/app"
+        state = f'{{"cwd": "{cwd}", "env": {{}}}}'
+        await self._upload_config_text(
+            environment,
+            content=state,
+            remote_path=f"{data_dir}/terminal_state.json",
+            filename="terminal_state.json",
+        )
+
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        # 用量可后续从 <data_dir>/lyzbot.db 的 usage 表补；先不填
+        pass
+
+    @override
+    @with_prompt_template
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        pwd_res = await self.exec_as_agent(environment, command="pwd")
+        cwd = (pwd_res.stdout or "").strip() or None
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f"lyzbot chat {shlex.quote(instruction)} "
+                "2>&1 | stdbuf -oL tee /logs/agent/lyzbot.txt"
+            ),
+            cwd=cwd,
+        )
