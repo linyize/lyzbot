@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
 ### Changed
 - 文档数字同步（2026-12-25）：二进制 11MB→**13MB**、单测 43/44→**150**、verify 脚本→**34**、双通道→**三通道**（QQ/企微/微信）、空闲内存口径改为 ≈13–15MB/进程（四进程 ≈51MB）；改动覆盖 README、INSTALL.md、docs/whitepaper-lyzbot.md、docs/compare-4-harnesses.html（+ 重截 mobile png）；docs/dsh-research-2026-12.md 增「已落地」小节；README 特性补「子代理内并行工具调用 + 步数跟 max_steps」
 
@@ -14,25 +16,21 @@
   - CLI `lyzbot curator status|run [--apply]|archive|restore|pin|unpin|adopt|ledger|backup|rollback`；变更审计 `skills/.curator_ledger.jsonl`；归档前自动备份 `skills/.curator_backups/<ts>/`（保留 8 份，`rollback` 整目录回滚）
   - `skill_manage delete` 改为**归档**（不再直接删文件，数据不丢）；`skill_view` 正文后附**附属文件清单**（file_path 可读）；索引里 description 截断 80 字（`skills::DESC_LIMIT_DEF`）；`/skills` 显示已归档数；测试 103→107
 
-### Added
 - **NOCA 式「未知结果不盲目重放」**（借鉴 NVIDIA NOCA 的核心安全思想，最小实现）：
   - 工具调用超时强杀后，错误文案明确「副作用是否已发生未知；重试前先用只读方式确认状态」（tools.rs），不再当普通失败
   - 本轮内超时的调用记入 `unknown_outcome`（工具名+规范化参数）：完全相同的再次调用**强制重新过审批**（绕过 smart approval 钩子 / 由「始终允许」白名单），审批卡标注「这是重放，可能重复副作用」；不同参数不受影响；重放成功则清除标记；命中重放的调用不走并行路径
   - 系统提示新增规则 11：说「完成/已修复」前逐条对照需求，每条须有本轮真实工具输出/文件/读取结果作依据
   - `LYZBOT_TOOL_TIMEOUT_SECS` 可覆盖工具超时（默认 300s，测试用）；新增 e2e `tests/verify_replay_guard.sh`，单测 107→108
 
-### Added
 - **NOCA 式「完成绑定证据」的轻量确定性实现**（`src/evidence.rs`，无评估模型）：
   - 模型最终答复可附 `<evidence>` 块：每行 `- 需求：… | 证据：…`；证据只认三种形式：`file:<路径>`（存在）、`tool:<工具名>`（本轮该工具成功过）、`"片段"`/`「片段」`/`output:<片段>`（出现在本轮某条工具输出里）——一条可「；」并列多个
   - `agents.rs` 收尾校验：通过 → 整块剥掉（用户看不到，只留正文）；不通过 → 打回重写（附失败原因，最多 2 次，仍不过照发并加「⚠️ 证据校验未通过」标注）；本轮用过工具 + 文本含完成措辞（完成/已修复/已上传/已保存…）却没有块 → 打回一次要求补块；没用工具或无完成措辞 → 不打扰
   - 系统提示规则 11 改为教这个格式；e2e `tests/verify_evidence_claim.sh`（合法块剥离 / 假证据打回再交付 / 缺块打回）；`tests/e2e.sh` 场景 D 补证据块；单测 108→111（evidence 模块 3 个）
 
-### Added
 - **skill `## Verification` 段接入证据校验**（抄 NOCA 的 skill Verification）：`skills::verification_section(_of)` 取 `## Verification` / `## 验证` 段（到下一个 `## ` 为止，截 600 字）；本轮 `skill_view` 加载过带该段的技能时，证据校验的打回提示（缺块 / 证据不成立）自动附上「技能「X」的验证要求：…」让模型按 skill 的验证口径补证据
 - **统一审计流 `~/.lyzbot/audit.jsonl`**（`src/audit.rs`，抄 NOCA 的元数据式 audit）：每次工具调用记 `{ts,kind:"tool_call",session,tool,args_hash,args_preview,ok,dur_ms,approval}`；`args_preview` 截 160 字 + ≥16 位连续 token 字符掩 `***`；工具输出正文不落盘；>8MB 轮转到 `audit.jsonl.1`；`approval` 取值 none/allowlist/hook_allow/ask_once/ask_always/denied/timeout/nochannel；审批决策事件（hook_deny/allow_always/deny）另记 `kind:"approval"`；`test:` 前缀会话（单测）不写真实审计
 - e2e `tests/verify_evidence_claim.sh` 扩到 4 段对话（新增 skill Verification 打回 + audit.jsonl 断言）；单测 111→114（audit 2 个 + skills 1 个）
 
-### Added
 - **工具调用持久记录 `tool_calls` 表**（抄 opencode durable call record）：先插 `state=running` 行（call_id/tool/args_hash/args_preview/approval）→ 结束落终态（done/failed + ok/dur_ms/result_preview 截 300 字）；审批被拒的调用也记一行 failed；schema 版本 2→3
 - **中断 ≠ 工具失败**：`/stop`/崩溃遗留的 `running` 行在下轮 run 开头标 `interrupted`，并把「上一轮被中断，以下工具调用状态未知（可能已生效）…先核实再重试」注入模型上下文
 - **子代理 `delegate_task action=continue`**：按 id 续跑已结束的子代理（带原目标 + 上轮结果节选 + 新指令）；阻塞/后台两种；所有会话都登记 subagents 行（通道会话照旧回灌后删行，非通道会话保留供 continue）
@@ -40,23 +38,19 @@
 - **`AGENTS.md`**：贡献者铁律（不变量表：工具协议/sqlite schema/技能遥测/调用记录/证据校验/审批；测试必须离线；CHANGELOG 与部署约定）
 - e2e `tests/verify_durable_calls.sh`（落盘行 + audit、中断注入、continue 端到端）；单测 115→117（store tool_calls 生命周期、tools 协议闸）
 
-### Added
 - **系统提示词参照 Claude Code/Codex/OpenCode/Hermes 补强**：新增 `[环境]` 块（每次组 prompt 现算当前时间/目录/系统/git 分支+未提交改动数；空仓库退回 symbolic-ref）；新增两条动态硬规则（互不依赖的调用同回复并行发起、用用户的语言回复）；默认基础提示新增规则 12–16（先 read 再 patch / 只做被要求的事 / 改代码后跑构建或测试当证据 / git 未要求不 commit 不 push 不 force push / 记忆写陈述句事实、密钥不落记忆）
 - 单测 117→118（env_time_and_git_brief）；e2e `tests/verify_prompt_env.sh`（11 项断言：环境块/时间/cwd/git/并行/语言/规则 12–16）
 
-### Added
 - **默认 `soul.md` 模板**：`lyzbot init` 生成（只在不存在时写，不覆盖已有；`soul.md` 定位=人设/称呼/语气/边界，不重复 system prompt 的通道格式/工具/审批规则）；README 补「提示词文件化」条目
 - **soul.md 2000 字上限**：`load_soul` 超长截断并附「已截断，请精简」提示（此前无上限，全文每轮拼进 system prompt）
 - 单测 118（loads_soul_md 扩截断用例）；e2e `tests/verify_soul_init.sh`（init 模板/re-init 不覆盖/注入 prompt/超长截断）
 - **默认人设句改写**：`你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论；回复长度随问题分量，默认简短，没必要的客套一律省掉。`——去掉「中文助手」（与动态规则「用用户的语言回复」矛盾）与过粗的「回答简短」；`DEFAULT_SOUL` 同步去掉「默认用中文回复」
 
-### Added
 - **execpolicy 命令策略引擎**（学 Codex `execpolicy`）：`<data_dir>/execpolicy.rules` 每行 `allow|prompt|forbidden <token...> [| 原因]`，按 argv 前缀匹配（`*` 通配单 token）；命令按 `&& || ; | &` 换行分段，**任一段未覆盖就不自动放行**（防 `echo ok && curl evil` 拼接绕过）；命中 allow 优先于 hooks/ask，forbidden 直接拒；改文件即时生效。`init` 写全注释示例模板
 - **沙箱三档（语义层）**（学 Codex `SandboxPolicy`）：config.toml 顶层 `sandbox = "read-only" | "workspace-write"(默认) | "danger-full-access"`：read-only 下 write_text_file/patch_file 直接拒、terminal/ssh_exec 必须在 execpolicy 有 allow 否则需确认；danger 全放行；非默认档在 `[环境]` 里明示
 - **AGENTS.md 层级发现**（学 Codex）：从 cwd 逐级向上收集 AGENTS.md（最多 4 个、每个 1500 字、合计 4000 字，远→近）注入 system prompt `[项目指令 AGENTS.md]`
 - 单测 118→122（execpolicy 解析/分段/防绕过、sandbox gate、agents_md 层级+截断）；e2e `tests/verify_sandbox_execpolicy.sh`（7 项断言）
 
-### Added
 - **提示词缓存友好化**：`[环境]` 块（时间/git 等易变内容）挪到 system prompt 最末尾，前面静态段（基础提示/关于你自己/soul/AGENTS.md/记忆/技能索引）可被 API 前缀缓存命中
 - **doctor/status 可观测性**：`lyzbot status` 显示「沙箱: <档>  execpolicy: N 条规则」；`lyzbot doctor` 校验 sandbox 值合法性 + execpolicy 逐行 lint（坏行报行号、退出码非 0）
 - **`lyzbot export <session> [--json] [--out 文件]`**：导出会话全部消息（markdown/JSON）
@@ -65,7 +59,6 @@
 - **文件写前快照 + 回滚**（学 opencode snapshot/revert 简化版）：write_text_file / patch_file（tools.rs 统一入口）/ apply_patch 写前自动备份到 `<data_dir>/snapshots/<ts>/`（保留 20 份）；`/rollback` 会话命令、`lyzbot snapshot list|restore [ts]`；恢复后快照移入 `.done/`
 - 单测 122→127（lint / 快照循环 / apply_patch 增改删+原子性+锚点 / trim 保留最近）；e2e `tests/verify_batch6.sh`（15 项）
 
-### Added
 - **strictInlineEval**（学 OpenClaw）：解释器内联代码一律单独确认——`python -c` / `node -e|--eval|-p` / `perl|ruby -e` / `php -r` / `lua -e` / `osascript -e`（连 execpolicy allow 白名单也绕不过；danger-full-access 档跳过；脚本文件形式不拦）
 - **审批放行后、启动前二次校验**（学 OpenClaw「启动前再查一次策略」）：等待审批期间策略被改/收紧 → 拒绝（用户亲手点过允许一次的只被硬性 Deny 推翻）
 - **`NO_REPLY` 静默协议**（学 OpenClaw）：最终回复只有 `NO_REPLY` → 不发消息（仍记历史）；提示词加一条说明；各通道已有空回复不发守卫
@@ -73,19 +66,16 @@
 - **群聊不注入记忆库/用户画像**（隐私，学 OpenClaw「MEMORY.md 只在主私聊注入」）：`qq:group:` / `wecom:group:` 等会话的 system prompt 跳过 [记忆]/[用户画像]
 - 单测 127→129（strict_inline_eval 命中表、split_summary_memory、memory_injected_for）；e2e `tests/verify_batch7.sh`（8 项）
 
-### Added
 - **工具循环护栏 / loop-detection**（学 OpenClaw）：模型连续用相同参数调用同一工具（canonical 参数比较），第 3 次起在工具结果后注入「换方法」提醒，第 20 次直接拦截并结束本轮（`tool_repeat_limit` 提示）；换参数/换工具清零；`bg_manage` 轮询豁免；只在单轮内计数
 - **QQ 入站去重**（学 OpenClaw inbound dedupe）：同 msg_id 20 分钟窗口内只接受一次（上限 5000 条 LRU），QQ 重连重推不再触发第二回合
 - **QQ 入站防抖**（学 OpenClaw inbound debounce）：同一发送者窗口（`[qq] debounce_ms`，默认 1200）内连发的纯文本合并成一回合、用最新 msg_id 回帖；`/` 命令和带附件消息直接放行；立即消息前先把待合并的吐掉保序；断线重连前 flush 缓冲
 - 单测 129→133（repeat_guard 阈值/重置/豁免、inbound_accept 去重、debounce 合并+msg_id、bufferable 规则）；e2e `tests/verify_batch8.sh`（6 项，含 `tests/mock_qq_gateway.py` 假 QQ 网关端到端）
 
-### Added
 - **超长工具输出落盘**（学 goose large_response_handler）：工具输出超过 3 万字符不再只留头部丢尾部——全文写到 `<data_dir>/tool_outputs/`，消息里给开头 + 路径，模型可用 read_file/search_files 续读；7 天前旧文件自动清理；写盘失败回退原截断提示
 - **delegate_task `verify` 字段**（学 goose SuccessCheck）：子任务可带 shell 校验命令，子代理完成后执行（sh -c，cwd=当前目录，60s 超时），退出码 0 → 结果尾部 `[verify] ✅`，否则 `[verify] ⚠️ 校验命令失败（退出码 N）`+ 输出尾部 600 字（不吞子代理原结果）；后台/阻塞两种模式都生效；continue/重启恢复不校验
 - 注：AGENTS.md 层级发现（学 Codex/goose hints）此前已有（`collect_agents_md`），本批未重复做
 - 单测 133→134（apply_verify 通过/失败/空、cap_tool_output 落盘断言）；e2e `tests/verify_batch9.sh`（6 项）
 
-### Added
 - **时间驱动旧工具结果清理**（学 Claude Code microCompact）：会话空闲 ≥ `idle_tool_clear_minutes`（默认 60，0=关）后，下一轮前把较早的 tool 结果消息清成占位符（保留最近 5 条），落库持久生效
 - **回归小结**（学 Claude Code awaySummary）：间隔 ≥ `away_summary_hours`（默认 8，0=关）再回来，用最近 30 条对话生成「上次进行到哪」小结注入上下文
 - **回合结束抽记忆**（学 Claude Code extractMemories）：通道会话里发生过工具调用的回合结束后，后台用独立模型调用抽取 ≤3 条长期事实写入 memory 库（去重）；`extract_memories` 可关
@@ -93,11 +83,9 @@
 - **规划模式 `/plan`**（学 Claude Code plan mode）：`/plan`(切换)/`/plan on|off` 开启后系统注入只读+给计划指令，apply_patch 被拦（写操作不发生），回复输出编号执行计划；会话级 session_flags 表保存
 - 单测 134→137（store clear_old/session_flags、exec plan_mode_command）；e2e `tests/verify_batch10.sh`（13 项，含 QQ 通道端到端抽记忆/autoDream）
 
-### Added
 - **`/btw` 旁路提问**（学 Claude Code sideQuestion）：`/btw <问题>` 一次性直接回答——读取本会话最近 30 条历史作上下文、不带任何工具、单轮调用，**不写入对话历史、不拿会话串行锁（不打断/不排在正在跑的任务后面）**；QQ/企微/微信三通道 + CLI chat 均可；裸 `/btw` 回用法；模型违令调工具时给出提示文案
 - 单测 137→138（parse_btw + 裸 /btw 帮助）；e2e `tests/verify_batch11.sh`（10 项，含 QQ 通道主任务 sleep 中旁路提问先送达且两边互不污染历史的断言）
 
-### Added
 - **防「会话卡死」四项**（源于 12-24 QQ 会话 mt 报告排查循环事故）：
   - **模糊重复护栏**：RepeatGuard 在精确 key 外加近似 key（工具 + canonical args 数字压 `#`、去空白、前 120 字）——同一实验只换数字参数（`-d 200000`→`-d 300000`）连续 4 次 nudge、10 次 block 结束本轮（精确重复仍 3/20）
   - **单轮墙钟预算**：`turn_max_seconds`（config，默认 900s，0=关）——超时注入一次「预算用尽」收尾提示；此后模型若仍请求工具 → 不执行、不带 tool_calls 进历史，直接走无工具总结收尾（提示词措辞与步数上限统一）
@@ -107,7 +95,6 @@
   - 单测 138→140（fuzzy 变参 / progress 生命周期）；e2e `tests/verify_batch12.sh`（8 项：变参拦截 / 预算提示 / 预算后拒执行+总结 / 看门狗进度先于最终回复）
   - 另修：e2e 脚本后台进程泄漏（`(cd … && HOME=$H exec $B qq …) &` + `trap … EXIT INT TERM`；清理了 20 个泄漏测试进程）
 
-### Added
 - **dsh 移植批（第一梯队）**：
   - **skill 双面可调用**（学 dsh skill-filesystem）：frontmatter `disable-model-invocation: true` 隐藏出模型目录（系统提示索引 / skills_list / skill_view 均拒并报错"只能由用户 /名 直呼"）；`user-invocable: false` 不许用户 /名 直呼（仅模型 skill_view）。布尔支持 true/yes/on/1/y 与 false/no/off/0/n
   - **`/<技能名> [请求]` 直呼**（学 dsh /name）：消息首 token 是已装技能名（且 user-invocable）→ 技能正文（去 frontmatter）拼进本轮 user 消息再走正常流程，省一次 skill_view；三通道 + chat CLI 都生效；`/skills` 列表标注「仅人工·/名直呼」「仅模型」；/help 增行
@@ -115,7 +102,6 @@
   - 说明：dsh 的「悬空 tool_call 修复」与「tool 配对平衡」两项经核对 lyzbot 架构上不适用——messages 表只存 user/assistant 纯文本（不存 tool_calls/tool 消息），中断工具调用已有 tool_calls 表 running→interrupted 注入（1610aff）；固改为上面第三条的配对边界对齐
   - 单测 140→143（skill flags+/name 直呼、/skills 标注、align_pair_cut）；e2e `tests/verify_batch13.sh`（4 项）
 
-### Added
 - **`/goal` 持久目标 + 自动续跑**（学 dsh goal + goal-round-driver；第二梯队首项）：
   - 新表 `goals(session PK, text, state, rounds, updated_at)`；状态 active/paused/blocked/complete；config `goal_max_rounds`（默认 24）
   - 命令（exec::session_command，同步 DB）：`/goal <目标>` 设定并武装｜`/goal` 状态｜`/goal pause`｜`/goal resume`（重新武装 + 轮数清零）｜`/goal done|complete`｜`/goal clear`｜`/goal block [原因]`；help 增行
@@ -124,19 +110,16 @@
   - 结束协议：模型在回复末尾单独一行写 `[GOAL_COMPLETE]` / `[GOAL_BLOCKED] <原因>` → apply_goal_markers 剥离标记行、改状态、解除武装；普通回合与目标轮都生效；goal active 时 run() 注入目标提示
   - 单测 144→147（goals 标记解析/武装、store goals CRUD、exec /goal 全生命周期）；e2e `tests/verify_batch15.sh`（ack→2 轮自动续跑→完成停、轮数/状态断言）
 
-### Added
 - **提速两项（学 Codex 共享 HTTP client + dsh Retry-After）**：
   - `model.rs` 进程内共享 `reqwest::Client`（`LazyLock`，pool_max_idle_per_host=8 / tcp_keepalive=60s / tcp_nodelay）——之前每次请求 `Client::new()` 重建连接池，每个 step、每次重试都要重新 TCP+TLS 握手（~50–150ms/次）
   - 429/5xx 重试支持 `Retry-After` 头（秒数/小数秒或 IMF-fixdate/asctime HTTP-date，自解析零依赖；封顶 300s，过去时间/垃圾值回落默认 1/3/8s 退避；日志标注「服务端 Retry-After」）
   - 单测 147→150（`retry_after_header_parsing`、`http_date_known_values`、`shared_http_client_is_singleton`）；e2e `tests/verify_batch16.sh`（429+Retry-After:2 → 等 ~2s 重试成功）；`mock_openai_full.py` 支持 `http_status`/`headers` 场景项
 
-### Added
 - **子代理两项补齐**（并行工具调用 + 步数上限）：
   - 子代理内同一回复多个工具调用且全部安全（非内置/无审批需求/钩子判定 None/terminal 非后台）→ `join_all` 并发执行（对齐主循环 parallel_ok；子代理无审批通道故要求 smart_approve 直接 None）
   - 子代理步数上限从硬编码 6 改为跟 `cfg.max_steps`（默认 40）——复杂子任务不再提前「步数用尽」
   - e2e `tests/verify_batch17.sh`（两个 1.2s 工具在子代理内并行总耗时 1.3s；7 轮工具后正常收尾）
 
-### Changed
 - **多节点切换交互优化**：节点/配置档下拉加中文标签（「节点」「配置档」）；选项显示主机名（`lab · host`）、多跳 `（经 a→b）`、同名附 id 前 6 位；当前选中的节点用 sessionStorage 记住（刷新不丢），也支持 `#node=<名>` 深链；展开下拉前自动刷新节点列表（新上线节点即时出现，当前远程节点下线自动退回本机）；切到远程节点时页面顶部弹黄色只读提示条（`👀 正在查看远程节点「…」——只读` + `← 返回本机` 一键切回）并 toast 提示；写完仍统一重拉所有标签 + 重连（或关闭）SSE
 - **Web 控制台改版 + 中文化**（`web/index.html|app.css|app.js`）：界面上所有残留英文中文化——标签 `Cron`→定时任务、卡片 `DB/profile/api_base`→数据库/配置档/模型接口、服务状态 `✅ running (active/running)`→`✅ 运行中`（未知状态才附原文）、角色 user/assistant/system/tool→用户/助手/系统/工具、通道 qq/wecom/weixin→QQ/企业微信/微信、表头（session→会话、prompt/completion→输入/输出…）、子代理 running/done→运行中/已完成、日志 unit→服务（企微/QQ/微信通道）；视觉改版：顶栏品牌标 + 带状态圆点胶囊、卡片渐变/悬停、标签栏选中高亮且移动端 7 标签单行可横滑、多列表格窄屏改横向滚动（不再竖排挤字）、长文本列单行省略、消息按角色左边框气泡、用量条渐变；CSP 仍零内联样式
 
@@ -246,7 +229,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/linyize/lyzbot/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/linyize/lyzbot/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/linyize/lyzbot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/linyize/lyzbot/compare/v0.2.2...v0.3.0
