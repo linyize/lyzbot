@@ -2201,6 +2201,7 @@ fn restore_subagents(cfg: &Arc<config::Config>, prefix: &str) -> Vec<String> {
                 r.goal.clone(),
                 r.context.clone(),
                 schema,
+                None,
             );
             subagents::set_abort(&r.id, h.abort_handle());
             tracing::info!("重启恢复：子代理 {} 续跑「{}」", r.id, r.goal);
@@ -3257,13 +3258,24 @@ mod tests {
         let uj = crate::agents::BgJob { rc: "unit:lyzbot-nope-xyz".into(), ..job.clone() };
         let _ = crate::bg_done_result(&uj); // 不 panic 即可
         let _ = std::fs::remove_dir_all(&dir);
-        // cap_tool_output
+        // cap_tool_output：超长不再丢尾部——全文落盘 + 留路径（学 goose large_response_handler）
         let small = "abc".to_string();
         assert_eq!(crate::agents::cap_tool_output(small.clone()), small);
         let big: String = "x".repeat(40_000);
         let capped = crate::agents::cap_tool_output(big);
         assert!(capped.chars().count() < 31_000);
-        assert!(capped.contains("已截断"));
+        assert!(capped.contains("完整输出已写入"), "应给出落盘路径提示: {capped}");
+        // 从提示里取出文件路径，确认全文在盘上、内容完整
+        let path = capped
+            .split("完整输出已写入 ")
+            .nth(1)
+            .and_then(|s| s.split('，').next())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let on_disk = std::fs::read_to_string(&path).expect("落盘文件应存在");
+        assert_eq!(on_disk.chars().count(), 40_000);
+        let _ = std::fs::remove_file(&path);
     }
 
     use super::split_media;

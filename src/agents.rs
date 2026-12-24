@@ -13,6 +13,8 @@ struct SubTask {
     goal: String,
     context: String,
     output_schema: Option<serde_json::Value>,
+    /// 可选 shell 校验命令（学 goose SuccessCheck）：子代理完成后执行，退出码 0 视为通过
+    verify: Option<String>,
 }
 
 /// 起一个后台子代理任务：跑完把状态写回子代理注册表 + 持久化行（done/failed）。
@@ -23,6 +25,7 @@ pub fn spawn_subagent_task(
     goal: String,
     ctx: String,
     schema: Option<serde_json::Value>,
+    verify: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let sid = id;
@@ -46,6 +49,11 @@ pub fn spawn_subagent_task(
                 .map_err(|e| e.to_string())
         }
         .await;
+        // 完成任务后跑可选校验命令（学 goose SuccessCheck），把结果以 [verify] 行附在结果尾部
+        let res = match res {
+            Ok(t) => Ok(apply_verify(t, verify.as_deref()).await),
+            Err(e) => Err(e),
+        };
         // 持久化终态（无登记行时 UPDATE 0 行，无害）
         if let Ok(st) = crate::store::Store::open(&cfg.db_path()) {
             let (state, text) = match &res {
@@ -56,6 +64,51 @@ pub fn spawn_subagent_task(
         }
         crate::subagents::finish(&sid, res);
     })
+}
+
+/// 子代理完成后的 shell 校验（学 goose SuccessCheck）：退出码 0 = 通过；
+/// 失败/超时时把输出尾部附在结果后面（不吞掉子代理已产出的内容，父代理自行决定重试）
+async fn apply_verify(mut text: String, verify: Option<&str>) -> String {
+    let Some(cmd) = verify.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text;
+    };
+    let (code, tail) = run_verify_cmd(cmd).await;
+    match code {
+        Some(0) => text.push_str(&format!("\n\n[verify] ✅ 校验命令通过: {cmd}")),
+        Some(c) => {
+            text.push_str(&format!("\n\n[verify] ⚠️ 校验命令失败（退出码 {c}）: {cmd}\n{tail}"))
+        }
+        None => text.push_str(&format!("\n\n[verify] ⚠️ 校验命令无法执行/超时: {cmd}\n{tail}")),
+    }
+    text
+}
+
+async fn run_verify_cmd(cmd: &str) -> (Option<i32>, String) {
+    let fut = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(60), fut).await {
+        Ok(Ok(o)) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str(&err);
+            }
+            let tail: String = {
+                let ch: Vec<char> = s.trim().chars().collect();
+                let n = ch.len().saturating_sub(600);
+                ch[n..].iter().collect()
+            };
+            (o.status.code(), tail)
+        }
+        Ok(Err(e)) => (None, format!("启动失败: {e}")),
+        Err(_) => (None, "超时 60s".to_string()),
+    }
 }
 
 /// 后台 terminal 任务完成通知：通道层在 agent.run 返回后对每个 job 起 watcher，退出码文件出现就推送结果
@@ -660,6 +713,7 @@ impl<'a> Agent<'a> {
                                                 message.clone(),
                                                 ctx,
                                                 schema,
+                                                None,
                                             );
                                             crate::subagents::set_abort(&new_id, h.abort_handle());
                                             if background {
@@ -702,7 +756,16 @@ impl<'a> Agent<'a> {
                                                     .get("output_schema")
                                                     .filter(|v| v.is_object())
                                                     .cloned();
-                                                Some(SubTask { goal, context: ctx, output_schema: schema })
+                                                let verify = t["verify"]
+                                                    .as_str()
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty());
+                                                Some(SubTask {
+                                                    goal,
+                                                    context: ctx,
+                                                    output_schema: schema,
+                                                    verify,
+                                                })
                                             })
                                             .take(10)
                                             .collect()
@@ -742,6 +805,7 @@ impl<'a> Agent<'a> {
                                             t.goal.clone(),
                                             t.context.clone(),
                                             t.output_schema.clone(),
+                                            t.verify.clone(),
                                         );
                                         crate::subagents::set_abort(&id, h.abort_handle());
                                         handles.push((id, t, h));
@@ -2933,9 +2997,43 @@ pub fn cap_tool_output(out: String) -> String {
     if total <= MAX_TOOL_OUTPUT_CHARS {
         return out;
     }
-    let keep = MAX_TOOL_OUTPUT_CHARS - 200;
+    let keep = MAX_TOOL_OUTPUT_CHARS - 400;
     let head: String = out.chars().take(keep).collect();
+    // 学 goose large_response_handler：超长输出不像以前那样直接丢尾部——全文落盘，
+    // 消息里留开头 + 文件路径，模型可用 read_file / search_files 续读剩余部分
+    if let Some(path) = spill_tool_output(&out) {
+        return format!(
+            "{head}\n…（输出过长：共 {total} 字符，只保留前 {keep} 字符。完整输出已写入 {path}，可用 read_file 查看剩余部分，或 search_files 检索）"
+        );
+    }
     format!("{head}\n…（输出过长已截断：共 {total} 字符，只保留前 {keep} 字符；请用更精确的命令/查询缩小范围）")
+}
+
+/// 把超长工具输出全文写到 <data_dir>/tool_outputs/，顺手清理 7 天前的旧文件
+fn spill_tool_output(full: &str) -> Option<String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = crate::config::data_dir().join("tool_outputs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("tool-{ts}-{}-{seq}.txt", std::process::id()));
+    std::fs::write(&path, full).ok()?;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if let Ok(t) = m.modified() {
+                    if t < cutoff {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+    Some(path.display().to_string())
 }
 
 fn apply_after_tool_hook(tool: &str, out: String) -> String {
@@ -3510,7 +3608,8 @@ pub fn builtin_delegate_schema() -> serde_json::Value {
                             "properties": {
                                 "goal": { "type": "string", "description": "子任务目标（自包含，写明要产出什么）" },
                                 "context": { "type": "string", "description": "子代理需要的背景信息/文件路径等" },
-                                "output_schema": { "type": "object", "description": "可选 JSON Schema：要求子代理最终输出严格符合它的 JSON；父端校验失败会自动纠偏重试 1 次，仍失败标注 schema 未通过" }
+                                "output_schema": { "type": "object", "description": "可选 JSON Schema：要求子代理最终输出严格符合它的 JSON；父端校验失败会自动纠偏重试 1 次，仍失败标注 schema 未通过" },
+                                "verify": { "type": "string", "description": "可选 shell 校验命令：子代理完成后执行（cwd=当前目录，超时 60s），退出码 0 视为通过，否则在结果尾部标注 [verify] 失败与输出" }
                             },
                             "required": ["goal"]
                         }
@@ -3713,6 +3812,21 @@ fn humanize_tool_error(tool: &str, out: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn apply_verify_pass_fail_and_none() {
+        // 无 verify：原样返回
+        assert_eq!(apply_verify("body".into(), None).await, "body");
+        assert_eq!(apply_verify("body".into(), Some("  ")).await, "body");
+        // 通过
+        let ok = apply_verify("body".into(), Some("true")).await;
+        assert!(ok.starts_with("body"));
+        assert!(ok.contains("[verify] ✅ 校验命令通过: true"), "{ok}");
+        // 失败：退出码 + stderr 尾部
+        let bad = apply_verify("body".into(), Some("echo oops >&2; exit 3")).await;
+        assert!(bad.contains("[verify] ⚠️ 校验命令失败（退出码 3）"), "{bad}");
+        assert!(bad.contains("oops"), "{bad}");
+    }
 
     #[test]
     fn repeat_guard_nudge_and_block_thresholds() {
