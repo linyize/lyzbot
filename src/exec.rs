@@ -98,6 +98,27 @@ pub fn is_stop_command(content: &str) -> bool {
     )
 }
 
+/// /btw 帮助/用法文案
+pub const BTW_HELP: &str =
+    "💬 /btw <问题> — 旁路提问：一次性直接回答，不写入对话历史、不打断正在执行的任务、不可用工具（只依据当前上下文；学 Claude Code sideQuestion）";
+
+/// 解析旁路提问命令：`/btw <问题>`（大小写不敏感；允许 `:`/`：`/空白 分隔）。
+/// 返回 Some(问题文本)（可能为空串 = 只发了 /btw，应回帮助）；不是 /btw 返回 None。
+pub fn parse_btw(content: &str) -> Option<String> {
+    let t = content.trim();
+    let low = t.to_ascii_lowercase();
+    if !low.starts_with("/btw") {
+        return None;
+    }
+    let rest = &t[4..];
+    let is_sep = |c: char| c.is_whitespace() || c == ':' || c == '：' || c == '，' || c == ',';
+    let ok = rest.is_empty() || rest.starts_with(is_sep);
+    if !ok {
+        return None;
+    }
+    Some(rest.trim_start_matches(is_sep).trim().to_string())
+}
+
 /// 内置会话命令：返回 Some(回复文本) 表示已处理、不走模型。
 /// /retry /compress /agents 在 main 通道循环里单独处理（需要异步/执行态）。
 pub fn session_command(
@@ -210,6 +231,7 @@ pub fn session_command(
             Ok(_) => "📝 已退出规划模式，恢复正常执行".to_string(),
             Err(e) => format!("退出规划模式失败: {e}"),
         }),
+        "/btw" => Some(BTW_HELP.to_string()),
         "/help" | "帮助" | "/帮助" => Some(help_text()),
         _ => None,
     }
@@ -229,6 +251,7 @@ fn help_text() -> String {
         "/usage — 本会话 token 用量",
         "/status — 会话状态（模型/消息数/摘要）",
         "/plan [on|off] — 规划模式：只读调研并给执行计划，不执行改动",
+        "/btw <问题> — 旁路提问：一次性回答，不进历史、不打断在跑任务、无工具",
         "/agents — 本会话执行中的任务数",
         "/skills — 已装技能列表",
         "/tools — 工具列表",
@@ -241,6 +264,28 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_btw_cases() {
+        assert_eq!(parse_btw("/btw 这是什么").as_deref(), Some("这是什么"));
+        assert_eq!(parse_btw("/BTW   uppercase q").as_deref(), Some("uppercase q"));
+        assert_eq!(parse_btw("/btw：冒号问题").as_deref(), Some("冒号问题"));
+        assert_eq!(parse_btw("/btw").as_deref(), Some(""));
+        assert!(parse_btw("/btwx 不是命令").is_none());
+        assert!(parse_btw("/btw话").is_none());
+        assert!(parse_btw("hello /btw 不是开头").is_none());
+        // 裸 /btw 走 session_command 回帮助
+        let dir = std::env::temp_dir().join(format!("lyzbot_btw_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": {"api_base": "http://x", "api_key": "k", "model": "m"}
+        }))
+        .unwrap();
+        let r = session_command("/btw", &st, &cfg, "s1").unwrap();
+        assert!(r.contains("/btw <问题>"));
+        let _ = std::fs::remove_file(&dir);
+    }
 
     #[test]
     fn plan_mode_command_toggles() {

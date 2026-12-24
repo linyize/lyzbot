@@ -315,6 +315,44 @@ pub struct BgJob {
 }
 
 /// 一次会话里的 agent：组装上下文 → 调模型（流式）→ 执行 tool_calls → 回灌 → 回答
+/// 旁路提问（/btw）：共享当前会话最近历史作上下文，单轮无工具回答；
+/// 不写 messages 表、不拿会话串行锁（不打断/不排在在跑任务后面）。
+pub async fn side_question(
+    cfg: &crate::config::Config,
+    store: &crate::store::Store,
+    session: &str,
+    question: &str,
+) -> Result<String> {
+    if crate::config::is_paused() {
+        return Ok("⏸ lyzbot 已暂停（旁路提问也不回答）。恢复用 `lyzbot resume`。".to_string());
+    }
+    let hist = store.history(session, 30)?;
+    let mut msgs: Vec<model::Message> = Vec::new();
+    msgs.push(model::Message::system(
+        "你是 lyzbot 的旁路问答实例：共享当前会话上下文，但完全独立、轻量，只为回答用户这一个问题。\n         规则：\n         - 一次性直接回答，没有后续轮次，直接给答案\n         - 你没有工具可用：不能读文件、跑命令、联网搜索，也不要承诺去做任何事、不要说「我来查一下」之类\n         - 不要提「被打断」或「刚才在做什么」——主任务并没有被打断，仍在后台继续\n         - 不知道就直说不知道；回答简短，用用户的语言",
+    ));
+    for (role, content) in hist {
+        if role == "user" || role == "assistant" {
+            msgs.push(model::Message::text(&role, &content));
+        }
+    }
+    msgs.push(model::Message::text(
+        "user",
+        &format!("（旁路提问 /btw——直接一次性回答，不要调用工具）\n{question}"),
+    ));
+    let r = model::chat_stream(&cfg.model, &msgs, vec![]).await?;
+    if let Some(c) = r.content.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(c.to_string());
+    }
+    if let Some(tc) = r.tool_calls.first() {
+        return Ok(format!(
+            "（模型试图调用 {} 而非直接回答，请换个问法或在主对话里问）",
+            tc.name
+        ));
+    }
+    Ok("（没有收到回答，请重试或换个问法）".to_string())
+}
+
 pub struct Agent<'a> {
     pub cfg: &'a Config,
     pub store: &'a Store,

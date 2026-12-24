@@ -936,7 +936,15 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let outbox = std::sync::Mutex::new(Vec::new());
             let bg_jobs = std::sync::Mutex::new(Vec::new());
             let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
-            let out = agent.run("local", &prompt).await?;
+            let out = if let Some(q) = exec::parse_btw(&prompt) {
+                if q.is_empty() {
+                    exec::BTW_HELP.to_string()
+                } else {
+                    agents::side_question(&cfg, &store, "local", &q).await?
+                }
+            } else {
+                agent.run("local", &prompt).await?
+            };
             println!("{out}");
             for p in outbox.into_inner().unwrap() {
                 println!("MEDIA:{p}");
@@ -1250,6 +1258,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         tracing::info!(session = %sess0, "收到中断指令（{}），abort {n} 个任务", inb.content.trim());
                         let msg = if n > 0 { "⏹ 已中断当前任务。" } else { "当前没有在执行的任务。" };
                         let _ = c2.send(&inb.target, &inb.msg_id, msg).await;
+                        continue;
+                    }
+                    // /btw 旁路提问：不进历史、不打断在跑任务（inline 处理，不走会话串行队列）
+                    if let Some(q) = exec::parse_btw(&inb.content) {
+                        let reply_btw = if q.is_empty() {
+                            exec::BTW_HELP.to_string()
+                        } else {
+                            match store::Store::open(&cfg2.db_path()) {
+                                Ok(s) => match agents::side_question(&cfg2, &s, &sess0, &q).await {
+                                    Ok(r) => r,
+                                    Err(e) => format!("旁路提问出错: {e}"),
+                                },
+                                Err(e) => format!("旁路提问出错: {e}"),
+                            }
+                        };
+                        let _ = c2.send(&inb.target, &inb.msg_id, &reply_btw).await;
                         continue;
                     }
                     // 内置会话命令：/new /help /undo /usage /status /skills /tools
@@ -1582,6 +1606,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         let _ = c2.respond(&inb.req_id, msg).await;
                         continue;
                     }
+                    // /btw 旁路提问：不进历史、不打断在跑任务（inline 处理，不走会话串行队列）
+                    if let Some(q) = exec::parse_btw(&inb.content) {
+                        let reply_btw = if q.is_empty() {
+                            exec::BTW_HELP.to_string()
+                        } else {
+                            match store::Store::open(&cfg2.db_path()) {
+                                Ok(s) => match agents::side_question(&cfg2, &s, &sess0, &q).await {
+                                    Ok(r) => r,
+                                    Err(e) => format!("旁路提问出错: {e}"),
+                                },
+                                Err(e) => format!("旁路提问出错: {e}"),
+                            }
+                        };
+                        let _ = c2.respond(&inb.req_id, &reply_btw).await;
+                        continue;
+                    }
                     // 内置会话命令：/new /help /undo /usage /status /skills /tools
                     if let Ok(st) = store::Store::open(&cfg2.db_path()) {
                         if let Some(reply) = exec::session_command(&inb.content, &st, &cfg2, &sess0) {
@@ -1892,6 +1932,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         tracing::info!(session = %sess0, "收到中断指令（{}），abort {n} 个任务", inb.content.trim());
                         let msg = if n > 0 { "⏹ 已中断当前任务。" } else { "当前没有在执行的任务。" };
                         let _ = c2.respond(&inb.target, &inb.context_token, msg).await;
+                        continue;
+                    }
+                    // /btw 旁路提问：不进历史、不打断在跑任务（inline 处理，不走会话串行队列）
+                    if let Some(q) = exec::parse_btw(&inb.content) {
+                        let reply_btw = if q.is_empty() {
+                            exec::BTW_HELP.to_string()
+                        } else {
+                            match store::Store::open(&cfg2.db_path()) {
+                                Ok(s) => match agents::side_question(&cfg2, &s, &sess0, &q).await {
+                                    Ok(r) => r,
+                                    Err(e) => format!("旁路提问出错: {e}"),
+                                },
+                                Err(e) => format!("旁路提问出错: {e}"),
+                            }
+                        };
+                        let _ = c2.respond(&inb.target, &inb.context_token, &reply_btw).await;
                         continue;
                     }
                     // 内置会话命令：/new /help /undo /usage /status /skills /tools
