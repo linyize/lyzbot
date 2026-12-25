@@ -11,6 +11,7 @@
   - 运行时自适应 `<data_dir>/ctx_auto.json`（`context_auto`，默认开）：重复调用且本轮压缩过 / 压缩事件过多 / 步数·时间预算耗尽收尾 → ×1.5 上调；连续 5 轮无信号 → ×0.85 回落；API 返回上下文超限（400）→ 压缩工具输出+×0.7 收缩+重试一次（新兜底）
   - `lyzbot status` 增加「上下文预算: N tokens（来源；soft/hard；auto ×m（原因））」；新增 `/ctxreset`（也认 `/预算重置`）清零自适应状态；e2e `tests/verify_token_budget.sh` 文案对齐新语义
 - 新增配置项：`context_cap_tokens`（窗口推导预算的 token 封顶，默认 96000）、`context_auto`（自适应默认开）
+- 审批卡片正文可读化：`approval_brief()` 从参数 JSON 提炼关键字段——terminal/ssh_exec 以真实换行显示命令（不再显示转义 JSON，超长按首尾保留：开头是意图、结尾是危险动作），写文件只显示路径+内容大小；`hooks/approve/rules.py` 的 ask 理由附「命中行」（哪一行触发的规则）。单测 161→162
 - Terminal-Bench 适配器：`lyzbot chat -- <instruction>`（题面以 `-` 开头时 clap 会当选项导致 exit 2，pytorch-model-recovery 因此 0 分）
 
 ## [0.5.1] - 2026-12-25

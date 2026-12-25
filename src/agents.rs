@@ -1400,7 +1400,7 @@ impl<'a> Agent<'a> {
                                 let mut deny_reason = String::from("用户未确认");
                                 let mut approval_tag: &'static str = "none";
                                 let allow = if need_ask {
-                                    let brief: String = call_args_s.chars().take(500).collect();
+                                    let brief = approval_brief(&name, &call_args_s);
                                     let hook_line = match &hook_ask {
                                         Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
                                         None => String::new(),
@@ -1952,7 +1952,7 @@ impl<'a> Agent<'a> {
                     || hook_ask_reason.is_some()
                     || (hook_allow_reason.is_none() && needs_approval && !allowed_always);
                 if need_ask {
-                    let brief: String = tc.arguments.chars().take(500).collect();
+                    let brief = approval_brief(&tc.name, &tc.arguments);
                     let hook_line = match &hook_ask_reason {
                         Some(r) => format!("\n⚠️ 审批规则拦截：{r}"),
                         None => String::new(),
@@ -3363,6 +3363,49 @@ impl RepeatGuard {
 /// 工具调用错误是否为「超时（已强杀，结果未知）」——重放需复核的信号
 fn is_timeout_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("超时")
+}
+
+/// 审批卡片正文的「人类可读摘要」：从工具参数 JSON 提炼关键信息——命令类工具以
+/// 真实换行显示 command（不再显示转义的原始 JSON），超长按首尾保留（开头是意图、
+/// 结尾往往是真正危险的动作）。
+fn approval_brief(tool: &str, args_json: &str) -> String {
+    const MAX: usize = 1000;
+    let trunc = |s: &str| -> String {
+        let n = s.chars().count();
+        if n <= MAX {
+            return s.to_string();
+        }
+        let head: String = s.chars().take(700).collect();
+        let tail: String = s.chars().skip(n - 250).collect();
+        format!("{head}\n…（中间省略 {} 字符）…\n{tail}", n - 950)
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return format!("参数：{}", trunc(args_json));
+    };
+    if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
+        if tool == "ssh_exec" {
+            let host = v.get("host").and_then(|h| h.as_str()).unwrap_or("?");
+            return format!("在 {host} 上执行命令：\n{}", trunc(cmd));
+        }
+        let mut notes = String::new();
+        if let Some(d) = v.get("cwd").and_then(|c| c.as_str()) {
+            notes.push_str(&format!("（cwd: {d}）"));
+        }
+        if v.get("background").and_then(|b| b.as_bool()).unwrap_or(false) {
+            notes.push_str("（后台执行）");
+        }
+        return format!("要执行的命令{notes}：\n{}", trunc(cmd));
+    }
+    if let Some(p) = v.get("path").and_then(|p| p.as_str()) {
+        let size = v
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|c| format!("，内容 {} 字符", c.chars().count()))
+            .unwrap_or_default();
+        return format!("文件：{p}{size}");
+    }
+    let compact = serde_json::to_string(&v).unwrap_or_else(|_| args_json.to_string());
+    format!("参数：{}", trunc(&compact))
 }
 
 /// 审批放行后、工具启动前的二次校验（学 OpenClaw「启动前再查一次策略」）：
@@ -4995,6 +5038,36 @@ elif "ALLOWME" in cmd:
         }
         assert!(smart_approve_in(&dir, "terminal", &a("ls")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_brief_formats_command_and_keeps_head_tail() {
+        // terminal：真实换行显示 command（不出现 JSON 转义），带 cwd/background 备注
+        let args = serde_json::json!({"command": "cd /tmp && echo a\necho b", "cwd": "/tmp"}).to_string();
+        let b = approval_brief("terminal", &args);
+        assert!(b.contains("要执行的命令（cwd: /tmp）："), "{b}");
+        assert!(b.contains("echo a\necho b"));
+        assert!(!b.contains("\\n"));
+        let bg = serde_json::json!({"command": "sleep 9", "background": true}).to_string();
+        assert!(approval_brief("terminal", &bg).contains("后台执行"));
+        // 超长：首尾保留（开头是意图、结尾是危险动作），中段省略且总长受控
+        let long = format!("echo start; python3 - <<'PY'\n{}\nPY\nrm -rf /tmp/zz", "x".repeat(2000));
+        let b2 = approval_brief("terminal", &serde_json::json!({"command": long}).to_string());
+        assert!(b2.contains("echo start"));
+        assert!(b2.contains("rm -rf /tmp/zz"));
+        assert!(b2.contains("中间省略"));
+        assert!(b2.chars().count() < 1200);
+        // ssh_exec 显示主机名
+        let ssh = serde_json::json!({"host": "ysnp", "command": "df -h"}).to_string();
+        assert!(approval_brief("ssh_exec", &ssh).contains("在 ysnp 上执行命令"));
+        // 写文件：路径 + 内容大小，不把内容塞进卡片
+        let wf = serde_json::json!({"path": "/tmp/a.py", "content": "print(1)\n"}).to_string();
+        let b3 = approval_brief("write_text_file", &wf);
+        assert!(b3.contains("文件：/tmp/a.py") && b3.contains("内容 9 字符"), "{b3}");
+        assert!(!b3.contains("print(1)"));
+        // 其他工具：紧凑 JSON 兜底；非 JSON 参数也不 panic
+        assert!(approval_brief("approve_echo", r#"{"x":1}"#).starts_with("参数："));
+        assert!(approval_brief("approve_echo", "not json").contains("not json"));
     }
 
     #[test]
