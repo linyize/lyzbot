@@ -210,7 +210,7 @@ class LyzbotAgent(BaseInstalledAgent):
         await self.exec_as_agent(
             environment,
             command=(
-                f"lyzbot chat {shlex.quote(instruction)} "
+                f"lyzbot chat -- {shlex.quote(instruction)} "
                 "2>&1 | stdbuf -oL tee /logs/agent/lyzbot.txt"
             ),
             cwd=cwd,

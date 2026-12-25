@@ -159,6 +159,19 @@ pub fn session_command(
             Ok((p, c)) => format!("本会话 token 用量: prompt={p} completion={c} 合计={}", p + c),
             Err(e) => format!("查询失败: {e}"),
         }),
+        "/ctxreset" | "/预算重置" => {
+            let p = crate::ctxplan::default_path();
+            let a = crate::ctxplan::load(&p);
+            if crate::ctxplan::reset(&p) {
+                Some(format!(
+                    "✅ 已重置上下文预算自适应（原 auto ×{:.2}，{}）；现在回到默认推导。",
+                    a.mult,
+                    if a.reason.is_empty() { "无原因记录" } else { &a.reason }
+                ))
+            } else {
+                Some("上下文预算自适应已处于默认状态（无 ctx_auto.json）。".to_string())
+            }
+        }
         "/status" => {
             let model = crate::model::effective_model(&cfg.model);
             let n = store.count_messages(session).unwrap_or(0);
@@ -370,6 +383,7 @@ fn help_text() -> String {
         "/stop — 中断正在执行的任务（也认 停/停止）",
         "/restart — 重启 lyzbot 服务（也认 /重启）",
         "/compress — 立即压缩历史为摘要",
+        "/ctxreset — 重置上下文预算自适应（回到按模型窗口推导的默认预算）",
         "/model [供应商名|模型名|reset] — 查看/切换模型或供应商（无参数列出可用供应商）",
         "/usage — 本会话 token 用量",
         "/status — 会话状态（模型/消息数/摘要）",
@@ -582,6 +596,8 @@ mod tests {
             context_budget: None,
             context_tokens: None,
             context_window: None,
+            context_cap_tokens: None,
+            context_auto: None,
             keep_recent: None,
             memory_budget: None,
             user_budget: None,

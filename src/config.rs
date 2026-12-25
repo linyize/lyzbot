@@ -24,9 +24,15 @@ pub struct Config {
     /// 上下文 token 预算（精确口径：字符估算 与 上一次 API 的 prompt_tokens 取大者）；设了则优先于 context_budget
     #[serde(default)]
     pub context_tokens: Option<usize>,
-    /// 模型的上下文窗口大小（token）；未设 context_tokens 时，压缩阈值 = context_window 的 60%
+    /// 模型的上下文窗口大小（token）；未设 context_tokens 时，预算 = 窗口/2（见 src/ctxplan.rs）
     #[serde(default)]
     pub context_window: Option<usize>,
+    /// 窗口推导预算时的 token 封顶（默认 96000；auto 上调最多到 1.5 倍）
+    #[serde(default)]
+    pub context_cap_tokens: Option<usize>,
+    /// 运行时预算自适应（默认 true）：重复读取/压缩过多→×1.5，连续 5 轮无信号→×0.85；状态在 <data_dir>/ctx_auto.json
+    #[serde(default)]
+    pub context_auto: Option<bool>,
     /// 压缩时保留最近多少条不压
     #[serde(default)]
     pub keep_recent: Option<usize>,

@@ -10,6 +10,7 @@ mod channel;
 mod compact;
 mod config;
 mod cron;
+mod ctxplan;
 mod dashboard;
 mod link;
 mod exec;
@@ -1225,6 +1226,39 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             "默认"
                         };
                         println!("模型档位: {tier}（{why}）");
+                        // 上下文预算（统一口径见 src/ctxplan.rs）与自适应状态
+                        let cw = if c.context_window.is_some() {
+                            c.context_window
+                        } else {
+                            crate::model::probe_cached(&eff).await.context_window
+                        };
+                        let auto_on = c.context_auto.unwrap_or(true);
+                        let auto = if auto_on {
+                            crate::ctxplan::load(&crate::ctxplan::default_path())
+                        } else {
+                            crate::ctxplan::Auto::default()
+                        };
+                        let p = crate::ctxplan::plan(
+                            c.context_tokens,
+                            c.context_budget,
+                            cw,
+                            c.context_cap_tokens,
+                            tier == "weak",
+                            if auto_on { auto.mult } else { 1.0 },
+                        );
+                        let auto_txt = if !auto_on {
+                            "关闭".to_string()
+                        } else if (auto.mult - 1.0).abs() < 1e-9 {
+                            "×1.00（默认）".to_string()
+                        } else if auto.reason.is_empty() {
+                            format!("×{:.2}", auto.mult)
+                        } else {
+                            format!("×{:.2}（{}）", auto.mult, auto.reason)
+                        };
+                        println!(
+                            "上下文预算: {} tokens（{}；soft {} / hard {}；auto {}）",
+                            p.budget_tokens, p.source, p.soft_tokens, p.hard_tokens, auto_txt
+                        );
                     }
                 }
                 Err(e) => println!("配置: ❌ {e:#}"),
@@ -3907,6 +3941,8 @@ mod tests {
             context_budget: None,
             context_tokens: None,
             context_window: None,
+            context_cap_tokens: None,
+            context_auto: None,
             keep_recent: Some(12),
             memory_budget: None,
             user_budget: None,

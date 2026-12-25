@@ -563,6 +563,10 @@ impl<'a> Agent<'a> {
         let max_ev_retries: u32 = if weak { 1 } else { 2 };
         // 本轮 skill_view 加载过的技能（完成声明证据校验时取它们的 Verification 段）
         let mut used_skills: Vec<String> = Vec::new();
+        // 上下文预算自适应（ctxplan.rs）：本轮压缩事件计数 / 是否已上调 / 是否已做超限压缩重试
+        let mut trim_events: u32 = 0;
+        let mut ctx_bumped = false;
+        let mut ctx_shrink_retried = false;
 
         for _step in 0..max_steps {
             crate::progress::update(session, pg_turn, (_step + 1) as u32, &last_tool_summary);
@@ -590,7 +594,7 @@ impl<'a> Agent<'a> {
                     &format!("{txt}\n\n（以上是后台子代理的完成结果，请整合后回复用户）"),
                 ));
             }
-            // 上下文保护（学 Codex compact_retained_tool_outputs）：总字符超预算时，
+            // 上下文保护（统一预算，见 src/ctxplan.rs）：总字符超 soft 水位（预算 60%）时，
             // 把较早的工具输出压成开头 400 字 + 说明；最近 retain 个（默认 3）保留原文
             {
                 let total_chars: usize = msgs
@@ -601,24 +605,39 @@ impl<'a> Agent<'a> {
                         None => 0,
                     })
                     .sum();
-                let budget_chars = match self.cfg.context_tokens {
-                    Some(t) => t * 3, // token 预算 → 粗略字符预算
-                    None => self.cfg.context_budget.unwrap_or(24_000),
-                };
-                if total_chars > budget_chars {
+                let plan = self.context_plan(session, weak).await;
+                if total_chars > plan.soft_chars {
                     let n = trim_old_tool_outputs(
                         &mut msgs,
                         self.cfg.retain_tool_outputs.unwrap_or(3),
                         400,
                     );
                     if n > 0 {
+                        trim_events += 1;
                         tracing::info!(
-                            "较早工具输出已压缩 {n} 条（总字符 {total_chars} > 预算 {budget_chars}）"
+                            "较早工具输出已压缩 {n} 条（总字符 {total_chars} > 预算 {} = 预算 {} tokens 的 60%）",
+                            plan.soft_chars, plan.budget_tokens
                         );
                     }
                 }
             }
-            let reply = model::chat_stream(&self.cfg.model, &msgs, schemas.clone()).await?;
+            // API 上下文超限（400）兜底：先把全部旧工具输出压到最小、记自适应收缩信号，再重试一次
+            let reply = match model::chat_stream(&self.cfg.model, &msgs, schemas.clone()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let es = format!("{e:#}");
+                    if crate::ctxplan::is_context_overflow(&es) && !ctx_shrink_retried {
+                        ctx_shrink_retried = true;
+                        trim_old_tool_outputs(&mut msgs, 0, 200);
+                        if let Some(p) = self.ctx_auto_path(session) {
+                            let a = crate::ctxplan::shrink(&p, "API 返回上下文超限，自动收缩预算");
+                            tracing::warn!(%session, mult = a.mult, "上下文超限：压缩工具输出并收缩自适应预算，重试");
+                        }
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+            };
             if let Some((pt, ct)) = reply.usage {
                 let _ = self.store.add_usage(session, pt, ct);
                 let _ = self.store.set_prompt_tokens(session, pt as usize);
@@ -770,6 +789,13 @@ impl<'a> Agent<'a> {
                 };
                 let tool = reply.tool_calls[i].name.clone();
                 tracing::warn!(%session, tool = %tool, n, "工具重复调用达到上限，拦截并结束本轮");
+                if trim_events > 0 && !ctx_bumped {
+                    if let Some(p) = self.ctx_auto_path(session) {
+                        let a = crate::ctxplan::bump(&p, "重复调用且本轮压缩过工具输出");
+                        ctx_bumped = true;
+                        tracing::info!(%session, mult = a.mult, "上下文预算自适应上调（重复调用+压缩过）");
+                    }
+                }
                 final_text = format!(
                     "⚠️ 已停止本轮：模型连续 {n} 次用相同或几乎相同的参数调用 {tool}，没有取得进展（tool_repeat_limit）。发新消息可继续。"
                 );
@@ -2150,6 +2176,13 @@ impl<'a> Agent<'a> {
         // 工具循环跑满上限仍无最终文本（模型一直发 tool_calls 未收尾）→ 学 Hermes：先请模型做一次总结（不带工具，杜绝继续调工具）
         if final_text.trim().is_empty() {
             tracing::warn!(%session, "工具循环因步数/时间预算耗尽仍无最终文本，请求模型总结收尾 (max_steps={max_steps})");
+            if !ctx_bumped {
+                if let Some(p) = self.ctx_auto_path(session) {
+                    let a = crate::ctxplan::bump(&p, "步数/时间预算耗尽收尾（预算可能偏紧）");
+                    ctx_bumped = true;
+                    tracing::info!(%session, mult = a.mult, "上下文预算自适应上调（预算耗尽）");
+                }
+            }
             msgs.push(Message::text(
                 "user",
                 "（系统提示：本轮的工具调用/时间预算已用尽。请不要再调用工具，直接基于已有信息总结已完成的工作、结果与未完成项，给出最终答复。）",
@@ -2200,6 +2233,12 @@ impl<'a> Agent<'a> {
             final_text = "（本轮没有生成回复——可能刚才被重启或中断了，请重发一次。）".to_string();
         }
         self.store.add_message(session, "assistant", &final_text)?;
+        // 上下文预算自适应回落：本轮回调正常（没触发压缩/重复/预算耗尽）→ 连续无信号计数，5 轮后 ×0.85
+        if !ctx_bumped && trim_events == 0 {
+            if let Some(p) = self.ctx_auto_path(session) {
+                let _ = crate::ctxplan::decay(&p);
+            }
+        }
         // ── 后台记忆机制（学 Claude Code extractMemories / autoDream；只在通道会话，不阻塞回复）──
         if is_channel_session(session) {
             // 回合结束抽记忆：本轮发生过工具调用才做
@@ -2244,20 +2283,12 @@ impl<'a> Agent<'a> {
         })
     }
 
-    /// 历史超过预算时，把较旧的一段压缩成摘要（保留最近 keep_recent 条原样）。
-    /// force=true 直接压缩（/compress 命令）；返回 Some(信息) 表示执行了压缩
-    pub async fn maybe_compact(&self, session: &str, force: bool) -> Result<Option<String>> {
-        let budget = self.cfg.context_budget.unwrap_or(24_000); // 按字符估算（未设 token 口径时用）
-        let keep = self.cfg.keep_recent.unwrap_or(12);
-        let upto = self.store.summary_upto(session)?;
-        let hist = self.store.history_since(session, upto, 500)?;
-        let total: usize = hist.iter().map(|(_, _, c)| c.chars().count()).sum();
-        // 显式预算（context_tokens / context_window / context_budget 任一）永远优先；
-        // 都没配时才用探测到的窗口（llama-server /props、vLLM max_model_len、OpenRouter
-        // context_length、Ollama /api/show；带缓存，探测不到=不动）
+    /// 当前上下文预算（统一口径，见 src/ctxplan.rs）：窗口来自显式配置或端点探测；
+    /// auto 倍数来自 <data_dir>/ctx_auto.json（test: 会话不读、不探测）。
+    pub(crate) async fn context_plan(&self, session: &str, weak: bool) -> crate::ctxplan::Plan {
         let explicit_ctx = self.cfg.context_tokens.is_some()
-            || self.cfg.context_window.is_some()
-            || self.cfg.context_budget.is_some();
+            || self.cfg.context_budget.is_some()
+            || self.cfg.context_window.is_some();
         let cw = match self.cfg.context_window {
             Some(w) => Some(w),
             // 测试会话（"test:" 前缀，沿用 audit.rs 约定）不探测：避免测试端口写进真实 model_probe.json
@@ -2267,26 +2298,43 @@ impl<'a> Agent<'a> {
                 crate::model::probe_cached(&eff).await.context_window
             }
         };
-        // token 口径（配置了 context_tokens 或 context_window/探测窗口 时）：字符估算 与 上次 API 的 prompt_tokens 取大者
-        let mut tok_budget = self
-            .cfg
-            .context_tokens
-            .or_else(|| cw.map(|w| w * 3 / 5));
-        // weak 档默认把 token 预算压到 12k（小模型慢；仅当显式预算全没配时生效，用户配置永远优先）
-        if !explicit_ctx {
-            let eff = crate::model::resolve_model_cfg(&self.cfg.model);
-            if resolve_tier(&eff).await == "weak" {
-                tok_budget = Some(tok_budget.unwrap_or(usize::MAX).min(WEAK_TOK_BUDGET));
-            }
-        }
-        let over = match tok_budget {
-            Some(tb) => {
-                let est: usize = hist.iter().map(|(_, _, c)| est_tokens(c)).sum();
-                let last = self.store.prompt_tokens(session).unwrap_or(0);
-                est.max(last) > tb
-            }
-            None => total > budget,
+        let mult = if self.cfg.context_auto.unwrap_or(true) && !session.starts_with("test:") {
+            crate::ctxplan::load(&crate::ctxplan::default_path()).mult
+        } else {
+            1.0
         };
+        crate::ctxplan::plan(
+            self.cfg.context_tokens,
+            self.cfg.context_budget,
+            cw,
+            self.cfg.context_cap_tokens,
+            weak,
+            mult,
+        )
+    }
+
+    /// ctx_auto.json 路径（test: 会话返回 None → 不做自适应写盘）
+    fn ctx_auto_path(&self, session: &str) -> Option<std::path::PathBuf> {
+        if session.starts_with("test:") || !self.cfg.context_auto.unwrap_or(true) {
+            None
+        } else {
+            Some(crate::ctxplan::default_path())
+        }
+    }
+
+    /// 历史超过 hard 水位（预算 85%）时，把较旧的一段压缩成摘要（保留最近 keep_recent 条原样）。
+    /// force=true 直接压缩（/compress 命令）；返回 Some(信息) 表示执行了压缩
+    pub async fn maybe_compact(&self, session: &str, force: bool) -> Result<Option<String>> {
+        let keep = self.cfg.keep_recent.unwrap_or(12);
+        let upto = self.store.summary_upto(session)?;
+        let hist = self.store.history_since(session, upto, 500)?;
+        // 统一预算口径（src/ctxplan.rs）：token 估算 与 上次 API 的 prompt_tokens 取大者 > hard 水位才压
+        let eff = crate::model::resolve_model_cfg(&self.cfg.model);
+        let weak = resolve_tier(&eff).await == "weak";
+        let plan = self.context_plan(session, weak).await;
+        let est: usize = hist.iter().map(|(_, _, c)| est_tokens(c)).sum();
+        let last = self.store.prompt_tokens(session).unwrap_or(0);
+        let over = est.max(last) > plan.hard_tokens;
         if !force && (!over || hist.len() <= keep) {
             return Ok(None);
         }
@@ -2335,7 +2383,7 @@ impl<'a> Agent<'a> {
                 "transcript": &transcript,
                 "prev_summary": prev_summary.clone().unwrap_or_default(),
                 "hook_extra": &extra,
-                "budget": budget,
+                "budget": plan.budget_chars,
                 "keep_recent": keep,
                 "upto": new_upto,
             });
@@ -4632,6 +4680,8 @@ mod tests {
             context_budget: None,
             context_tokens: None,
             context_window: None,
+            context_cap_tokens: None,
+            context_auto: None,
             keep_recent: None,
             memory_budget: None,
             user_budget: None,

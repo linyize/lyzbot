@@ -2,6 +2,17 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Changed
+- **上下文预算统一口径 + 运行时自适应（`src/ctxplan.rs`）**：
+  - 之前 `trim_old_tool_outputs` 用写死的 24000 字符默认（≈6k tokens，占 1M 窗口不足 1%），`maybe_compact` 用探测窗口的 60% —— 两个口径不一致：每步都在压缩旧工具输出（模型读完就忘→重读；2026-12-25 一轮 58 次 terminal 调用、19 次 sed 分片读同一文件、40 步预算耗尽），摘要却永远不触发
+  - 现在两处都用 `ctxplan::plan()` 推导：`budget = min(窗口/2, context_cap_tokens 默认 96000)`（显式 `context_tokens`/`context_budget` 永远优先；weak 档封顶 12k）；**soft = 60%** 裁较早工具输出（可逆），**hard = 85%** 摘要压缩（有损）；单测 155→161
+  - 运行时自适应 `<data_dir>/ctx_auto.json`（`context_auto`，默认开）：重复调用且本轮压缩过 / 压缩事件过多 / 步数·时间预算耗尽收尾 → ×1.5 上调；连续 5 轮无信号 → ×0.85 回落；API 返回上下文超限（400）→ 压缩工具输出+×0.7 收缩+重试一次（新兜底）
+  - `lyzbot status` 增加「上下文预算: N tokens（来源；soft/hard；auto ×m（原因））」；新增 `/ctxreset`（也认 `/预算重置`）清零自适应状态；e2e `tests/verify_token_budget.sh` 文案对齐新语义
+- 新增配置项：`context_cap_tokens`（窗口推导预算的 token 封顶，默认 96000）、`context_auto`（自适应默认开）
+- Terminal-Bench 适配器：`lyzbot chat -- <instruction>`（题面以 `-` 开头时 clap 会当选项导致 exit 2，pytorch-model-recovery 因此 0 分）
+
 ## [0.5.1] - 2026-12-25
 
 ### Added

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
-# 验证 token 口径的压缩预算：context_tokens 触发压缩 / 优先级高于 context_budget / context_window 60%
+# 验证 token 口径的压缩预算：context_tokens 触发压缩 / 优先级高于 context_budget / context_window 推导（窗口/2，hard=85%）
 set -u
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -44,7 +44,7 @@ kill $MPID; MPID=
 S=$(summ)
 [ -z "$S" ] && echo "✅ context_tokens 优先于 context_budget（未触发压缩）" || echo "❌ 优先级错误: [$S]"
 
-# 3) context_window=25 → 阈值 25*60%=15 token：长消息触发压缩
+# 3) context_window=25 → 预算=12 token，hard 水位=10：长消息触发压缩
 rm -f $T/.lyzbot/lyzbot.db $T/.lyzbot/lyzbot.db-wal $T/.lyzbot/lyzbot.db-shm
 printf '[{"text":"回复一"},{"text":"摘要：窗口口径触发"},{"text":"回复二"}]' > $T/s3.json
 run_with $T/s3.json "context_window = 25
@@ -53,4 +53,4 @@ $B chat "$(msg 10)" >/dev/null 2>&1
 $B chat "$(msg 10)" >/dev/null 2>&1
 kill $MPID; MPID=
 S=$(summ)
-echo "$S" | grep -q "摘要：窗口口径触发" && echo "✅ context_window 60% 触发压缩" || echo "❌ 窗口口径未触发: [$S]"
+echo "$S" | grep -q "摘要：窗口口径触发" && echo "✅ context_window 推导预算触发压缩" || echo "❌ 窗口口径未触发: [$S]"
