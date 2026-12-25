@@ -13,6 +13,10 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
+import time
+import urllib.request
+from pathlib import Path
 from typing import override
 
 from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
@@ -72,15 +76,40 @@ class LyzbotAgent(BaseInstalledAgent):
         parts = stdout.strip().split()
         return parts[1] if len(parts) >= 2 else stdout.strip()
 
+    @staticmethod
+    def _local_tarball() -> Path:
+        """host 侧下载 release tarball（带缓存+重试）；安装时 upload 进容器，避免容器内 curl GitHub 超时。"""
+        cache_dir = Path(
+            os.environ.get("LYZBOT_TARBALL_CACHE", Path.home() / ".cache" / "lyzbot-tb2")
+        )
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tgz = cache_dir / f"lyzbot-linux-x64-{LYZBOT_VERSION}.tar.gz"
+        if tgz.exists() and tgz.stat().st_size > 1_000_000:
+            return tgz
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                print(f"[lyzbot] 下载 {TARBALL_URL} (attempt {attempt + 1})", flush=True)
+                tmp = tgz.with_suffix(".part")
+                with urllib.request.urlopen(TARBALL_URL, timeout=60) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                tmp.replace(tgz)
+                return tgz
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                time.sleep(2 + 3 * attempt)
+        raise RuntimeError(f"下载 {TARBALL_URL} 失败: {last_err}")
+
     @override
     async def install(self, environment: BaseEnvironment) -> None:
-        await self.ensure_system_dependencies(environment, ("curl", "tar", "python3"))
+        await self.ensure_system_dependencies(environment, ("tar", "python3"))
+        tgz = self._local_tarball()
+        await environment.upload_file(source_path=tgz, target_path="/tmp/lyzbot.tgz")
         await self.exec_as_root(
             environment,
             command=(
                 "set -euo pipefail; "
                 f"rm -rf {DIST_DIR}; mkdir -p /opt && "
-                f"curl -fsSL {shlex.quote(TARBALL_URL)} -o /tmp/lyzbot.tgz && "
                 "tar xzf /tmp/lyzbot.tgz -C /opt && rm -f /tmp/lyzbot.tgz && "
                 f"chmod +x {LYZBOT_BIN} && ln -sf {LYZBOT_BIN} /usr/local/bin/lyzbot && "
                 f"{LYZBOT_BIN} --version"

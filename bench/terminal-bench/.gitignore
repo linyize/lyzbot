@@ -1,0 +1,6 @@
+# 运行产物（含 trial config 里的 API key，禁止入库）
+tb2-*/
+tb2-smoke*/
+full-run.log
+full-retry.log
+__pycache__/

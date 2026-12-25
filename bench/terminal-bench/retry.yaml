@@ -1,0 +1,12 @@
+schema_version: 1
+job_name: tb2-lyzbot-retry
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/tb2-lyzbot-results
+n_concurrent_trials: 4
+agent_setup_timeout_multiplier: 2.0
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+    task_names: ["build-pov-ray", "custom-memory-heap-crash", "db-wal-recovery", "distribution-search", "dna-assembly", "git-multibranch", "gpt2-codegolf", "hf-model-inference", "kv-store-grpc", "large-scale-text-editing", "largest-eigenval", "llm-inference-batching-scheduler", "merge-diff-arc-agi-task", "model-extraction-relu-logits", "mteb-leaderboard", "mteb-retrieve", "multi-source-data-merger", "openssl-selfsigned-cert", "overfull-hbox", "password-recovery", "path-tracing", "path-tracing-reverse", "polyglot-c-py", "polyglot-rust-c", "portfolio-optimization", "protein-assembly", "pypi-server", "pytorch-model-cli", "pytorch-model-recovery", "qemu-alpine-ssh", "qemu-startup", "query-optimize", "raman-fitting", "regex-chess", "regex-log", "reshard-c4-data", "sparql-university", "sqlite-db-truncate", "torch-tensor-parallelism", "tune-mjcf", "video-processing", "vulnerable-secret", "write-compressor"]
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash
