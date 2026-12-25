@@ -79,6 +79,14 @@ class LyzbotAgent(BaseInstalledAgent):
     @staticmethod
     def _local_tarball() -> Path:
         """host 侧下载 release tarball（带缓存+重试）；安装时 upload 进容器，避免容器内 curl GitHub 超时。"""
+        # 本地构建的二进制直传（未发版时的回归/验证）：LYZBOT_LOCAL_TGZ=/path/lyzbot-*.tar.gz
+        local = os.environ.get("LYZBOT_LOCAL_TGZ")
+        if local:
+            p = Path(local)
+            if not p.exists() or p.stat().st_size < 1_000_000:
+                raise RuntimeError(f"LYZBOT_LOCAL_TGZ 不存在或太小: {local}")
+            print(f"[lyzbot] 使用本地 tarball {p}", flush=True)
+            return p
         cache_dir = Path(
             os.environ.get("LYZBOT_TARBALL_CACHE", Path.home() / ".cache" / "lyzbot-tb2")
         )
@@ -146,7 +154,7 @@ class LyzbotAgent(BaseInstalledAgent):
         cfg = (
             'sandbox = "danger-full-access"\n'
             "max_steps = 200\n"
-            "turn_max_seconds = 1800\n\n"
+            "turn_max_seconds = 3600\n\n"
             "[model]\n"
             f'api_base = "{base}"\n'
             f'api_key = "{key}"\n'
