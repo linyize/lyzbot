@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
 ### Changed
 - **微信通道提示改为支持 markdown**（用户 2026-12-26 实测微信可渲染 markdown）：`agents.rs` 通道格式提示从「仅 QQ/企微 markdown、微信纯文本」改为 QQ 与微信都提示支持 markdown/emoji/表格（仅本机 CLI 保留纯文本约束）
 - **输出风格对齐 Hermes + 出站整形**：`default_base` 风格段扩写（一句能答就一句 / 完成报告三要素「改了什么·验证了什么·还剩什么」且不重放过程 / 不复述需求与自述 / 不播报工具调用 / 平实陈述少形容词·不确定直说·用户说错直接指 / 深度按需）；新增规则 18「别停在意图或计划」、19「失败直说并换路」、20「绝不编造输出」；`channel::shape_outbound()` 出站统一 trim + 丢弃整条静默叙述（`*(silent)*`/🔇/孤立 `.`/NO_REPLY 等，对照 Hermes delivery.py），三通道 send/respond/send_proactive 全部接入；+1 单测
@@ -16,6 +18,7 @@
 - 新增配置项：`context_cap_tokens`（窗口推导预算的 token 封顶，默认 96000）、`context_auto`（自适应默认开）
 - 审批卡片正文可读化：`approval_brief()` 从参数 JSON 提炼关键字段——terminal/ssh_exec 以真实换行显示命令（不再显示转义 JSON，超长按首尾保留：开头是意图、结尾是危险动作），写文件只显示路径+内容大小；`hooks/approve/rules.py` 的 ask 理由附「命中行」（哪一行触发的规则）。单测 161→162
 - Terminal-Bench 适配器：`lyzbot chat -- <instruction>`（题面以 `-` 开头时 clap 会当选项导致 exit 2，pytorch-model-recovery 因此 0 分）
+- Terminal-Bench 适配器：支持 `LYZBOT_LOCAL_TGZ` 本地二进制直传（交叉编到旧 glibc 后可直接喂 TB 容器）；`turn_max_seconds` 1800→3600（zero2/zero3 重跑所用）
 
 ## [0.5.1] - 2026-12-25
 
@@ -271,7 +274,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/linyize/lyzbot/compare/v0.5.1...v0.5.2
 [0.5.0]: https://github.com/linyize/lyzbot/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/linyize/lyzbot/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/linyize/lyzbot/compare/v0.3.0...v0.4.0
