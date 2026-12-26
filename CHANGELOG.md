@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+- **AGENTS.md 层级链升级**（学 Hermes `build_context_files_prompt`）：链条 = 最近的 git root → cwd（无 git root 只取 cwd，不再向上捡父目录文件）；每级 `AGENTS.override.md` → `AGENTS.md` → `agents.md` 取第一个非空；内容相同去重；单文件超 1500 字改为头 70% + 尾 20% + 中间截断标记（列出被省略的 markdown 章节名 + 原路径供 read_file 读全）；新增注入扫描（ignore/disregard/forget previous instructions、reveal/print your system prompt 等特征 → 整份 [BLOCKED] 不加载，正常提 "system prompt" 名词的技术文不误伤）；+3 单测
+- **技能索引加点：强制先扫技能**（学 Hermes `## Skills` 语气）：规则 5 与 `[可用技能]` 段头改为「回复前先扫一遍：只要有技能与任务相关（哪怕部分相关）必须先 skill_view 读全文再动手，宁可多读也别漏步骤/坑」；单测 167→170
+
 ## [0.5.2] - 2026-12-26
 
 ### Changed
