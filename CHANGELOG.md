@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-26
+
+### Added
+- **「交卷前复述验收标准并实际验证」prompt 规则（规则 22→23 条）**：任务有明确验收标准（产出的文件/格式/指标/测试）时，交卷前逐条复述并实际验证（跑测试/校验脚本/读回产物），没验证过不得声称完成——针对 TB2 A/B 归因出的「以为做对了其实理解偏了」型失败（polyglot-rust-c）
+- **Terminal-Bench 失败归因分析 `bench/terminal-bench/analyze.py`**：bucket PASS/TIMEOUT/VERIFIER_FAIL/AGENT_ERR/INFRA + 信号（term 调用数/上下文压缩次数/证据打回/时间预算命中/API 重试/校验器失败测试名），`--compare` 逐题升降
+- **固定 25 题 A/B 工具链**：`bench/terminal-bench/ab.sh <tag>`（跑完自动对比基线 `tb2-lyzbot-round4`，mean 0.720=18/25）、`run_ab.sh <tag>`（systemd-run 后台，独立 cgroup）、`AB.md`（基线+历史）
+- **`scripts/build-glibc231-tarball.sh`**：debian:bullseye(glibc 2.31) 容器里编当前 HEAD 并打成 TB2 适配器可喂的本地 tarball（`LYZBOT_LOCAL_TGZ`）
+
 ## [0.5.3] - 2026-12-26
 
 ### Changed
@@ -290,7 +298,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/linyize/lyzbot/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/linyize/lyzbot/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/linyize/lyzbot/compare/v0.5.1...v0.5.2
 [0.5.0]: https://github.com/linyize/lyzbot/compare/v0.4.1...v0.5.0
