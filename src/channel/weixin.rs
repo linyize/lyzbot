@@ -18,6 +18,7 @@ use base64::Engine as _;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use crate::channel::chunk_markdown;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -761,7 +762,7 @@ impl WeixinClient {
     pub async fn respond(&self, target: &Target, context_token: &str, content: &str) -> Result<()> {
         let to = target.user();
         self.typing_end(to).await;
-        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
+        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
             let ctx = if !context_token.is_empty() {
                 context_token.to_string()
             } else {
@@ -1194,24 +1195,6 @@ fn default_ext(data: &[u8], kind: &str) -> &'static str {
     }
 }
 
-fn chunk_str(s: &str, n: usize) -> Vec<String> {
-    if s.chars().count() <= n {
-        return vec![s.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for c in s.chars() {
-        if cur.chars().count() >= n {
-            out.push(std::mem::take(&mut cur));
-        }
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,10 +1248,17 @@ mod tests {
     #[test]
     fn chunks_long_text() {
         let s: String = "字".repeat(4000);
-        let parts = chunk_str(&s, 1800);
-        assert_eq!(parts.len(), 3);
+        let parts = chunk_markdown(&s, 1800);
+        assert!(parts.len() >= 3, "{}", parts.len());
         assert!(parts.iter().all(|p| p.chars().count() <= 1800));
-        assert_eq!(parts.concat(), s);
+        // 去掉 (i/n) 序号后拼回应等于原文
+        let n = parts.len();
+        let re: String = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p.strip_suffix(&format!(" ({}/{})", i + 1, n)).unwrap().to_string())
+            .collect();
+        assert_eq!(re, s);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use base64::Engine as _;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use crate::channel::chunk_markdown;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -533,7 +534,7 @@ impl WecomClient {
         let chat_key = self.chat_key_for_req(req_id).await;
         // 若发过「正在处理」占位，首片复用其 stream id（finish=true 直接把占位气泡替换成正文）
         let ph = self.placeholder.lock().await.remove(req_id);
-        for (i, chunk) in chunk_str(content, self.cfg.chunk_chars_val()).into_iter().enumerate() {
+        for (i, chunk) in chunk_markdown(content, self.cfg.chunk_chars_val()).into_iter().enumerate() {
             self.rate_gate(&chat_key).await;
             let sid = ph
                 .clone()
@@ -642,7 +643,7 @@ impl WecomClient {
             Target::Single(u) => (u.clone(), 1),
             Target::Group(c) => (c.clone(), 2),
         };
-        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
+        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
             self.rate_gate(&chatid).await;
             let r = self
                 .call(
@@ -1050,24 +1051,6 @@ fn sniff_ext(data: &[u8]) -> &'static str {
     } else {
         "bin"
     }
-}
-
-fn chunk_str(s: &str, n: usize) -> Vec<String> {
-    if s.chars().count() <= n {
-        return vec![s.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for c in s.chars() {
-        if cur.chars().count() >= n {
-            out.push(std::mem::take(&mut cur));
-        }
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 /// 截断到 n 字符，超长时末位换 "…"
