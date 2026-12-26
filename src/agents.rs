@@ -684,7 +684,7 @@ impl<'a> Agent<'a> {
                         msgs.push(Message::assistant_raw(&reply.message));
                         msgs.push(Message::text(
                             "user", &ctrl_note(&format!(
-                                "（系统提示：你的完成声明证据校验未通过——{}。请修正后重新给出最终答复：<evidence> 块里每条「需求：… | 证据：…」的证据必须真实成立（file:路径 文件存在 / tool:工具名 本轮该工具成功过 / \"片段\" 出自本轮工具输出）；确实没做到就如实说没做到。{}）",
+                                "（系统提示：你的完成声明证据校验未通过——{}。请修正后重新给出最终答复：<evidence> 块里每条「需求：… | 证据：…」的证据必须真实成立（file:路径 文件存在 / tool:工具名 本轮该工具成功过 / \"片段\" 出自本轮工具输出）；确实没做到就如实说没做到。\n格式示例（照抄结构，换成真实内容）：\n<evidence>\n- 需求：生成 7 个样本的 Y CSV | 证据：tool:terminal\n- 需求：上传到站点 | 证据：file:/home/lyz/sra/projects/X/csv/A458.csv\n</evidence>{}）",
                                 o.errors.join("；"), skill_hint
                             ))));
                         continue;
@@ -701,7 +701,7 @@ impl<'a> Agent<'a> {
                         msgs.push(Message::assistant_raw(&reply.message));
                         msgs.push(Message::text(
                             "user", &ctrl_note(&format!(
-                                "（系统提示：本轮你调用过工具并声称完成，但缺少证据清单。请在最终答复末尾附 <evidence> 块：每行「- 需求：… | 证据：…」，证据用 file:绝对路径 / tool:工具名 / \"本轮工具输出里的原文片段\"；确实没做到就如实说没做到。{}）",
+                                "（系统提示：本轮你调用过工具并声称完成，但缺少证据清单。请在最终答复末尾附 <evidence> 块：每行「- 需求：… | 证据：…」，证据用 file:绝对路径 / tool:工具名 / \"本轮工具输出里的原文片段\"；确实没做到就如实说没做到。\n格式示例（照抄结构，换成真实内容）：\n<evidence>\n- 需求：生成 7 个样本的 Y CSV | 证据：tool:terminal\n- 需求：上传到站点 | 证据：file:/home/lyz/sra/projects/X/csv/A458.csv\n</evidence>{}）",
                                 skill_hint
                             ))));
                         continue;

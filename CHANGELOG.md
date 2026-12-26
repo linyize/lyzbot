@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Changed
+- **工具调用超时按参数放宽**：`tools.rs effective_timeout()` —— 工具参数显式 `timeout` 秒（terminal 语义 ≤600s）大于默认 300s 时，harness 放宽到 args.timeout + 15s 宽限（此前 300s 硬杀盖住了 terminal.json 声明的 600s 上限，`timeout:600` 的 admix 脚本 300s 被杀白跑）；`LYZBOT_TOOL_TIMEOUT_SECS` 显式设置（测试）时不放宽；+1 单测
+- **sleep 护栏扩到循环内轮询**：`loop_sleep_polling_secs()` —— 命令含 for/while/until 循环时，循环内 `sleep N`（N≥2 直接拦；N≥1 且命令带 break/pgrep/ps 等待条件也拦）一并打回，纯限速循环（无等待条件、sleep<2）照旧放行；+1 单测（实测一晚 16 次 `for i in $(seq …); do sleep …; done` 干等）
+- **证据打回提示附格式示例**：`agents.rs` 两处打回（校验未通过 / 缺证据清单）各加一段 `<evidence>` 正例行（照抄结构换真实内容），治「把证据写成自然语言描述被反复打回」
+
 ## [0.5.4] - 2026-12-26
 
 ### Added

@@ -243,7 +243,7 @@ impl ToolRegistry {
             }
             Ok(())
         };
-        match tokio::time::timeout(self.timeout, fut).await {
+        match tokio::time::timeout(effective_timeout(self.timeout, &args), fut).await {
             Ok(r) => {
                 let _ = child.kill().await;
                 pg.disarm(); // 正常结束：不动进程组
@@ -269,6 +269,20 @@ fn tool_timeout() -> Duration {
         .filter(|n| *n > 0)
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(300))
+}
+
+/// 本次调用的有效超时：工具参数显式给了 `timeout` 秒（terminal 语义，上限 600s）且大于默认值时，
+/// 放宽到 args.timeout + 15s 宽限（工具自己到点会先返回「超时 Ns」结果，harness 只兜底强杀）。
+/// LYZBOT_TOOL_TIMEOUT_SECS 显式设置（测试用）时不放宽，保持可控。
+fn effective_timeout(base: Duration, args: &Value) -> Duration {
+    if std::env::var("LYZBOT_TOOL_TIMEOUT_SECS").is_ok() {
+        return base;
+    }
+    let arg = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
+    if arg == 0 {
+        return base;
+    }
+    base.max(Duration::from_secs(arg.min(600) + 15))
 }
 
 /// 进程组清理守卫：Drop 时（任务被 abort、提前返回、超时）对 -pgid 发 SIGKILL
@@ -303,6 +317,14 @@ pub fn sleep_guard(command: &str, background: bool) -> Option<String> {
     if background {
         return None;
     }
+    // 循环内 sleep 等待（for/while/until + sleep）→ 拦
+    if let Some(secs) = loop_sleep_polling_secs(command) {
+        return Some(format!(
+            "已拦下（循环内 sleep 轮询）: 命令用循环 + `sleep {secs}` 在工具里干等。\
+跑长任务请改用: (1) terminal background=true 后台跑（完成会自动推送通知）；(2) systemd-run --unit=… 长任务（有 watcher）；(3) 定时汇报用 cron_manage；\
+限速循环里的 sleep 须 <1 秒，且别在带 break/pgrep/ps 的等待循环里 sleep。"
+        ));
+    }
     let first = top_level_first_segment(command).trim();
     let mut first = first;
     // 剥离前导 VAR=val 赋值（FOO=1 sleep 5 也算轮询）
@@ -329,11 +351,64 @@ pub fn sleep_guard(command: &str, background: bool) -> Option<String> {
     if secs < 2.0 {
         return None; // <2s 的短 sleep 视为限速，放行
     }
-    Some(format!(
+    Some(polling_block_msg(secs))
+}
+
+/// 循环内 sleep 等待（`for i in $(seq 1 20); do sleep 1; … break; done` 这类干等）也拦：
+/// 命令含 for/while/until 循环，且循环里出现 sleep N —— N>=2 直接拦；
+/// N>=1 时若命令还带 break / pgrep / ps（等待条件轮询）也拦；<1s 或无等待条件的限速循环放行。
+fn loop_sleep_polling_secs(command: &str) -> Option<f64> {
+    let has_loop = ["for ", "while ", "until "].iter().any(|k| command.contains(k));
+    if !has_loop {
+        return None;
+    }
+    let has_wait_cond = command.contains("break")
+        || command.contains("pgrep")
+        || command.contains("ps -")
+        || command.contains("ps -p");
+    let bytes = command.as_bytes();
+    let mut rest = command;
+    let mut offset = 0usize;
+    let mut hit: Option<f64> = None;
+    while let Some(pos) = rest.find("sleep") {
+        let abs = offset + pos;
+        let prev_ok = abs == 0 || {
+            let c = bytes[abs - 1];
+            !(c.is_ascii_alphanumeric() || c == b'_')
+        };
+        let after = &rest[pos + 5..];
+        let first_after = after.as_bytes().first().copied().unwrap_or(0);
+        if prev_ok && (first_after == b' ' || first_after == b'\t') {
+            let n = after
+                .trim_start()
+                .split_whitespace()
+                .next()
+                .and_then(|tok| {
+                    // 取数字前缀（容忍 `1;` / `5s` / `0.5,` 这类粘着标点/单位）
+                    let t: String = tok
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    t.parse::<f64>().ok()
+                });
+            if let Some(n) = n {
+                if n >= 2.0 || (n >= 1.0 && has_wait_cond) {
+                    hit = Some(hit.map_or(n, |m: f64| m.max(n)));
+                }
+            }
+        }
+        offset += pos + 5;
+        rest = after;
+    }
+    hit
+}
+
+fn polling_block_msg(secs: f64) -> String {
+    format!(
         "已拦下（sleep 轮询）: 命令以 `sleep {secs}` 开头，禁止在工具里干等。\
 等任务请改用: (1) terminal background=true 后台跑（完成会自动推送通知）；(2) systemd-run --unit=… 长任务（有 watcher）；(3) 定时汇报用 cron_manage；\
 真要限速延迟须 <2 秒；只想查一次状态就去掉 sleep 直接查。"
-    ))
+    )
 }
 
 /// 取顶层第一条命令（按 ; / && / || / 换行 切；引号/括号内的分隔符不算）
@@ -401,6 +476,35 @@ mod tests {
         assert!(sleep_guard("echo 'a; sleep 30'", false).is_none());
         assert!(sleep_guard("ls", false).is_none());
         assert!(sleep_guard("", false).is_none());
+    }
+
+    #[test]
+    fn sleep_guard_blocks_loop_polling() {
+        // 实测干等形态：循环 + sleep（>=2s 直接拦；>=1s 且带 break/pgrep/ps 等待条件也拦）
+        assert!(sleep_guard("for i in $(seq 1 20); do sleep 1; if ! ps -p 123 >/dev/null; then break; fi; done; echo ok", false).is_some());
+        assert!(sleep_guard("for i in 1 2 3 4 5 6; do sleep 5; done; ls -la admix_v2", false).is_some());
+        assert!(sleep_guard("for i in $(seq 1 90); do if ! pgrep -f run.py > /dev/null; then break; fi; sleep 1; done", false).is_some());
+        assert!(sleep_guard("while true; do ls f && break; sleep 3; done", false).is_some());
+        // 纯限速循环（无等待条件、sleep<2）放行
+        assert!(sleep_guard("for f in *.txt; do curl -s $f; sleep 1; done", false).is_none());
+        assert!(sleep_guard("for i in $(seq 1 50); do x; sleep 0.5; done", false).is_none());
+        // 带等待条件但 sleep<1 放行
+        assert!(sleep_guard("for i in $(seq 1 50); do grep -q ok f && break; sleep 0.1; done", false).is_none());
+        // background 放行
+        assert!(sleep_guard("for i in 1 2 3; do sleep 5; done", true).is_none());
+        // 无循环不误伤（脚本子句里的 sleep 原有行为不变）
+        assert!(sleep_guard("cd /tmp; sleep 30", false).is_none());
+        assert!(sleep_guard("bash -c 'sleep 30'", false).is_none());
+    }
+
+    #[test]
+    fn effective_timeout_honors_tool_arg_up_to_cap() {
+        let base = Duration::from_secs(300);
+        assert_eq!(effective_timeout(base, &serde_json::json!({})), base);
+        assert_eq!(effective_timeout(base, &serde_json::json!({"timeout": 60})), base);
+        assert_eq!(effective_timeout(base, &serde_json::json!({"timeout": 600})), Duration::from_secs(615));
+        // 上限封顶 600 + 15 宽限，再大也不放
+        assert_eq!(effective_timeout(base, &serde_json::json!({"timeout": 9999})), Duration::from_secs(615));
     }
 
     #[test]
