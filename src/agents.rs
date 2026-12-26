@@ -3379,6 +3379,7 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。", &["read_file"]),
     ("只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。", &[]),
     ("改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。", &["terminal"]),
+    ("任务有明确验收标准（题目/用户指明了要产出的文件、格式、指标或测试）时：交卷前逐条复述验收标准，并实际验证——跑测试/校验脚本、或用命令读回产物核对；没通过就继续修，凭「应该对了」不算，未验证过就别声称完成。", &["terminal"]),
     ("git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。", &["terminal"]),
     ("写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。", &["remember"]),
     ("同一问题反复排查/试验（连续 ≥5 次工具调用仍无新信息/新结果）时：停止继续试，直接向用户交付当前结论、阻塞点与建议的下一步；不要换个数字参数重复同一个实验（如只改 mpileup 的 -d 值再跑一遍）。", &[]),
@@ -5041,11 +5042,12 @@ mod tests {
         // 规则 1（找/发文件）因 find_files/send_media 都不在而整条略去，编号重新连续
         assert!(!s.contains("用户要你找/发文件时"), "{s}");
         assert!(s.contains("1. 禁止声称"), "{s}");
-        // 保留的是 2/9/11/12/13/14/15/17/18/19/20 + 控制帧规则 + 新 terminal 脚本规则 共 13 条 → 重排为 1..13
-        assert!(s.contains("12. harness 注入的控制消息"), "规则号应连续重排到 12: {s}");
-        assert!(s.contains("13. 写脚本/多行代码"), "terminal 规则应排到 13: {s}");
-        assert!(!s.contains("14. "), "重排后不应有 14: {s}");
+        // 保留的是 2/9/11/12/13/14/15/17/18/19/20 + 控制帧规则 + terminal 脚本规则 + 验收自检规则 共 14 条 → 重排为 1..14
+        assert!(s.contains("13. harness 注入的控制消息"), "规则号应连续重排到 13: {s}");
+        assert!(s.contains("14. 写脚本/多行代码"), "terminal 规则应排到 14: {s}");
+        assert!(!s.contains("15. "), "重排后不应有 15: {s}");
         assert!(!s.contains("21. "), "缺规则后不应还有 21");
+        assert!(s.contains("交卷前逐条复述验收标准"), "验收自检规则必须在: {s}");
         // 控制帧规则里的 nonce 占位符被替换成当前进程 nonce
         assert!(s.contains(&format!("nonce={}>", crate::ctrlframe::nonce())), "{s}");
         assert!(!s.contains("{CTRL_NONCE}"), "占位符必须已替换: {s}");
@@ -5055,9 +5057,10 @@ mod tests {
         let s2 = prompt_tool_and_rules_section(&all);
         assert!(s2.contains("send_media（"), "{s2}");
         assert!(s2.contains("有多个方案要用户选时"), "{s2}");
-        assert!(s2.contains("21. harness 注入的控制消息"), "{s2}");
-        assert!(s2.contains("20. 绝不编造输出"), "{s2}");
-        assert!(s2.contains("22. 写脚本/多行代码"), "{s2}");
+        assert!(s2.contains("22. harness 注入的控制消息"), "{s2}");
+        assert!(s2.contains("21. 绝不编造输出"), "{s2}");
+        assert!(s2.contains("23. 写脚本/多行代码"), "{s2}");
+        assert!(s2.contains("交卷前逐条复述验收标准"), "{s2}");
         assert_ne!(s, s2);
     }
 
