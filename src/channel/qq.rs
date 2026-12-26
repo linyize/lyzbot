@@ -169,13 +169,16 @@ impl QqClient {
 
     pub async fn send(&self, target: &Target, msg_id: &str, content: &str) -> Result<()> {
         self.typing_end(target);
+        let Some(content) = crate::channel::shape_outbound(content) else {
+            return Ok(());
+        };
         let token = self.access_token().await?;
         let url = match target {
             Target::C2c(openid) => format!("{}/v2/users/{openid}/messages", self.cfg.api_base()),
             Target::Group(gid) => format!("{}/v2/groups/{gid}/messages", self.cfg.api_base()),
         };
         // markdown 感知切块（代码块闭合/重开、表格重复表头、(i/n) 序号，照 Hermes chunk_markdown_message）
-        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
+        for chunk in chunk_markdown(&content, self.cfg.chunk_chars_val()) {
             let mut body = json!({
                 "markdown": {"content": chunk},
                 "msg_type": 2,

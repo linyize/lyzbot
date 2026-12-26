@@ -762,7 +762,10 @@ impl WeixinClient {
     pub async fn respond(&self, target: &Target, context_token: &str, content: &str) -> Result<()> {
         let to = target.user();
         self.typing_end(to).await;
-        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
+        let Some(content) = crate::channel::shape_outbound(content) else {
+            return Ok(());
+        };
+        for chunk in chunk_markdown(&content, self.cfg.chunk_chars_val()) {
             let ctx = if !context_token.is_empty() {
                 context_token.to_string()
             } else {

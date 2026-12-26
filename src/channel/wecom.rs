@@ -531,10 +531,13 @@ impl WecomClient {
     /// 回复一条消息（用 stream finish=true 一次性吐完整内容；超长拆多条）
     pub async fn respond(&self, req_id: &str, content: &str) -> Result<()> {
         self.mark_replied(req_id).await;
+        let Some(content) = crate::channel::shape_outbound(content) else {
+            return Ok(());
+        };
         let chat_key = self.chat_key_for_req(req_id).await;
         // 若发过「正在处理」占位，首片复用其 stream id（finish=true 直接把占位气泡替换成正文）
         let ph = self.placeholder.lock().await.remove(req_id);
-        for (i, chunk) in chunk_markdown(content, self.cfg.chunk_chars_val()).into_iter().enumerate() {
+        for (i, chunk) in chunk_markdown(&content, self.cfg.chunk_chars_val()).into_iter().enumerate() {
             self.rate_gate(&chat_key).await;
             let sid = ph
                 .clone()
@@ -639,11 +642,14 @@ impl WecomClient {
 
     /// 主动推送（无回调触发，cron 用）：aibot_send_msg，前提是用户先跟机器人说过话
     pub async fn send_proactive(&self, target: &Target, content: &str) -> Result<()> {
+        let Some(content) = crate::channel::shape_outbound(content) else {
+            return Ok(());
+        };
         let (chatid, chat_type) = match target {
             Target::Single(u) => (u.clone(), 1),
             Target::Group(c) => (c.clone(), 2),
         };
-        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
+        for chunk in chunk_markdown(&content, self.cfg.chunk_chars_val()) {
             self.rate_gate(&chatid).await;
             let r = self
                 .call(

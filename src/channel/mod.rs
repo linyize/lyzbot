@@ -175,6 +175,37 @@ fn strip_inline(s: &str) -> String {
     l.replace("**", "").replace('`', "")
 }
 
+/// 出站统一整形：去首尾空白；整条只是「静默叙述」（*(silent)* / 🔇 / 孤立 "." 等）→ None（不发）
+/// 对照 Hermes gateway/delivery.py 的 silence-narration 过滤
+pub(crate) fn shape_outbound(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || is_silence_narration(t) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn is_silence_narration(t: &str) -> bool {
+    fn strip_wrap(x: &str) -> &str {
+        x.trim_matches(|c: char| matches!(c, '*' | '_' | '~' | '`' | ' ' | '\t' | '\n'))
+    }
+    let mut x = strip_wrap(t);
+    for (l, r) in [('(', ')'), ('（', '）')] {
+        if let Some(inner) = x.strip_prefix(l).and_then(|y| y.strip_suffix(r)) {
+            x = strip_wrap(inner);
+        }
+    }
+    let low = x.to_ascii_lowercase();
+    let core = low.trim().trim_end_matches('.').trim();
+    if matches!(
+        core,
+        "silent" | "silence" | "no response" | "no reply" | "no_reply" | "no-response" | "no-reply"
+    ) {
+        return true;
+    }
+    matches!(x, "🔇" | "." | "。" | "…" | "...")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +257,28 @@ mod tests {
     fn strip_markdown_removes_marks() {
         let s = "**粗** 和 `code` 和 [链接](https://a.b)\n# 标题\n```\nx\n```";
         assert_eq!(strip_markdown(s), "粗 和 code 和 链接\n标题\nx");
+    }
+    #[test]
+    fn outbound_shape_drops_silence_narration() {
+        for s in [
+            "*(silent)*",
+            "silent",
+            "Silence.",
+            "(silent)",
+            "（silent）",
+            "no response",
+            "No reply.",
+            "NO_REPLY",
+            "🔇",
+            ".",
+            "。",
+            "…",
+            "   \n  ",
+        ] {
+            assert!(shape_outbound(s).is_none(), "应丢弃: {s:?}");
+        }
+        assert!(shape_outbound("sorry, no reply was received").is_some());
+        assert_eq!(shape_outbound("  hi\n\n").as_deref(), Some("hi"));
+        assert_eq!(shape_outbound("**ok**").as_deref(), Some("**ok**"));
     }
 }
