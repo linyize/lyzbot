@@ -173,13 +173,12 @@ impl QqClient {
             Target::C2c(openid) => format!("{}/v2/users/{openid}/messages", self.cfg.api_base()),
             Target::Group(gid) => format!("{}/v2/groups/{gid}/messages", self.cfg.api_base()),
         };
-        // QQ 单条消息有长度限制，简单按 1500 字切片
-        for chunk in chunk_str(content, self.cfg.chunk_chars_val()) {
-            let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        // markdown 感知切块（代码块闭合/重开、表格重复表头、(i/n) 序号，照 Hermes chunk_markdown_message）
+        for chunk in chunk_markdown(content, self.cfg.chunk_chars_val()) {
             let mut body = json!({
-                "content": chunk,
-                "msg_type": 0,
-                "msg_seq": seq,
+                "markdown": {"content": chunk},
+                "msg_type": 2,
+                "msg_seq": self.seq.fetch_add(1, Ordering::SeqCst),
             });
             // msg_id 为空 = 主动消息（cron 推送等），不带 msg_id 字段
             if !msg_id.is_empty() {
@@ -195,7 +194,27 @@ impl QqClient {
             let status = resp.status();
             let txt = resp.text().await?;
             if !status.is_success() {
-                tracing::warn!("QQ 发送失败 {status}: {txt}");
+                // 降级：markdown 被拒 → 同一块按纯文本（msg_type=0, strip_markdown）重发一次
+                tracing::warn!("QQ markdown 发送失败 {status}，降级纯文本: {txt}");
+                let mut fb = json!({
+                    "content": strip_markdown(&chunk),
+                    "msg_type": 0,
+                    "msg_seq": self.seq.fetch_add(1, Ordering::SeqCst),
+                });
+                if !msg_id.is_empty() {
+                    fb["msg_id"] = json!(msg_id);
+                }
+                let r2 = self
+                    .http
+                    .post(&url)
+                    .header("Authorization", format!("QQBot {token}"))
+                    .json(&fb)
+                    .send()
+                    .await?;
+                let s2 = r2.status();
+                if !s2.is_success() {
+                    tracing::warn!("QQ 纯文本降级也失败 {s2}: {}", r2.text().await.unwrap_or_default());
+                }
             }
             let d = self.cfg.chunk_delay_ms();
             if d > 0 {
@@ -1112,24 +1131,234 @@ mod tests {
         let c3 = ask_content("q", &long);
         assert!(c3.contains(&"啊".repeat(80)) && !c3.contains(&"啊".repeat(81)));
     }
+
+    #[test]
+    fn chunk_markdown_short_passthrough() {
+        assert_eq!(chunk_markdown("hi", 100), vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn chunk_markdown_splits_and_numbers() {
+        let s: String = (1..=40).map(|i| format!("行{i} 内容一些文字\n")).collect();
+        let chunks = chunk_markdown(&s, 200);
+        let n = chunks.len();
+        assert!(n > 1, "{n}");
+        for (i, c) in chunks.iter().enumerate() {
+            assert!(c.ends_with(&format!(" ({}/{})", i + 1, n)), "{c}");
+            assert!(c.chars().count() <= 200, "超限: {}", c.chars().count());
+        }
+        // 每行完整未被拦腰截断
+        for c in &chunks {
+            for l in c.lines() {
+                assert!(!l.is_empty() || c.lines().count() == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_markdown_closes_and_reopens_code_fence() {
+        let code: String = (1..=60).map(|i| format!("let x{i} = {i};\n")).collect();
+        let s = format!("前文\n```rust\n{code}```\n后文\n");
+        let chunks = chunk_markdown(&s, 200);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            let fences = c.lines().filter(|l| l.trim_start().starts_with("```")).count();
+            assert!(fences % 2 == 0, "fence 不成对: {c}");
+        }
+        assert!(chunks[1].starts_with("```rust"), "{}", chunks[1]);
+    }
+
+    #[test]
+    fn chunk_markdown_repeats_table_header() {
+        let mut rows = String::new();
+        for i in 1..=40 {
+            rows.push_str(&format!("| row{i} | val{i} |\n"));
+        }
+        let s = format!("| name | value |\n|---|---|\n{rows}");
+        let chunks = chunk_markdown(&s, 150);
+        assert!(chunks.len() > 1);
+        assert!(chunks[1].starts_with("| name | value |"), "{}", chunks[1]);
+        assert!(chunks[1].contains("|---|---|"), "{}", chunks[1]);
+    }
+
+    #[test]
+    fn strip_markdown_removes_marks() {
+        let s = "**粗** 和 `code` 和 [链接](https://a.b)\n# 标题\n```\nx\n```";
+        assert_eq!(strip_markdown(s), "粗 和 code 和 链接\n标题\nx");
+    }
 }
 
-fn chunk_str(s: &str, n: usize) -> Vec<String> {
-    if s.chars().count() <= n {
+/// markdown 感知切块（移植自 Hermes gateway/platforms/base_chunking.py 的思路）：
+/// - 优先在换行处切，保证不把一行拆散（单行超长时才按字符硬切）
+/// - 代码块（```）跨块时旧块自动补 ``` 闭合，下一块以原开 fence 行（含语言标记）重开
+/// - 管道表格跨块时下一块重复表头 + 分隔行
+/// - 多块时每块末尾加 " (i/n)" 序号
+fn chunk_markdown(s: &str, limit: usize) -> Vec<String> {
+    if s.chars().count() <= limit {
         return vec![s.to_string()];
     }
-    let mut out = Vec::new();
+    const INDICATOR_RESERVE: usize = 10; // " (12/12)"
+    let body_limit = limit.saturating_sub(INDICATOR_RESERVE).max(64);
+    let lines: Vec<&str> = s.split_inclusive('\n').collect();
+    let mut chunks: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for c in s.chars() {
-        if cur.chars().count() >= n {
-            out.push(std::mem::take(&mut cur));
+    let mut cur_len = 0usize;
+    let mut in_fence = false;
+    let mut fence_open = String::new(); // 开 fence 那一整行（含语言标记与换行）
+    let mut table_hdr: Option<(String, String)> = None; // (表头行, 分隔行)
+    let mut in_table = false;
+
+    for i in 0..lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+
+        // 表头对检测（代码块外）
+        if !in_fence && is_table_row(line) && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+            table_hdr = Some((line.to_string(), lines[i + 1].to_string()));
+            in_table = true;
         }
-        cur.push(c);
+        if !in_fence && !is_table_row(line) {
+            in_table = false; // 空行/普通行/标题都结束表格
+        }
+
+        let need = line.chars().count();
+
+        // 放不下 → 收尾当前块，续块加前缀（重开代码块 / 重复表头）
+        if !cur.is_empty() && cur_len + need > body_limit {
+            if in_fence && !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            if in_fence {
+                cur.push_str("```");
+            }
+            chunks.push(std::mem::take(&mut cur));
+            cur_len = 0;
+            if in_fence && !fence_open.is_empty() {
+                cur.push_str(&fence_open);
+                cur_len += fence_open.chars().count();
+            }
+            if in_table {
+                if let Some((h, sep)) = &table_hdr {
+                    cur.push_str(h);
+                    cur.push_str(sep);
+                    cur_len += h.chars().count() + sep.chars().count();
+                }
+            }
+        }
+
+        if need > body_limit {
+            // 单行本身超长：按字符硬切
+            for c in line.chars() {
+                if cur_len >= body_limit {
+                    if in_fence && !cur.ends_with('\n') {
+                        cur.push('\n');
+                    }
+                    if in_fence {
+                        cur.push_str("```");
+                    }
+                    chunks.push(std::mem::take(&mut cur));
+                    cur_len = 0;
+                    if in_fence && !fence_open.is_empty() {
+                        cur.push_str(&fence_open);
+                        cur_len += fence_open.chars().count();
+                    }
+                }
+                cur.push(c);
+                cur_len += 1;
+            }
+        } else {
+            cur.push_str(line);
+            cur_len += need;
+        }
+
+        // fence 状态切换（``` 行本身已计入内容）
+        if trimmed.starts_with("```") {
+            if in_fence {
+                in_fence = false;
+                fence_open.clear();
+            } else {
+                in_fence = true;
+                let mut fl = line.trim_end().to_string();
+                fl.push('\n');
+                fence_open = fl;
+            }
+        }
     }
     if !cur.is_empty() {
-        out.push(cur);
+        chunks.push(cur);
     }
-    out
+    if chunks.len() > 1 {
+        let n = chunks.len();
+        chunks = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c} ({}/{})", i + 1, n))
+            .collect();
+    }
+    chunks
+}
+
+fn is_table_row(l: &str) -> bool {
+    l.trim_start().starts_with('|')
+}
+
+/// 表格分隔行：| --- | :---: |
+fn is_table_sep(l: &str) -> bool {
+    let t = l.trim();
+    t.starts_with('|')
+        && t.contains('-')
+        && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t' | '\r'))
+}
+
+/// 极简 markdown 剥离：markdown 发送被拒时降级纯文本用（对照 Hermes helpers.strip_markdown）
+/// 去 **加粗**、`行内代码`、``` 行、# 标题前缀、[label](url)→label；压连续空行
+fn strip_markdown(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            continue; // 去 fence 行，保留块内内容
+        }
+        let mut l = strip_inline(line);
+        let tl = l.trim_start().to_string();
+        if tl.starts_with('#') {
+            let hashes = tl.len() - tl.trim_start_matches('#').len();
+            if (1..=6).contains(&hashes) && tl[hashes..].starts_with(' ') {
+                l = tl[hashes..].trim_start().to_string();
+            }
+        }
+        out.push(l);
+    }
+    let joined = out.join("\n");
+    let mut squeezed = String::new();
+    let mut nl_run = 0usize;
+    for c in joined.chars() {
+        if c == '\n' {
+            nl_run += 1;
+            if nl_run <= 2 {
+                squeezed.push(c);
+            }
+        } else {
+            nl_run = 0;
+            squeezed.push(c);
+        }
+    }
+    squeezed.trim().to_string()
+}
+
+fn strip_inline(s: &str) -> String {
+    // 链接 [label](url) → label（不保留 URL，纯文本通道）
+    let mut l = s.to_string();
+    loop {
+        let Some(b) = l.find('[') else { break };
+        let Some(mb) = l[b..].find("](") else { break };
+        let label_end = b + mb;
+        let Some(pc) = l[label_end..].find(')') else { break };
+        let label = l[b + 1..label_end].to_string();
+        let end = label_end + pc;
+        l = format!("{}{}{}", &l[..b], label, &l[end + 1..]);
+    }
+    l.replace("**", "").replace('`', "")
 }
 
 fn unix() -> i64 {

@@ -146,6 +146,7 @@ class LyzbotAgent(BaseInstalledAgent):
     async def configure(self, environment: BaseEnvironment) -> None:
         """每个 trial 执行一次：写 config.toml（模型/端点/key）、装核心工具 JSON、种 terminal 初始 cwd。"""
         base, key, model = self._resolve_target()
+        effort = os.environ.get("LYZBOT_REASONING_EFFORT", "low")
         home = await self._agent_home(environment)
         data_dir = f"{home}/.lyzbot"
 
@@ -159,6 +160,8 @@ class LyzbotAgent(BaseInstalledAgent):
             f'api_base = "{base}"\n'
             f'api_key = "{key}"\n'
             f'model = "{model}"\n'
+            # 与线上 ~/.lyzbot/config.toml 对齐；不写则服务端默认 high。
+            f'reasoning_effort = "{effort}"\n'
         )
         await self._upload_config_text(
             environment,

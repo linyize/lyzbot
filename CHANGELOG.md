@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **QQ 通道改为 markdown 回复 + markdown 感知切块**（学 Hermes qqbot）：`channel/qq.rs send()` 普通回复从 `msg_type=0` 纯文本改为 `msg_type=2` + `{"markdown":{"content":…}}`，发送被拒时降级 `strip_markdown` 纯文本重发一次；新 `chunk_markdown()`（替换原字符硬切 `chunk_str`）：按换行切、代码块 ``` 跨块自动闭合/重开（带语言标记）、管道表格跨块重复表头+分隔行、多块末尾 `(i/n)` 序号；系统提示 QQ 通道格式从「纯文本不要 markdown」改为「支持 markdown/emoji」；+5 单测
 - **上下文预算统一口径 + 运行时自适应（`src/ctxplan.rs`）**：
   - 之前 `trim_old_tool_outputs` 用写死的 24000 字符默认（≈6k tokens，占 1M 窗口不足 1%），`maybe_compact` 用探测窗口的 60% —— 两个口径不一致：每步都在压缩旧工具输出（模型读完就忘→重读；2026-12-25 一轮 58 次 terminal 调用、19 次 sed 分片读同一文件、40 步预算耗尽），摘要却永远不触发
   - 现在两处都用 `ctxplan::plan()` 推导：`budget = min(窗口/2, context_cap_tokens 默认 96000)`（显式 `context_tokens`/`context_budget` 永远优先；weak 档封顶 12k）；**soft = 60%** 裁较早工具输出（可逆），**hard = 85%** 摘要压缩（有损）；单测 155→161
