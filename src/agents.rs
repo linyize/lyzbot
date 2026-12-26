@@ -2803,7 +2803,12 @@ impl<'a> Agent<'a> {
     fn system_prompt(&self, session: &str, summary: Option<&str>) -> Result<String> {
         // 基础提示：<data_dir>/system_prompt.md 存在且非空则整体替换默认的「人设+工具清单+规则」段；
         // 动态段（[关于你自己]/纯文本格式/soul.md/摘要/记忆/技能索引/更多工具）仍照常追加
-        let default_base = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论。回复长度随问题分量：一句能答的就回一句；做完的活别重放过程——给三条就够：改了什么、验证了什么、还剩什么。不写「好问题」「很高兴帮你」这类客套，不复述用户的需求，不复述自己刚说过的话，不向用户播报工具调用的过程。用平实陈述代替形容词堆砌；不确定就直说；用户说错了就直接指出来，不因为用户说了就附和；深度按需给——用户要细节、在教、或 stakes 高时才展开，不是默认。\n可用工具：terminal（跑 shell 命令）、read_file（带行号读文件）、write_text_file（创建/覆写文件）、patch_file（精确替换编辑）、apply_patch（一个补丁批量增/改/删多个文件，原子，改已有文件优先用它）、search_files（内容/文件名搜索）、find_files（按关键词/扩展名找文件，带大小）、send_media（把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制）、send_voice（文字合成语音发到会话，用户要语音回复时用）、search_history（按关键词搜历史对话）、skill_view（按名字读取技能全文）、remember（保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好）、forget_memory（按 id 或子串删除记忆）、replace_memory（按子串整条替换一条旧记忆，用于压缩合并）、ask_user（向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项）、skill_manage（创建/更新/删除技能）、cron_manage（定时任务：list/add/rm/enable/disable，add 自动投递当前会话）、delegate_task（委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具）、tool_search/tool_describe/tool_call（按需发现并调用「更多工具」里的 deferred 工具）。\n规则：\n1. 用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。\n2. 禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。\n3. 只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。\n4. 用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。\n5. 回复前先扫 [可用技能] 列表：只要技能与当前任务相关（哪怕只是部分相关），就必须先调用 skill_view 读全文再照做——宁可多读一个也别漏了步骤、坑和既定流程；确实没有相关技能才直接开干。\n6. 有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。\n7. 用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。\n8. 要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。\n9. terminal background 任务结束时系统会自动推送通知，无需反复轮询。\n10. 复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。\n11. 本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。\n12. 改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。\n13. 只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。\n14. 改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。\n15. git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。\n16. 写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。\n17. 同一问题反复排查/试验（连续 ≥5 次工具调用仍无新信息/新结果）时：停止继续试，直接向用户交付当前结论、阻塞点与建议的下一步；不要换个数字参数重复同一个实验（如只改 mpileup 的 -d 值再跑一遍）。\n18. 别停在意图或计划：只说要做什么而不动手，不可接受；交付物必须是真实跑过/生成过的结果（若因故没做成，明说做到哪一步、卡在哪）。\n19. 工具/安装/网络失败挡住了正路时：直接说明失败点和影响，并尝试替代方案（换个包管理器、换个做法、或问用户），不要假装成功，也不要反复重试同一条挂掉的命令。\n20. 绝不编造输出：没看到的结果、没跑过的命令、没读过的文件内容，一个字都不许当成事实写出来。\n";
+        // 条件拼装（学 Hermes）：工具清单/规则只提当前真实可用的工具（present 来自 BUILTIN_TOOLS + 注册表）
+        let default_base = format!(
+            "{}\n{}\n",
+            PROMPT_PERSONA,
+            prompt_tool_and_rules_section(&prompt_present_tools(self.tools))
+        );
         let mut p = match read_prompt_file("system_prompt.md") {
             Some(custom) => {
                 tracing::debug!("使用自定义 system_prompt.md（{} 字）", custom.chars().count());
@@ -2820,7 +2825,7 @@ impl<'a> Agent<'a> {
         // 环境块内容在这里算好，但拼到 prompt 最后（prompt 缓存：前缀静态、易变量——时间/git——放尾部）
         let cwd = std::env::current_dir().unwrap_or_default();
         let mut env_block = format!(
-            "\n[环境]\n- 当前时间：{}\n- 当前目录：{}\n- 系统：{}\n",
+            "\n[环境]\n- 当前时间：{}\n- 当前目录：{}\n- 系统：{}\n- 临时文件：写到 /tmp（别污染主目录或项目仓库）\n",
             local_now_str(),
             cwd.display(),
             std::env::consts::OS,
@@ -3368,6 +3373,88 @@ pub(crate) fn run_hooks_ctx(
 }
 
 /// 内置工具名（走 agent loop 内部拦截，不能并行执行）
+/// 人设段（提示词第一段；风格规则对齐 Hermes DEFAULT_AGENT_IDENTITY 的中文化）
+const PROMPT_PERSONA: &str = "你是 lyzbot —— 用户的个人助手，跑在 Rust agent harness 上。直接、务实，用工具把事情做完再给结论。回复长度随问题分量：一句能答的就回一句；做完的活别重放过程——给三条就够：改了什么、验证了什么、还剩什么。不写「好问题」「很高兴帮你」这类客套，不复述用户的需求，不复述自己刚说过的话，不向用户播报工具调用的过程。用平实陈述代替形容词堆砌；不确定就直说；用户说错了就直接指出来，不因为用户说了就附和；深度按需给——用户要细节、在教、或 stakes 高时才展开，不是默认。";
+
+/// 提示词「可用工具」目录：(工具名, 一行说明)；组装时只列出当前注册表里真实存在的工具
+/// （学 Hermes：提示词里绝不提不存在的工具，避免诱导模型幻觉调用）
+const PROMPT_TOOL_CATALOG: &[(&str, &str)] = &[
+    ("terminal", "跑 shell 命令"),
+    ("read_file", "带行号读文件"),
+    ("write_text_file", "创建/覆写文件"),
+    ("patch_file", "精确替换编辑"),
+    ("apply_patch", "一个补丁批量增/改/删多个文件，原子，改已有文件优先用它"),
+    ("search_files", "内容/文件名搜索"),
+    ("find_files", "按关键词/扩展名找文件，带大小"),
+    ("send_media", "把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制"),
+    ("send_voice", "文字合成语音发到会话，用户要语音回复时用"),
+    ("search_history", "按关键词搜历史对话"),
+    ("skill_view", "按名字读取技能全文"),
+    ("remember", "保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好"),
+    ("forget_memory", "按 id 或子串删除记忆"),
+    ("replace_memory", "按子串整条替换一条旧记忆，用于压缩合并"),
+    ("ask_user", "向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项"),
+    ("skill_manage", "创建/更新/删除技能"),
+    ("cron_manage", "定时任务：list/add/rm/enable/disable，add 自动投递当前会话"),
+    ("delegate_task", "委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具"),
+    ("tool_search", "按需发现「更多工具」里的 deferred 工具"),
+    ("tool_describe", "查看 deferred 工具的参数 schema"),
+    ("tool_call", "调用 deferred 工具"),
+];
+
+/// 规则行：(规则正文（不带编号）, 需要的工具名（任一存在才放入，空=总是放入）)
+const PROMPT_RULES: &[(&str, &[&str])] = &[
+    ("用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。", &["find_files", "send_media"]),
+    ("禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。", &[]),
+    ("只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。", &["send_media"]),
+    ("用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。", &["remember", "forget_memory", "replace_memory"]),
+    ("回复前先扫 [可用技能] 列表：只要技能与当前任务相关（哪怕只是部分相关），就必须先调用 skill_view 读全文再照做——宁可多读一个也别漏了步骤、坑和既定流程；确实没有相关技能才直接开干。", &["skill_view"]),
+    ("有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。", &["ask_user"]),
+    ("用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。", &["cron_manage", "skill_manage"]),
+    ("要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。", &["delegate_task"]),
+    ("terminal background 任务结束时系统会自动推送通知，无需反复轮询。", &["terminal"]),
+    ("复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。", &["skill_manage"]),
+    ("本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。", &[]),
+    ("改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。", &["read_file"]),
+    ("只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。", &[]),
+    ("改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。", &["terminal"]),
+    ("git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。", &["terminal"]),
+    ("写记忆写「陈述句事实」不写「命令句」——如「用户偏好精简方案」✓、「总是用精简方案」✗；token/密钥/密码不写进记忆。", &["remember"]),
+    ("同一问题反复排查/试验（连续 ≥5 次工具调用仍无新信息/新结果）时：停止继续试，直接向用户交付当前结论、阻塞点与建议的下一步；不要换个数字参数重复同一个实验（如只改 mpileup 的 -d 值再跑一遍）。", &[]),
+    ("别停在意图或计划：只说要做什么而不动手，不可接受；交付物必须是真实跑过/生成过的结果（若因故没做成，明说做到哪一步、卡在哪）。", &[]),
+    ("工具/安装/网络失败挡住了正路时：直接说明失败点和影响，并尝试替代方案（换个包管理器、换个做法、或问用户），不要假装成功，也不要反复重试同一条挂掉的命令。", &[]),
+    ("绝不编造输出：没看到的结果、没跑过的命令、没读过的文件内容，一个字都不许当成事实写出来。", &[]),
+];
+
+/// 当前会话实际可用的工具名：内置（编译进二进制，总在）+ 注册表里的 JSON/MCP 工具
+pub(crate) fn prompt_present_tools(tools: &crate::tools::ToolRegistry) -> std::collections::HashSet<String> {
+    let mut s: std::collections::HashSet<String> = BUILTIN_TOOLS.iter().map(|x| x.to_string()).collect();
+    s.extend(tools.defs.iter().map(|d| d.name.clone()));
+    s
+}
+
+/// 渲染「可用工具 + 规则」段（条件拼装，学 Hermes execution_guidance_text）：
+/// 工具清单只列 present 里有的；每条规则所需工具全不在时整条略去，编号重新连续。
+pub(crate) fn prompt_tool_and_rules_section(present: &std::collections::HashSet<String>) -> String {
+    let mut s = String::from("可用工具：");
+    let parts: Vec<String> = PROMPT_TOOL_CATALOG
+        .iter()
+        .filter(|(n, _)| present.contains(*n))
+        .map(|(n, d)| format!("{n}（{d}）"))
+        .collect();
+    s.push_str(&parts.join("、"));
+    s.push_str("。\n规则：\n");
+    let mut n = 0usize;
+    for (rule, req) in PROMPT_RULES {
+        if !req.is_empty() && !req.iter().any(|t| present.contains(*t)) {
+            continue;
+        }
+        n += 1;
+        s.push_str(&format!("{n}. {rule}\n"));
+    }
+    s
+}
+
 const BUILTIN_TOOLS: &[&str] = &[
     "apply_patch",
     "send_media",
@@ -4971,6 +5058,32 @@ mod tests {
             assert!(g2.contains("未提交改动"), "有未跟踪文件应显示脏: {g2}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_section_gates_rules_on_present_tools() {
+        let mut present = std::collections::HashSet::new();
+        present.insert("terminal".to_string());
+        present.insert("read_file".to_string());
+        let s = prompt_tool_and_rules_section(&present);
+        assert!(s.contains("terminal（跑 shell 命令）"), "{s}");
+        assert!(!s.contains("send_media（"), "缺的 send_media 不应列出");
+        assert!(!s.contains("skill_view（"), "缺的 skill_view 不应列出");
+        // 规则 1（找/发文件）因 find_files/send_media 都不在而整条略去，编号重新连续
+        assert!(!s.contains("用户要你找/发文件时"), "{s}");
+        assert!(s.contains("1. 禁止声称"), "{s}");
+        // 保留的是 2/9/11/12/13/14/15/17/18/19/20 共 11 条 → 重排为 1..11
+        assert!(s.contains("11. 绝不编造输出："), "规则号应连续重排到 11: {s}");
+        assert!(!s.contains("12. "), "重排后不应有 12: {s}");
+        assert!(!s.contains("20. "), "缺规则后不应还有 20");
+        // 全量 present → 21 个工具条目全列、20 条规则全在
+        let all: std::collections::HashSet<String> =
+            PROMPT_TOOL_CATALOG.iter().map(|(n, _)| n.to_string()).collect();
+        let s2 = prompt_tool_and_rules_section(&all);
+        assert!(s2.contains("send_media（"), "{s2}");
+        assert!(s2.contains("有多个方案要用户选时"), "{s2}");
+        assert!(s2.contains("20. 绝不编造输出"), "{s2}");
+        assert_ne!(s, s2);
     }
 
     #[test]
