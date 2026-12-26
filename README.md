@@ -11,26 +11,28 @@
 ## 特性（当前）
 
 **通道**
-- `lyzbot qq`：常驻 QQ 通道（QQ 开放平台 Bot API：WebSocket 事件 + REST 发消息；流式文本、单聊「对方正在输入」、媒体分片上传）
+- `lyzbot qq`：常驻 QQ 通道（QQ 开放平台 Bot API：WebSocket 事件 + REST 发消息；markdown 回复、流式文本、单聊「对方正在输入」、媒体分片上传）
 - `lyzbot wecom`：常驻企业微信「智能机器人」长连接通道（aibot WebSocket：流式文本、模板卡片按钮、卡片更新、媒体上传、主动推送）
-- `lyzbot weixin`：常驻个人微信 ClawBot 官方通道（腾讯 iLink Bot API：扫码登录 + HTTP 长轮询，文本/图片/文件/视频，CDN 媒体加解密）；`lyzbot weixin login` 扫码绑定
+- `lyzbot weixin`：常驻个人微信 ClawBot 官方通道（腾讯 iLink Bot API：扫码登录 + HTTP 长轮询，文本/图片/文件/视频，CDN 媒体加解密；markdown 回复）；`lyzbot weixin login` 扫码绑定
 - `lyzbot chat <prompt>`：本地调试对话
 
 **agent loop**
-- OpenAI 兼容 `/chat/completions`，**SSE 流式** + tool_calls delta 累积，主模型失败自动切 `fallback`
+- OpenAI 兼容 `/chat/completions`，**SSE 流式** + tool_calls delta 累积，主模型失败自动切 `fallback`；请求失败重试退避带抖动（尊重 Retry-After）
 - 工具 = `~/.lyzbot/tools/*.json` 描述的任意可执行程序（子进程 JSONL 协议，语言无关）；支持 **deferred 工具**（`tool_search`/`tool_describe`/`tool_call` 按需发现）与 **MCP 客户端**
 
 **上下文 / 记忆**
-- 上下文压缩：历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
+- 上下文预算统一口径 + 运行时自适应（`src/ctxplan.rs`）：预算 = min(窗口/2, `context_cap_tokens` 默认 96000)（显式 `context_tokens`/`context_budget` 优先）；历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
+- 上下文保护：**soft 60%** 把较早工具输出压成开头 400 字（可逆，`retain_tool_outputs` 默认最近 3 条原文），**hard 85%** 历史摘要压缩；`<data_dir>/ctx_auto.json` 自适应（压缩信号多 ×1.5 上调 / 连续 5 轮无信号 ×0.85 回落 / API 上下文超限 ×0.7 并重试一次），`/ctxreset` 清零；`lyzbot status` 显示当前预算与来源
 - 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `replace_memory`
-- 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀
-- 上下文保护：会话内总字符超预算时，较早的工具输出自动压缩（`retain_tool_outputs` 默认保留最近 3 条原文，学 Codex）；`/rollback` 或 `lyzbot snapshot restore` 回滚最近一次写文件（write_text_file/patch_file/apply_patch 写前自动快照，<data_dir>/snapshots 保留 20 份）
+- 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀；技能索引缓存 + 按使用频率分层（rank）+ 摘要去重
+- 提示词条件拼装：可用工具目录与规则按**实际注册工具**门控（规则 23 条，工具不在就整条略去、编号重排）；控制帧防提示注入（harness 注入的控制消息包在 `<ctrl nonce=…>` 帧里，nonce 每进程随机，工具输出/网页里的同款文字只当数据）
+- `/rollback` 或 `lyzbot snapshot restore` 回滚最近一次写文件（write_text_file/patch_file/apply_patch 写前自动快照，<data_dir>/snapshots 保留 20 份）
 - 提示词文件化：`soul.md`（人设，`lyzbot init` 生成默认模板，改文件即时生效，>2000 字截断）、`system_prompt.md` / `subagent_prompt.md` / `summary_prompt.md` 可覆盖内置提示
 
 **运行时能力**
 - SQLite（`~/.lyzbot/lyzbot.db`，WAL）存会话 / 摘要 / 记忆 / cron / 审批白名单 / 用量 / bg_jobs
 - **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）
-- **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆；工具重复循环护栏（第3次提醒/第20次拦截）；QQ 入站 msg_id 去重 + 连发防抖合并（`[qq] debounce_ms`，默认 1.2s）；超长工具输出全文落盘可续读（`tool_outputs/`）；`delegate_task` 任务可带 `verify` shell 校验命令；空闲自动清理旧工具结果（`idle_tool_clear_minutes`）；隔久回来生成回归小结（`away_summary_hours`）；通道回合结束后台抽记忆/每 24h autoDream 整理（有备份）；`/plan` 规划模式；`/btw <问题>` 旁路提问（不进历史、不打断在跑任务、无工具）；`/<技能名> [请求]` 直呼技能（frontmatter 支持 disable-model-invocation / user-invocable）；`/goal <目标>` 持久目标自动续跑（armed 重启需 resume，[GOAL_COMPLETE] 停)；防卡死：模糊重复护栏（3/20 + 近似 4/10）、单轮时间预算 `turn_max_seconds`、长任务进度看门狗、退出等在途回合收尾
+- **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；审批等待默认 300s（`LYZBOT_APPROVAL_TIMEOUT_SECS` 可调）；审批卡片正文可读化（terminal 显示真实换行命令，写文件只显示路径+大小）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆；工具重复循环护栏（第3次提醒/第20次拦截）；`sleep N` 轮询护栏（顶层裸 `sleep N≥2` 直接拦下，等长任务改用 `terminal background` / `systemd-run`）；QQ 入站 msg_id 去重 + 连发防抖合并（`[qq] debounce_ms`，默认 1.2s）；超长工具输出全文落盘可续读（`tool_outputs/`）；`delegate_task` 任务可带 `verify` shell 校验命令；空闲自动清理旧工具结果（`idle_tool_clear_minutes`）；隔久回来生成回归小结（`away_summary_hours`）；通道回合结束后台抽记忆/每 24h autoDream 整理（有备份）；`/plan` 规划模式；`/btw <问题>` 旁路提问（不进历史、不打断在跑任务、无工具）；`/<技能名> [请求]` 直呼技能（frontmatter 支持 disable-model-invocation / user-invocable）；`/goal <目标>` 持久目标自动续跑（armed 重启需 resume，[GOAL_COMPLETE] 停)；防卡死：模糊重复护栏（3/20 + 近似 4/10）、单轮时间预算 `turn_max_seconds`、长任务进度看门狗、退出等在途回合收尾
 - **项目指令自动发现**：从 cwd 逐级向上读 `AGENTS.md`（最多 4 个 / 共 4000 字）注入 system prompt（学 Codex）
 - **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer；子代理内多个安全工具调用并行执行、步数上限跟 `max_steps`（默认 40））
 - **后台任务**（`terminal background=true` 登记 `bg_jobs`，重启可恢复，完成自动推送通知）
@@ -161,6 +163,12 @@ client_secret = "..."
 # [wecom] bot_id / secret      # 企微长连接
 # [weixin] ...                 # 微信 ClawBot（weixin login 自动写入）
 ```
+
+## 评测（Terminal-Bench 2.0）
+
+- Harbor 适配器 `bench/terminal-bench/lyzbot_agent.py`：把 lyzbot 装进任务容器跑官方 Terminal-Bench 2.0（deepseek-flash；支持 `LYZBOT_LOCAL_TGZ` 本地二进制直传，见 `scripts/build-glibc231-tarball.sh`）
+- 固定 25 题 A/B 子集（`round4.yaml`）：v0.5.3 mean **0.720（18/25）**，历史与逐题对比见 `bench/terminal-bench/AB.md`；`bash bench/terminal-bench/ab.sh <tag>` 跑完自动对比基线
+- 失败归因 `bench/terminal-bench/analyze.py`：bucket PASS / TIMEOUT / VERIFIER_FAIL / AGENT_ERR / INFRA + 信号（terminal 调用数、上下文压缩次数、证据打回、时间预算命中、API 重试、失败测试名）
 
 ## 文档
 
