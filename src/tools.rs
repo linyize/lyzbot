@@ -172,6 +172,14 @@ impl ToolRegistry {
             .find(|d| d.name == name)
             .ok_or_else(|| anyhow!("未知工具: {name}"))?;
         let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+        // sleep 轮询护栏（terminal）：顶层首条命令是裸 `sleep N>=2` 且非 background → 直接打回不执行
+        if name == "terminal" {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let bg = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(msg) = sleep_guard(command, bg) {
+                return Err(anyhow!(msg));
+            }
+        }
         // 文件写前快照（write_text_file / patch_file）：改之前备份旧内容，可 /rollback 恢复
         crate::snapshot::backup_for_tool(name, arguments);
         if let Some((srv, tool)) = def.mcp.clone() {
@@ -288,9 +296,112 @@ impl Drop for PgGuard {
     }
 }
 
+/// sleep 轮询护栏（学 Claude Code BashTool detectBlockedSleepPattern）：
+/// 顶层首条命令是裸 `sleep N`（N>=2，含 `sleep 5 && …` / `sleep 5; …`）且非 background → 拦下。
+/// 管道/子 shell/脚本子句里的 sleep、`sleep <2s`（限速）、带额外参数（如 `sleep 5 &`）不拦。
+pub fn sleep_guard(command: &str, background: bool) -> Option<String> {
+    if background {
+        return None;
+    }
+    let first = top_level_first_segment(command).trim();
+    let mut first = first;
+    // 剥离前导 VAR=val 赋值（FOO=1 sleep 5 也算轮询）
+    loop {
+        let mut it = first.splitn(2, char::is_whitespace);
+        let head = it.next().unwrap_or("");
+        if head.len() > 1 && head.contains('=') && !head.contains('/') && !head.contains('"') {
+            first = it.next().unwrap_or("").trim();
+        } else {
+            break;
+        }
+    }
+    let mut it = first.split_whitespace();
+    if it.next() != Some("sleep") {
+        return None;
+    }
+    let secs: f64 = match it.next().and_then(|x| x.parse::<f64>().ok()) {
+        Some(v) => v,
+        None => return None,
+    };
+    if it.next().is_some() {
+        return None; // 还有别的参数（管道/后台 & / 后缀单位）不拦
+    }
+    if secs < 2.0 {
+        return None; // <2s 的短 sleep 视为限速，放行
+    }
+    Some(format!(
+        "已拦下（sleep 轮询）: 命令以 `sleep {secs}` 开头，禁止在工具里干等。\
+等任务请改用: (1) terminal background=true 后台跑（完成会自动推送通知）；(2) systemd-run --unit=… 长任务（有 watcher）；(3) 定时汇报用 cron_manage；\
+真要限速延迟须 <2 秒；只想查一次状态就去掉 sleep 直接查。"
+    ))
+}
+
+/// 取顶层第一条命令（按 ; / && / || / 换行 切；引号/括号内的分隔符不算）
+fn top_level_first_segment(cmd: &str) -> &str {
+    let b = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' && quote == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = c,
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            b';' | b'\n' if depth == 0 => return &cmd[..i],
+            b'&' if depth == 0 && i + 1 < b.len() && b[i + 1] == b'&' => return &cmd[..i],
+            b'|' if depth == 0 && i + 1 < b.len() && b[i + 1] == b'|' => return &cmd[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_guard_blocks_polling_but_not_legit() {
+        // 顶层首条 sleep N>=2 → 拦（含 && / ; 链、前导赋值）
+        assert!(sleep_guard("sleep 30; ls", false).is_some());
+        assert!(sleep_guard("sleep 210 && systemctl --user is-active x", false).is_some());
+        assert!(sleep_guard("  sleep 5", false).is_some());
+        assert!(sleep_guard("sleep 5\nls", false).is_some());
+        assert!(sleep_guard("FOO=1 sleep 9; check", false).is_some());
+        assert!(sleep_guard("sleep 2", false).is_some());
+        let msg = sleep_guard("sleep 30; ls", false).unwrap();
+        assert!(msg.contains("background=true") && msg.contains("cron_manage"), "{msg}");
+        // background=true → 放行
+        assert!(sleep_guard("sleep 30; ls", true).is_none());
+        // <2s 限速放任
+        assert!(sleep_guard("sleep 1", false).is_none());
+        assert!(sleep_guard("sleep 0.5", false).is_none());
+        // 管道 / 子 shell / 非首条 / 脚本内 sleep 不拦
+        assert!(sleep_guard("sleep 30 | cat", false).is_none());
+        assert!(sleep_guard("(sleep 30; ls)", false).is_none());
+        assert!(sleep_guard("cd /tmp; sleep 30", false).is_none());
+        assert!(sleep_guard("bash -c 'sleep 30'", false).is_none());
+        // 带额外参数/后缀单位（含后台 &）不拦
+        assert!(sleep_guard("sleep 30 &", false).is_none());
+        assert!(sleep_guard("sleep 30s", false).is_none());
+        // 引号里的分隔符不当切点：命令本体不是 sleep
+        assert!(sleep_guard("echo 'a; sleep 30'", false).is_none());
+        assert!(sleep_guard("ls", false).is_none());
+        assert!(sleep_guard("", false).is_none());
+    }
 
     #[test]
     fn protocol_version_gates_tool_loading() {

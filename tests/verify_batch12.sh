@@ -49,7 +49,7 @@ if [ "$NA" = "10" ]; then echo "✅ A3 共 10 次模型请求即停（不跑满 
 # ---------- B: 单轮墙钟预算 → 注入收尾提示、模型给结论 ----------
 H=$T/hb; init_home $H
 cat > $T/sB.json <<'EOF'
-[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"sleep 2"},"id":"c1"}]},
+[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"true && sleep 2"},"id":"c1"}]},
   {"text":"结论：A 可行，B 待评估"} ]
 EOF
 start_model $H $T/sB.json "turn_max_seconds = 1"
@@ -61,7 +61,7 @@ case "$OUT" in *"结论：A 可行"*) echo "✅ B2 模型据此给出最终结�
 # ---------- C: 预算已提示后模型仍要调工具 → 不执行，无工具总结收尾 ----------
 H=$T/hc; init_home $H
 cat > $T/sC.json <<'EOF'
-[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"sleep 2"},"id":"c1"}]},
+[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"true && sleep 2"},"id":"c1"}]},
   {"tool_calls":[{"tool":"terminal","arguments":{"command":"echo SHOULD_NOT_RUN_XYZ"},"id":"c2"}]},
   {"text":"总结：已做 X，未完成 Y"} ]
 EOF
@@ -85,7 +85,7 @@ cat > $T/evD.json <<'EOF'
 [ {"t":"C2C_MESSAGE_CREATE","delay":0.2,"d":{"id":"m1","content":"跑个慢活","author":{"user_openid":"u1"}}} ]
 EOF
 cat > $T/sD.json <<'EOF'
-[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"sleep 12"},"id":"c1"}]},
+[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"true && sleep 12"},"id":"c1"}]},
   {"text":"好"} ]
 EOF
 : > $T/qqlogD.jsonl; : > $T/req.jsonl

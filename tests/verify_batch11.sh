@@ -81,7 +81,7 @@ cat > $T/evB.json <<'EOF'
   {"t":"C2C_MESSAGE_CREATE","delay":0.5,"d":{"id":"m2","content":"/btw 快问一句","author":{"user_openid":"u1"}}} ]
 EOF
 cat > $T/sB.json <<'EOF'
-[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"sleep 4 && echo done"},"id":"c1"}]},
+[ {"tool_calls":[{"tool":"terminal","arguments":{"command":"bash -c 'sleep 4' && echo done"},"id":"c1"}]},
   {"text":"旁路答复：好"},
   {"text":"好"} ]
 EOF

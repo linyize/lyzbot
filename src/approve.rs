@@ -1,5 +1,5 @@
 // 危险工具审批 + 按钮提问（对标 Hermes 的 approval keyboard / clarify）
-// - needs_approval 工具执行前经 Approver 发确认卡：允许一次 / 始终允许（记入 allowlist）/ 拒绝，120s 超时默认拒绝
+// - needs_approval 工具执行前经 Approver 发确认卡：允许一次 / 始终允许（记入 allowlist）/ 拒绝，默认 300s 超时默认拒绝（LYZBOT_APPROVAL_TIMEOUT_SECS 可调）
 // - ask_user 内建工具：带最多 6 个选项按钮的选择题，用户点击 / 回复序号或文字作答
 // - 无审批通道（本地 chat / cron）时：危险工具直接拒，ask_user 直接回 ERROR
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ pub enum AskOutcome {
     AllowAlways,
     /// 用户明确拒绝（点了拒绝按钮 / 回复否）
     Denied,
-    /// 120s 内没有答复
+    /// 超时内没有答复（默认 300s）
     Timeout,
     /// 通知发不出去（没有审批通道 / 通道断了）
     NoChannel,
@@ -51,12 +51,14 @@ impl AskOutcome {
         matches!(self, AskOutcome::AllowOnce | AskOutcome::AllowAlways)
     }
     /// 给工具结果/日志用的原因说明
-    pub fn reason_cn(&self) -> &'static str {
+    pub fn reason_cn(&self) -> String {
         match self {
-            AskOutcome::AllowOnce | AskOutcome::AllowAlways => "已通过",
-            AskOutcome::Denied => "用户点了拒绝",
-            AskOutcome::Timeout => "120 秒内未收到确认（超时）",
-            AskOutcome::NoChannel => "当前会话没有审批通道（本地/cron）或通道已断",
+            AskOutcome::AllowOnce | AskOutcome::AllowAlways => "已通过".to_string(),
+            AskOutcome::Denied => "用户点了拒绝".to_string(),
+            AskOutcome::Timeout => {
+                format!("{} 秒内未收到确认（超时）", approval_timeout_secs())
+            }
+            AskOutcome::NoChannel => "当前会话没有审批通道（本地/cron）或通道已断".to_string(),
         }
     }
 }
@@ -83,6 +85,18 @@ pub enum Click {
 
 pub type Pending = Arc<Mutex<HashMap<String, PendingEntry>>>;
 
+/// 审批/提问等待时长（秒）：默认 300（对齐 Hermes approvals.timeout）；
+/// env `LYZBOT_APPROVAL_TIMEOUT_SECS` 可覆盖（测试/调参）；<=0 或垃圾值回落默认
+pub fn approval_timeout_secs() -> u64 {
+    parse_timeout_secs(std::env::var("LYZBOT_APPROVAL_TIMEOUT_SECS").ok().as_deref())
+}
+
+fn parse_timeout_secs(v: Option<&str>) -> u64 {
+    v.and_then(|x| x.trim().parse::<u64>().ok())
+        .filter(|x| *x > 0)
+        .unwrap_or(300)
+}
+
 pub struct Approver {
     pub session: String,
     pub pending: Pending,
@@ -106,7 +120,7 @@ impl Approver {
             self.pending.lock().await.remove(&self.session);
             return AskOutcome::NoChannel;
         }
-        match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        match tokio::time::timeout(Duration::from_secs(approval_timeout_secs()), rx).await {
             Ok(Ok(Answer::Decision(Decision::AllowOnce))) => AskOutcome::AllowOnce,
             Ok(Ok(Answer::Decision(Decision::AllowAlways))) => AskOutcome::AllowAlways,
             Ok(Ok(Answer::Decision(Decision::Deny))) | Ok(Ok(_)) => {
@@ -144,7 +158,7 @@ impl Approver {
             self.pending.lock().await.remove(&self.session);
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        match tokio::time::timeout(Duration::from_secs(approval_timeout_secs()), rx).await {
             Ok(Ok(Answer::Choice(i))) => options.get(i).cloned(),
             _ => {
                 self.pending.lock().await.remove(&self.session);
@@ -172,7 +186,7 @@ impl Approver {
             self.pending.lock().await.remove(&self.session);
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        match tokio::time::timeout(Duration::from_secs(approval_timeout_secs()), rx).await {
             Ok(Ok(Answer::Text(t))) => Some(t),
             _ => {
                 self.pending.lock().await.remove(&self.session);
@@ -282,6 +296,14 @@ mod tests {
         assert_eq!(ap.ask("确认?").await, AskOutcome::NoChannel);
         assert!(!AskOutcome::NoChannel.allowed());
         assert!(AskOutcome::NoChannel.reason_cn().contains("审批通道"));
+        // 审批超时默认 300s（对齐 Hermes），env 解析容错
+        assert_eq!(parse_timeout_secs(None), 300);
+        assert_eq!(parse_timeout_secs(Some("600")), 600);
+        assert_eq!(parse_timeout_secs(Some(" 45 ")), 45);
+        assert_eq!(parse_timeout_secs(Some("0")), 300);
+        assert_eq!(parse_timeout_secs(Some("-5")), 300);
+        assert_eq!(parse_timeout_secs(Some("abc")), 300);
+        assert!(AskOutcome::Timeout.reason_cn().contains("秒内未收到确认"));
         // 明确拒绝 → Denied
         let (tx, mut rx) = mpsc::channel::<Prompt>(4);
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));

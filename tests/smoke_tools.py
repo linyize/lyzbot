@@ -18,7 +18,7 @@ def check(name, cond, detail=""):
 # terminal
 r = call("terminal", {"command": "echo hello && echo err >&2 && exit 3"})
 check("terminal 输出+stderr+退出码", r["ok"] and "hello" in r["text"] and "[exit code 3]" in r["text"], r)
-r = call("terminal", {"command": "sleep 5", "timeout": 1})
+r = call("terminal", {"command": "true && sleep 5", "timeout": 1})
 check("terminal 超时", not r["ok"] and "超时" in r["text"], r)
 
 # read_file
