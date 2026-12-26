@@ -17,6 +17,7 @@ mod exec;
 mod evidence;
 mod execpolicy;
 mod mcp;
+mod ctrlframe;
 mod memory;
 mod model;
 mod plugins;

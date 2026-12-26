@@ -43,17 +43,38 @@ pub struct Outcome {
 }
 
 /// 从文本里取出 `<evidence>…</evidence>` 块；返回 (剥掉块后的文本, 块内文本)
+///
+/// 防伪造/防误伤：正文或引用里可能带着 `<evidence>` 字面量（来自工具输出/代码片段），
+/// 所以不做「第一个 OPEN + 第一个 CLOSE」的贪婪匹配，而是收集所有配对块，
+/// 优先取**收尾在整条文本末尾**的那个（提示词要求证据块放在最终答复末尾），
+/// 没有贴末尾的块时退回取最后一个配对块。
 pub fn extract_block(text: &str) -> Option<(String, String)> {
     const OPEN: &str = "<evidence>";
     const CLOSE: &str = "</evidence>";
-    let start = text.find(OPEN)?;
-    let inner_start = start + OPEN.len();
-    let end_rel = text[inner_start..].find(CLOSE)?;
-    let end = inner_start + end_rel;
-    let inner = text[inner_start..end].to_string();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0usize;
+    while let Some(i) = text[from..].find(OPEN) {
+        let s = from + i;
+        let inner_start = s + OPEN.len();
+        match text[inner_start..].find(CLOSE) {
+            Some(r) => {
+                let e = inner_start + r + CLOSE.len();
+                pairs.push((s, e));
+                from = e;
+            }
+            None => break,
+        }
+    }
+    let (s, e) = pairs
+        .iter()
+        .rev()
+        .find(|(_, e)| text[*e..].trim().is_empty())
+        .copied()
+        .or_else(|| pairs.last().copied())?;
+    let inner = text[s + OPEN.len()..e - CLOSE.len()].to_string();
     let mut stripped = String::new();
-    stripped.push_str(&text[..start]);
-    stripped.push_str(&text[end + CLOSE.len()..]);
+    stripped.push_str(&text[..s]);
+    stripped.push_str(&text[e..]);
     Some((stripped.trim().to_string(), inner))
 }
 
@@ -377,5 +398,15 @@ mod tests {
         assert!(!looks_like_done_claim("你好，今天天气不错"));
         // extract_block 不配对 → None
         assert!(extract_block("开始 <evidence> 没结束").is_none());
+        // 正文引用里带 <evidence> 字面量：优先取收尾在末尾的那块，不吞掉正文
+        let t2 = "说明：工具输出里出现过 <evidence>假块</evidence> 的示例。\n真正的总结。\n<evidence>\n- 需求：x | 证据：tool:terminal\n</evidence>";
+        let (stripped2, inner2) = extract_block(t2).unwrap();
+        assert!(inner2.contains("需求：x"), "应取末尾块: {inner2}");
+        assert!(stripped2.contains("真正的总结"), "{stripped2}");
+        assert!(stripped2.contains("假块"), "引用里的字面量不该被剥掉: {stripped2}");
+        // 没有贴末尾的块 → 退回最后一个配对块
+        let t3 = "前 <evidence>甲</evidence> 中 <evidence>乙</evidence> 后";
+        let (_, inner3) = extract_block(t3).unwrap();
+        assert_eq!(inner3, "乙");
     }
 }
