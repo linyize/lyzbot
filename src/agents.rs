@@ -2904,39 +2904,24 @@ impl<'a> Agent<'a> {
                 p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——replace_memory 替换、forget_memory 删除）\n");
             }
         }
-        let idx = skills::index_for_model(&self.cfg.skills_dir());
+        let sdir = self.cfg.skills_dir();
+        let idx = skills::index_for_model(&sdir);
         if !idx.is_empty() {
-            p.push_str("\n[可用技能]（回复前先扫一遍：只要有技能与任务相关——哪怕只是部分相关——必须先 skill_view 读全文再动手，宁可多读也别漏步骤/坑；用户也可用 /<技能名> 直接调用；按分类分组）\n");
-            let mut cats: Vec<String> = idx
-                .iter()
-                .map(|s| s.category.clone())
-                .filter(|c| !c.is_empty())
-                .collect();
-            cats.sort();
-            cats.dedup();
-            for c in &cats {
-                p.push_str(&format!("[{c}]\n"));
-                for s in idx.iter().filter(|s| &s.category == c) {
-                    p.push_str(&format!(
-                        "- {}: {}\n",
-                        s.name,
-                        skills::truncate_desc(&s.description, skills::DESC_LIMIT_DEF)
-                    ));
+            p.push_str("\n[可用技能]（回复前先扫一遍：只要有技能与任务相关——哪怕只是部分相关——必须先 skill_view 读全文再动手，宁可多读也别漏步骤/坑；用户也可用 /<技能名> 直接调用；按分类分组，组内按常用度排序）\n");
+            let usage = skills::usage_counts(&sdir);
+            let ents = skills::catalog(&idx, &usage, skills::DESC_LIMIT_DEF);
+            let has_cats = ents.iter().any(|e| !e.group.is_empty());
+            let mut cur = String::from("\u{0}");
+            for e in &ents {
+                if e.group != cur {
+                    if !e.group.is_empty() {
+                        p.push_str(&format!("[{}]\n", e.group));
+                    } else if has_cats {
+                        p.push_str("[未分类]\n");
+                    }
+                    cur = e.group.clone();
                 }
-            }
-            let flat: Vec<&skills::SkillInfo> =
-                idx.iter().filter(|s| s.category.is_empty()).collect();
-            if !flat.is_empty() {
-                if !cats.is_empty() {
-                    p.push_str("[未分类]\n");
-                }
-                for s in flat {
-                    p.push_str(&format!(
-                        "- {}: {}\n",
-                        s.name,
-                        skills::truncate_desc(&s.description, skills::DESC_LIMIT_DEF)
-                    ));
-                }
+                p.push_str(&format!("- {}: {}\n", e.name, e.desc));
             }
         }
         // deferred 工具目录：不注入 schema，按需 tool_search/tool_describe/tool_call
@@ -4448,28 +4433,21 @@ fn skills_list_text(dir: &std::path::Path) -> String {
     if idx.is_empty() {
         return "（没有技能）".to_string();
     }
-    let mut cats: Vec<String> = idx
-        .iter()
-        .map(|s| s.category.clone())
-        .filter(|c| !c.is_empty())
-        .collect();
-    cats.sort();
-    cats.dedup();
+    let usage = skills::usage_counts(dir);
+    let ents = skills::catalog(&idx, &usage, skills::DESC_LIMIT_DEF);
+    let has_cats = ents.iter().any(|e| !e.group.is_empty());
     let mut lines: Vec<String> = Vec::new();
-    for c in &cats {
-        lines.push(format!("[{c}]"));
-        for s in idx.iter().filter(|s| &s.category == c) {
-            lines.push(format!("- {} — {}", s.name, s.description));
+    let mut cur = String::from("\u{0}");
+    for e in &ents {
+        if e.group != cur {
+            if !e.group.is_empty() {
+                lines.push(format!("[{}]", e.group));
+            } else if has_cats {
+                lines.push("[未分类]".to_string());
+            }
+            cur = e.group.clone();
         }
-    }
-    let flat: Vec<&skills::SkillInfo> = idx.iter().filter(|s| s.category.is_empty()).collect();
-    if !flat.is_empty() {
-        if !cats.is_empty() {
-            lines.push("[未分类]".to_string());
-        }
-        for s in flat {
-            lines.push(format!("- {} — {}", s.name, s.description));
-        }
+        lines.push(format!("- {} — {}", e.name, e.desc));
     }
     lines.join("\n")
 }

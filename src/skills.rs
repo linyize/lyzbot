@@ -374,6 +374,85 @@ pub fn index_for_model(dir: &Path) -> Vec<SkillInfo> {
     index(dir).into_iter().filter(|s| s.model_invocable).collect()
 }
 
+// ───── 目录条目：rank 分层 + digest 去重（学 dsh skill 索引）─────
+
+/// 技能用量（use_count）读取：给索引排序用；没有记录 = 0
+pub fn usage_counts(dir: &Path) -> HashMap<String, u64> {
+    load_usage_map(dir)
+        .into_iter()
+        .map(|(k, v)| {
+            let n = v.get("use_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            (k, n)
+        })
+        .collect()
+}
+
+/// 目录条目（已排序 + digest 去重），系统提示 [可用技能] 和 skills_list 共用
+pub struct CatalogEntry {
+    /// 分类名（""=未分类，排最后）
+    pub group: String,
+    pub name: String,
+    /// 展示用描述（已截断；与前面条目描述重复时改为「（描述同 <首个技能名>）」）
+    pub desc: String,
+}
+
+/// 描述归一化（折叠空白 + 小写），做 digest 比对用
+fn desc_digest(d: &str) -> String {
+    d.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// 生成目录条目：
+/// - rank 分层：组内按 use_count 降序（常用技能靠前更受注意），同分按名称
+/// - 分组顺序：分类按字母序，未分类（""）排最后
+/// - digest 去重：描述归一化后与之前条目重复的，描述改成「（描述同 <首个技能名>）」省 token
+pub fn catalog(idx: &[SkillInfo], usage: &HashMap<String, u64>, limit: usize) -> Vec<CatalogEntry> {
+    let mut cats: Vec<String> = idx
+        .iter()
+        .map(|s| s.category.clone())
+        .filter(|c| !c.is_empty())
+        .collect();
+    cats.sort();
+    cats.dedup();
+    let mut groups: Vec<String> = cats;
+    groups.push(String::new()); // 未分类最后
+    let mut out: Vec<CatalogEntry> = Vec::new();
+    let mut seen: HashMap<String, String> = HashMap::new(); // digest → 首个技能名
+    for g in groups {
+        let mut items: Vec<&SkillInfo> = idx.iter().filter(|s| s.category == g).collect();
+        if items.is_empty() {
+            continue;
+        }
+        // 组内：按用量降序，同分按名称
+        items.sort_by(|a, b| {
+            let ua = usage.get(&a.name).copied().unwrap_or(0);
+            let ub = usage.get(&b.name).copied().unwrap_or(0);
+            ub.cmp(&ua).then_with(|| a.name.cmp(&b.name))
+        });
+        for s in items {
+            let dig = desc_digest(&s.description);
+            let desc = if dig.chars().count() >= 8 {
+                if let Some(first) = seen.get(&dig) {
+                    format!("（描述同 {first}）")
+                } else {
+                    seen.insert(dig, s.name.clone());
+                    truncate_desc(&s.description, limit)
+                }
+            } else {
+                truncate_desc(&s.description, limit)
+            };
+            out.push(CatalogEntry {
+                group: g.clone(),
+                name: s.name.clone(),
+                desc,
+            });
+        }
+    }
+    out
+}
+
 /// 该技能是否允许模型调用（skill_view）；不存在时按 true（让后续报"没有这个技能"）
 pub fn model_invocable(dir: &Path, name: &str) -> bool {
     match locate(dir, name) {
@@ -1603,6 +1682,48 @@ mod tests {
         assert!(read_snapshot(&dir).is_some());
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_file(&snap);
+    }
+
+    #[test]
+    fn catalog_rank_and_digest_dedup() {
+        let mk = |name: &str, cat: &str, desc: &str| SkillInfo {
+            name: name.to_string(),
+            description: desc.to_string(),
+            category: cat.to_string(),
+            model_invocable: true,
+            user_invocable: true,
+        };
+        let idx = vec![
+            mk("a-low", "cat1", "甲技能：做一件事的流程说明"),
+            mk("b-high", "cat1", "乙技能：另一套完全不同的流程"),
+            mk("c-dup", "cat1", "甲技能：做一件事的流程说明"), // 与 a-low 描述相同（归一化后）
+            mk("flat", "", "未分类技能：独立的一条说明"),
+        ];
+        let mut usage = HashMap::new();
+        usage.insert("a-low".to_string(), 1u64);
+        usage.insert("c-dup".to_string(), 7u64);
+        usage.insert("b-high".to_string(), 3u64);
+        let ents = catalog(&idx, &usage, 80);
+        // 分组：cat1 在前、未分类最后
+        let groups: Vec<&str> = ents.iter().map(|e| e.group.as_str()).collect();
+        assert_eq!(groups, vec!["cat1", "cat1", "cat1", ""]);
+        // rank：组内按 use_count 降序（c-dup 7 最前，b-high 3，a-low 1）
+        assert_eq!(ents[0].name, "c-dup");
+        assert_eq!(ents[1].name, "b-high");
+        assert_eq!(ents[2].name, "a-low");
+        // digest 去重：c-dup 先出现拿到全文，a-low 后来重复 → 指向 c-dup
+        assert!(ents[0].desc.contains("甲技能"), "{}", ents[0].desc);
+        assert_eq!(ents[2].desc, "（描述同 c-dup）");
+        // 不重复的描述保持原文
+        assert!(ents[1].desc.contains("乙技能"));
+        // 用量全 0 时按名称排序
+        let ents0 = catalog(&idx, &HashMap::new(), 80);
+        let cat1: Vec<&str> = ents0.iter().filter(|e| e.group == "cat1").map(|e| e.name.as_str()).collect();
+        assert_eq!(cat1, vec!["a-low", "b-high", "c-dup"]);
+        // 短描述（<8 字符归一化）不做去重替换
+        let idx2 = vec![mk("x", "c", "短"), mk("y", "c", "短")];
+        let e2 = catalog(&idx2, &HashMap::new(), 80);
+        assert!(e2.iter().all(|e| e.desc == "短"));
     }
 
     #[test]

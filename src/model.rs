@@ -414,6 +414,14 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// 退避抖动（学 dsh llm-retry）：基础秒数 + [0, base/2) 的随机抖动，
+/// 避免多个进程/通道同时重试时又在同一时刻砸同一个端点。r 取 [0,1)（测试可注入）。
+fn backoff_jittered(base_secs: u64, r: f64) -> std::time::Duration {
+    let r = r.clamp(0.0, 1.0);
+    let secs = base_secs as f64 + r * (base_secs as f64) * 0.5;
+    std::time::Duration::from_secs_f64(secs)
+}
+
 /// 发送 /chat/completions，对 429 / 5xx / 网络错误做退避重试（共 3 次）；
 /// 429/503 若带 Retry-After 头则按服务端要求的时间等（封顶 MAX_RETRY_AFTER_SECS）
 async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Response> {
@@ -450,11 +458,11 @@ async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Respon
             }
         }
         if attempt < delays.len() {
-            let d = retry_after.unwrap_or_else(|| std::time::Duration::from_secs(delays[attempt]));
+            let d = retry_after.unwrap_or_else(|| backoff_jittered(delays[attempt], rand::random()));
             let src = if retry_after.is_some() { "（服务端 Retry-After）" } else { "" };
             tracing::warn!(
-                "模型请求失败，{}s 后重试{src}（第 {} 次）: {last_err}",
-                d.as_secs(),
+                "模型请求失败，{:.1}s 后重试{src}（第 {} 次）: {last_err}",
+                d.as_secs_f64(),
                 attempt + 1
             );
             tokio::time::sleep(d).await;
@@ -721,6 +729,19 @@ mod tests {
         // 普通消息不带该字段（skip_serializing_if）
         let v2 = serde_json::to_value(Message::text("user", "hi")).unwrap();
         assert!(v2.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn backoff_jitter_bounds() {
+        // r=0 → 基础秒；r=1 → 上限 1.5 倍；中间值落在区间内
+        assert_eq!(backoff_jittered(1, 0.0).as_secs_f64(), 1.0);
+        assert_eq!(backoff_jittered(1, 1.0).as_secs_f64(), 1.5);
+        assert_eq!(backoff_jittered(8, 1.0).as_secs_f64(), 12.0);
+        let mid = backoff_jittered(4, 0.5).as_secs_f64();
+        assert!(mid > 4.0 && mid < 6.0, "mid={mid}");
+        // 越界 r 被 clamp
+        assert_eq!(backoff_jittered(2, 9.0), backoff_jittered(2, 1.0));
+        assert_eq!(backoff_jittered(2, -1.0), backoff_jittered(2, 0.0));
     }
 
     #[test]
