@@ -1,0 +1,22 @@
+schema_version: 1
+job_name: tb2-lyzbot-zero3
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/tb2-lyzbot-results
+n_concurrent_trials: 4
+agent_setup_timeout_multiplier: 2.0
+agent_timeout_multiplier: 2.0
+verifier_timeout_multiplier: 3.0
+environment:
+  env:
+    HTTP_PROXY: http://172.17.0.1:10810
+    HTTPS_PROXY: http://172.17.0.1:10810
+    http_proxy: http://172.17.0.1:10810
+    https_proxy: http://172.17.0.1:10810
+    NO_PROXY: localhost,127.0.0.1,api.deepseek.com
+    no_proxy: localhost,127.0.0.1,api.deepseek.com
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+    task_names: ["cancel-async-tasks", "filter-js-from-html", "make-doom-for-mips", "raman-fitting", "sanitize-git-repo", "train-fasttext", "qemu-startup", "qemu-alpine-ssh"]
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash
