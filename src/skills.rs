@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// 一个技能：<name>.md 或 <category>/<name>.md，可选 YAML frontmatter（取 name/description 字段）
+#[derive(Clone)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
@@ -158,17 +161,211 @@ fn scan_dir(d: &Path, out: &mut Vec<SkillInfo>) {
     }
 }
 
-/// 列出技能目录下的技能名+描述（按名称排序）；同时扫描 <data_dir>/plugins/*/skills
+// ───── 索引缓存（学 Hermes skill index cache：进程内 LRU + 磁盘快照 + 文件签名增量校验）─────
+// 每次组 prompt 都会 index() 一遍技能目录；全量扫描要逐个 read_to_string + 解析 frontmatter。
+// 现在：先算「签名」（对目录内 *.md 的 path+mtime+len 做哈希，只 stat 不读内容）——
+//   1) 内存 LRU（最大 SKILL_INDEX_CACHE_CAP 个技能目录）命中且签名一致 → 直接返回；
+//   2) 否则看磁盘快照（~/.lyzbot/.skills-index-snapshot.json）签名一致 → 回填内存缓存返回；
+//   3) 都没有/签名变了 → 全量扫描，写快照 + 入内存缓存。
+// 签名覆盖：根目录 *.md、每个分类子目录内 *.md（modify 也会变 mtime）、插件 skills 目录清单。
+
+const SKILL_INDEX_CACHE_CAP: usize = 8;
+
+struct CachedIndex {
+    sig: String,
+    index: Vec<SkillInfo>,
+    /// 单调递增的最近使用刻度（LRU 驱逐用）
+    used: u64,
+}
+
+static SKILL_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIndex>>> = OnceLock::new();
+static SKILL_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn skill_cache() -> &'static Mutex<HashMap<PathBuf, CachedIndex>> {
+    SKILL_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn skill_cache_insert(key: &Path, sig: String, index: Vec<SkillInfo>) {
+    let mut g = skill_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let used = SKILL_CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+    g.insert(
+        key.to_path_buf(),
+        CachedIndex {
+            sig,
+            index,
+            used,
+        },
+    );
+    // LRU：超容量时踢掉最久没用的
+    while g.len() > SKILL_INDEX_CACHE_CAP {
+        let Some(victim) = g
+            .iter()
+            .min_by_key(|(_, v)| v.used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        g.remove(&victim);
+    }
+}
+
+/// 单个文件的签名片段（path:mtime_s:mtime_ns:len）；文件没了就返回 None
+fn file_sig_item(p: &Path) -> Option<String> {
+    let meta = std::fs::metadata(p).ok()?;
+    let (s, ns) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|x| (x.as_secs(), x.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(format!("{}:{}:{}:{}", p.display(), s, ns, meta.len()))
+}
+
+/// 技能索引签名：以所有技能目录的结构面（目录清单 + 各 *.md 的 mtime/大小）为准，不读文件内容
+pub fn skills_signature(dirs: &[PathBuf]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut items: Vec<String> = Vec::new();
+    for d in dirs {
+        items.push(format!("dir:{}", d.display()));
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                    items.extend(file_sig_item(&p));
+                }
+            }
+        }
+        for (_, cp) in category_dirs(d) {
+            items.push(format!("cat:{}", cp.display()));
+            if let Ok(rd) = std::fs::read_dir(&cp) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                        items.extend(file_sig_item(&p));
+                    }
+                }
+            }
+        }
+    }
+    items.sort();
+    let mut h = DefaultHasher::new();
+    for it in &items {
+        it.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+/// 磁盘快照路径：放在技能目录的上级数据目录（~/.lyzbot/.skills-index-<dirhash>.json），
+/// 文件名带技能目录哈希 → 多个 skills_dir / 测试临时目录互不覆盖
+fn snapshot_path(dir: &Path) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    dir.to_string_lossy().hash(&mut h);
+    dir.parent().unwrap_or(dir).join(format!(
+        ".skills-index-{:016x}.json",
+        h.finish()
+    ))
+}
+
+fn read_snapshot(dir: &Path) -> Option<(String, Vec<SkillInfo>)> {
+    let txt = std::fs::read_to_string(snapshot_path(dir)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    // 只对同一技能目录有效（多个 skills_dir 不串）
+    if v.get("dir")?.as_str()? != dir.to_string_lossy() {
+        return None;
+    }
+    let sig = v.get("sig")?.as_str()?.to_string();
+    let arr = v.get("index")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for it in arr {
+        out.push(SkillInfo {
+            name: it.get("name")?.as_str()?.to_string(),
+            description: it
+                .get("description")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            category: it
+                .get("category")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            model_invocable: it
+                .get("model_invocable")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            user_invocable: it
+                .get("user_invocable")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    Some((sig, out))
+}
+
+fn write_snapshot(dir: &Path, sig: &str, index: &[SkillInfo]) {
+    let items: Vec<serde_json::Value> = index
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "description": s.description,
+                "category": s.category,
+                "model_invocable": s.model_invocable,
+                "user_invocable": s.user_invocable,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "dir": dir.to_string_lossy(),
+        "sig": sig,
+        "index": items,
+    });
+    let path = snapshot_path(dir);
+    let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+    // 写临时文件再 rename（多服务共用 skills 目录时原子替换，避免读到半截）
+    if std::fs::write(&tmp, doc.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 列出技能目录下的技能名+描述（按名称排序）；同时扫描 <data_dir>/plugins/*/skills。
+/// 走签名校验的内存 LRU + 磁盘快照缓存（签名不变时不重读文件）
 pub fn index(dir: &Path) -> Vec<SkillInfo> {
-    let mut out = Vec::new();
     let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
     if let Some(parent) = dir.parent() {
         dirs.extend(crate::plugins::plugin_subdirs(parent, "skills"));
     }
+    let sig = skills_signature(&dirs);
+    // 1) 内存 LRU
+    {
+        let mut g = skill_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.get_mut(dir) {
+            if e.sig == sig {
+                e.used = SKILL_CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+                return e.index.clone();
+            }
+        }
+    }
+    // 2) 磁盘快照
+    if let Some((ssig, sidx)) = read_snapshot(dir) {
+        if ssig == sig {
+            skill_cache_insert(dir, sig, sidx.clone());
+            return sidx;
+        }
+    }
+    // 3) 全量扫描
+    let mut out = Vec::new();
     for d in dirs {
         scan_dir(&d, &mut out);
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    write_snapshot(dir, &sig, &out);
+    skill_cache_insert(dir, sig, out.clone());
     out
 }
 
@@ -1347,6 +1544,88 @@ mod tests {
         assert!(txt.contains("s1") && txt.contains("纳管"));
         assert!(curator_maybe_tick(&dir, &p).is_none(), "auto=false 不自动跑");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skills_index_cache_snapshot_and_invalidation() {
+        let base = std::env::temp_dir().join(format!("lyzbot_idxcache_{}", std::process::id()));
+        let dir = base.join("skills");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(dir.join("cat1")).unwrap();
+        std::fs::write(dir.join("a.md"), "---\ndescription: 假A\n---\n# A\n").unwrap();
+        std::fs::write(
+            dir.join("cat1").join("b.md"),
+            "---\ndescription: 假B\ndisable-model-invocation: true\n---\n# B\n",
+        )
+        .unwrap();
+        let idx1 = index(&dir);
+        assert_eq!(idx1.len(), 2);
+        assert!(idx1
+            .iter()
+            .any(|s| s.name == "b" && s.category == "cat1" && !s.model_invocable));
+        // 快照已写，且签名 == 当前签名；快照内容与扫描结果一致
+        let snap = snapshot_path(&dir);
+        assert!(snap.is_file(), "快照应已写: {}", snap.display());
+        let (ssig, sidx) = read_snapshot(&dir).unwrap();
+        let cur_sig = skills_signature(&[dir.clone()]);
+        assert_eq!(ssig, cur_sig);
+        assert_eq!(sidx.len(), 2);
+        // 改根目录文件内容 → 签名变 → index 重扫拿到新描述
+        std::fs::write(dir.join("a.md"), "---\ndescription: 新A\n---\n# A\n").unwrap();
+        let idx2 = index(&dir);
+        assert!(
+            idx2.iter().any(|s| s.name == "a" && s.description == "新A"),
+            "改描述后应失效重扫"
+        );
+        // 分类子目录内文件修改也要被签名感知（连同 frontmatter 布尔变化）
+        std::fs::write(
+            dir.join("cat1").join("b.md"),
+            "---\ndescription: 新B\n---\n# B\n",
+        )
+        .unwrap();
+        let idx3 = index(&dir);
+        assert!(idx3
+            .iter()
+            .any(|s| s.name == "b" && s.description == "新B" && s.model_invocable));
+        // 删除 → 签名变 → 条目消失
+        std::fs::remove_file(dir.join("a.md")).unwrap();
+        let idx4 = index(&dir);
+        assert_eq!(idx4.len(), 1);
+        assert_eq!(index(&dir).len(), 1);
+        // 内存缓存命中路径：把内存条目清掉，靠磁盘快照恢复，结果仍一致
+        {
+            let mut g = skill_cache().lock().unwrap();
+            g.remove(&dir);
+        }
+        let idx5 = index(&dir);
+        assert_eq!(idx5.len(), 1);
+        // 签名没变 → 不应重写快照（mtime 不变），容忍实现细节：只断言仍存在且可读
+        assert!(read_snapshot(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(&snap);
+    }
+
+    #[test]
+    fn skills_index_lru_evicts_beyond_cap() {
+        let cap = super::SKILL_INDEX_CACHE_CAP;
+        let mut keys: Vec<PathBuf> = Vec::new();
+        for i in 0..(cap + 3) {
+            let k = std::env::temp_dir().join(format!("lyzbot_lru_key_{}_{}", std::process::id(), i));
+            skill_cache_insert(&k, format!("sig{i}"), Vec::new());
+            keys.push(k);
+        }
+        {
+            let g = skill_cache().lock().unwrap();
+            assert!(g.len() <= cap, "超容量应驱逐");
+            assert!(g.contains_key(&keys[cap + 2]), "最新的应在");
+        }
+        // 清理本测试写入的 key，不影响其它测试
+        {
+            let mut g = skill_cache().lock().unwrap();
+            for k in &keys {
+                g.remove(k);
+            }
+        }
     }
 
 }

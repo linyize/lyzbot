@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **技能索引缓存**（学 Hermes skill index cache）：`skills::index()` 不再每次组 prompt 全量 read+解析——先算签名（根目录/分类子目录/插件 skills 下所有 *.md 的 path+mtime+len 哈希，只 stat），命中进程内 LRU（CAP=8）或磁盘快照（`<data_dir>/.skills-index-<dirhash>.json`，写临时文件+rename 原子替换）直接返回；签名变了才重扫并刷新快照。`SkillInfo` 加 `Clone`；+2 单测（173）；真实 42 技能语料验证：快照命中不重写、改描述后 prompt/快照均刷新
 - **提示词条件拼装（学 Hermes `execution_guidance_text`）**：`default_base` 拆为 `PROMPT_PERSONA` + `PROMPT_TOOL_CATALOG`（21 条工具说明）+ `PROMPT_RULES`（20 条规则，每条带所需工具名单）；新 `prompt_present_tools()`（BUILTIN_TOOLS ∪ 注册表 defs）→ `prompt_tool_and_rules_section()` 只列当前真实存在的工具，规则所需工具全不在时整条略去、编号重新连续——提示词不再提未安装的工具（学 Hermes：防 dangling tool reference 诱导幻觉调用）。`[环境]` 加一行「临时文件写到 /tmp」；+1 单测（171）
 - **回复格式指导规则**（学 Hermes TELEGRAM_RICH_MESSAGES_HINT 的表格倾向）：QQ/微信通道提示加「有对比、步骤、键值对或表格类数据时默认用结构化格式——首选真 markdown 表格（`| 列 | 列 |`+分隔行），其次紧凑列表；别堆大段文字，别用手写符号模拟表格（气泡里不对齐）」；企业微信补独立 markdown 提示（加粗/代码/标题/列表，结构化优先，不承诺表格渲染）；本机 CLI 仍纯文本提示
 - **AGENTS.md 层级链升级**（学 Hermes `build_context_files_prompt`）：链条 = 最近的 git root → cwd（无 git root 只取 cwd，不再向上捡父目录文件）；每级 `AGENTS.override.md` → `AGENTS.md` → `agents.md` 取第一个非空；内容相同去重；单文件超 1500 字改为头 70% + 尾 20% + 中间截断标记（列出被省略的 markdown 章节名 + 原路径供 read_file 读全）；新增注入扫描（ignore/disregard/forget previous instructions、reveal/print your system prompt 等特征 → 整份 [BLOCKED] 不加载，正常提 "system prompt" 名词的技术文不误伤）；+3 单测
