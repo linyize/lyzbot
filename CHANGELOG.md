@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-26
+
 ### Changed
 - **sleep 轮询护栏（学 Claude Code `detectBlockedSleepPattern`）**：`tools.rs` 新增 `sleep_guard(command, background)`（顶层首条命令是裸 `sleep N≥2` 且非 background → 拦下并提示替代：background=true / systemd-run / cron_manage / <2s 限速；管道、子 shell、脚本内、`sleep N &`、后缀单位不拦），接入 `ToolRegistry::call()` 唯一收口（主循环并行/串行 + 子代理 5 个调用点全覆盖）；+1 单测（178）；e2e：mock 场景 `sleep 30; ls` 真被拦（工具结果 ERROR: 已拦下…）
 - **提示词两条**：规则 18 扩写（用户已授权的多步任务一路做到交付、别中途停等确认；真停须写清「需要你回复什么」）；新增末条 terminal 规则（写脚本用 write_text_file 落盘再 bash/python3 运行，禁 `python3 -c` / heredoc；等长任务用 background/systemd-run）→ 规则总数 22；gates 单测同步
@@ -288,7 +290,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/linyize/lyzbot/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/linyize/lyzbot/compare/v0.5.1...v0.5.2
 [0.5.0]: https://github.com/linyize/lyzbot/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/linyize/lyzbot/compare/v0.4.0...v0.4.1

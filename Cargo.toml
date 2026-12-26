@@ -1,6 +1,6 @@
 [package]
 name = "lyzbot"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "轻量高性能 Rust agent harness（QQ 通道）"
 license = "LicenseRef-MITNC-1.0"
