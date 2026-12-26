@@ -61,3 +61,4 @@ python3 bench/terminal-bench/analyze.py tb2-lyzbot-results/<job> [--compare <bas
 | 日期 | job | commit | mean | 备注 |
 |---|---|---|---|---|
 | 2026-12-25 | tb2-lyzbot-round4 | (v0.5.1 前后) | 0.720 (18/25) | **基线** |
+| 2026-12-26 | tb2-lyzbot-ab-df28828 | df28828 (0.5.3) | 0.720 (18/25) | ↑caffe-cifar-10 / extract-moves-from-video / pytorch-model-recovery；↓model-extraction-relu-logits / polyglot-rust-c / rstan-to-pystan。cmp 全 0（基线 44/24/15 次），0 TIMEOUT，用时 72min |
