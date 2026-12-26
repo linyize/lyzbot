@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **微信通道提示改为支持 markdown**（用户 2026-12-26 实测微信可渲染 markdown）：`agents.rs` 通道格式提示从「仅 QQ/企微 markdown、微信纯文本」改为 QQ 与微信都提示支持 markdown/emoji/表格（仅本机 CLI 保留纯文本约束）
 - **输出风格对齐 Hermes + 出站整形**：`default_base` 风格段扩写（一句能答就一句 / 完成报告三要素「改了什么·验证了什么·还剩什么」且不重放过程 / 不复述需求与自述 / 不播报工具调用 / 平实陈述少形容词·不确定直说·用户说错直接指 / 深度按需）；新增规则 18「别停在意图或计划」、19「失败直说并换路」、20「绝不编造输出」；`channel::shape_outbound()` 出站统一 trim + 丢弃整条静默叙述（`*(silent)*`/🔇/孤立 `.`/NO_REPLY 等，对照 Hermes delivery.py），三通道 send/respond/send_proactive 全部接入；+1 单测
 - **QQ 通道改为 markdown 回复 + 三通道统一 markdown 感知切块**（学 Hermes qqbot）：`channel/qq.rs send()` 普通回复从 `msg_type=0` 纯文本改为 `msg_type=2` + `{"markdown":{"content":…}}`，发送被拒时降级 `strip_markdown` 纯文本重发一次；新 `channel::chunk_markdown()` 收敛到 `channel/mod.rs` 供三通道共用（替换各自字符硬切 `chunk_str`）：按换行切、代码块 ``` 跨块自动闭合/重开（带语言标记）、管道表格跨块重复表头+分隔行、多块末尾 `(i/n)` 序号——wecom（markdown，两条发送路径）、weixin（纯文本，仅切块）、qq 全走它；系统提示 QQ 通道格式从「纯文本不要 markdown」改为「支持 markdown/emoji」（weixin 仍纯文本提示）；+5 单测（移至 channel::tests）
 - **上下文预算统一口径 + 运行时自适应（`src/ctxplan.rs`）**：

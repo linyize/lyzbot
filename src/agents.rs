@@ -2863,12 +2863,13 @@ impl<'a> Agent<'a> {
              - 用用户说话的语言回复（用户用中文就中文、用英文就英文）。\n\
              - 如果本轮确实无需回复（如群聊里只是旁听、消息与你无关），最终回复只输出 NO_REPLY 六个字符，系统不会发送任何消息（仍记进聊天记录）。\n"
         ));
-        // 通道格式：QQ（msg_type=2 markdown）和企微渲染 markdown；微信/本地是纯文本气泡
-        if session.starts_with("qq:") {
-            p.push_str(
-                "- 本通道（QQ）支持 markdown 渲染与 emoji：可以用 **加粗**、`行内代码`、```代码块```、# 标题、- 列表；\
+        // 通道格式：QQ / 微信 / 企微 都能渲染 markdown（微信 2026-12-26 用户实测可渲染）；仅本机 CLI 走纯文本提示
+        if session.starts_with("qq:") || session.starts_with("weixin:") {
+            let ch = if session.starts_with("qq:") { "QQ" } else { "微信" };
+            p.push_str(&format!(
+                "- 本通道（{ch}）支持 markdown 渲染与 emoji：可以用 **加粗**、`行内代码`、```代码块```、# 标题、- 列表、| 管道表格 |；\
                  超长回复会自动按 markdown 安全切块（代码块闭合/重开、表格重复表头、(i/n) 序号）。发文件用 send_media。\n",
-            );
+            ));
         } else if !session.contains("wecom") {
             p.push_str("- 本通道按纯文本显示（不渲染 markdown）：不要用 **加粗**、#标题、`代码`、```代码块``` 等记号，列表用 1. / - / • 纯文本。\n");
         }
