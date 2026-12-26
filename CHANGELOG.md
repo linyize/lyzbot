@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **回复格式指导规则**（学 Hermes TELEGRAM_RICH_MESSAGES_HINT 的表格倾向）：QQ/微信通道提示加「有对比、步骤、键值对或表格类数据时默认用结构化格式——首选真 markdown 表格（`| 列 | 列 |`+分隔行），其次紧凑列表；别堆大段文字，别用手写符号模拟表格（气泡里不对齐）」；企业微信补独立 markdown 提示（加粗/代码/标题/列表，结构化优先，不承诺表格渲染）；本机 CLI 仍纯文本提示
 - **AGENTS.md 层级链升级**（学 Hermes `build_context_files_prompt`）：链条 = 最近的 git root → cwd（无 git root 只取 cwd，不再向上捡父目录文件）；每级 `AGENTS.override.md` → `AGENTS.md` → `agents.md` 取第一个非空；内容相同去重；单文件超 1500 字改为头 70% + 尾 20% + 中间截断标记（列出被省略的 markdown 章节名 + 原路径供 read_file 读全）；新增注入扫描（ignore/disregard/forget previous instructions、reveal/print your system prompt 等特征 → 整份 [BLOCKED] 不加载，正常提 "system prompt" 名词的技术文不误伤）；+3 单测
 - **技能索引加点：强制先扫技能**（学 Hermes `## Skills` 语气）：规则 5 与 `[可用技能]` 段头改为「回复前先扫一遍：只要有技能与任务相关（哪怕部分相关）必须先 skill_view 读全文再动手，宁可多读也别漏步骤/坑」；单测 167→170
 

@@ -2868,9 +2868,16 @@ impl<'a> Agent<'a> {
             let ch = if session.starts_with("qq:") { "QQ" } else { "微信" };
             p.push_str(&format!(
                 "- 本通道（{ch}）支持 markdown 渲染与 emoji：可以用 **加粗**、`行内代码`、```代码块```、# 标题、- 列表、| 管道表格 |；\
-                 超长回复会自动按 markdown 安全切块（代码块闭合/重开、表格重复表头、(i/n) 序号）。发文件用 send_media。\n",
+                 超长回复会自动按 markdown 安全切块（代码块闭合/重开、表格重复表头、(i/n) 序号）。发文件用 send_media。\
+                 有对比、步骤、键值对或表格类数据时默认用结构化格式——首选真 markdown 表格（`| 列 | 列 |` + 分隔行），其次紧凑列表；\
+                 别堆成大段文字，也别用手写列表符号/空格模拟表格（气泡里不会对齐）。\n",
             ));
-        } else if !session.contains("wecom") {
+        } else if session.starts_with("wecom:") {
+            p.push_str(
+                "- 本通道（企业微信）支持 markdown：可以用 **加粗**、`行内代码`、```代码块```、# 标题、- 列表；\
+                 有对比、步骤、键值对类数据时优先用紧凑列表等结构化格式，别堆成大段文字。超长回复会自动切块。发文件用 send_media。\n",
+            );
+        } else {
             p.push_str("- 本通道按纯文本显示（不渲染 markdown）：不要用 **加粗**、#标题、`代码`、```代码块``` 等记号，列表用 1. / - / • 纯文本。\n");
         }
         // 自定义人格/设定：<data_dir>/soul.md（每个 profile 独立，改文件即时生效，无需重启）
