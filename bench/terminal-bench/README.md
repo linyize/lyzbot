@@ -37,6 +37,18 @@ cd bench/terminal-bench && PYTHONPATH=$PWD harbor run -c smoke.yaml
 
 已验证：fix-git 冒烟 **reward 1.0**（deepseek-flash + lyzbot 0.4.1，43s）。
 
+## 改 harness 后怎么量化：固定 A/B + 失败归因
+
+见 [`AB.md`](AB.md)。固定 25 题基线（`round4.yaml`，基线 mean **0.720 = 18/25**）：
+
+```bash
+bash bench/terminal-bench/ab.sh <tag>        # 跑 25 题 A/B 并自动对比基线
+python3 bench/terminal-bench/analyze.py tb2-lyzbot-results/<job> [--compare <base>]
+```
+
+`analyze.py` 把每个失败 trial 归入 PASS / TIMEOUT / VERIFIER_FAIL / AGENT_ERR / INFRA，
+并给出信号（terminal 调用数、上下文压缩次数、证据打回、时间预算命中、API 重试、失败测试名）。
+
 ## 适配器做了什么（`lyzbot_agent.py`）
 
 - `install()`：容器内 `curl` 下载 lyzbot linux release（`LYZBOT_VERSION`，默认 0.5.0）到
