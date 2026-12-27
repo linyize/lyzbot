@@ -113,9 +113,11 @@ PIDS="$PIDS $!"
 for i in $(seq 1 350); do grep -q '"content": "好"' $T/qqlogD.jsonl 2>/dev/null && break; sleep 0.1; done
 python3 - "$T/qqlogD.jsonl" <<'PY' && echo "✅ D1 工具 sleep 12 期间看门狗先发了「仍在执行」进度，随后才发最终回复" || FAIL=1
 import json,sys
+def _txt(b):
+    return b.get("content","") or (b.get("markdown") or {}).get("content","")
 rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-posts=[r for r in rows if r.get("http")=="POST" and r.get("body",{}).get("msg_type",0)==0]
-texts=[p["body"].get("content","") for p in posts]
+posts=[r for r in rows if r.get("http")=="POST" and _txt(r.get("body",{}))]
+texts=[_txt(p["body"]) for p in posts]
 ip = next((i for i,t in enumerate(texts) if "仍在执行" in t), None)
 ifin = next((i for i,t in enumerate(texts) if t.strip()=="好"), None)
 print("  texts:", [t[:30] for t in texts])

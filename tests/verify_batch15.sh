@@ -50,7 +50,10 @@ for i in $(seq 1 400); do grep -q "两件都处理好了" $T/qqlog.jsonl 2>/dev/
 sleep 3   # 再等 3 个 tick，确认不会继续第 3 轮
 python3 - "$T/qqlog.jsonl" <<'PY' && echo "✅ A1 /goal 命令 ack → 第 1 轮自动续跑 → 第 2 轮 [GOAL_COMPLETE] 剥离后送达并停下" || FAIL=1
 import json,sys
-texts=[json.loads(l).get("body",{}).get("content","") for l in open(sys.argv[1]) if l.strip() and json.loads(l).get("http")=="POST"]
+def _txt(b):
+    return b.get("content","") or (b.get("markdown") or {}).get("content","")
+rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip() and json.loads(l).get("http")=="POST"]
+texts=[_txt(r.get("body",{})) for r in rows]
 texts=[t for t in texts if t]
 joined="\n".join(texts)
 # 第 2 轮回复必须是剥离标记后的纯文本（exact）；ack 里出现的示例标记不算漏出

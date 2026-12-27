@@ -113,7 +113,10 @@ import json, sys
 lines=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 poses=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 btw = next((i for i,x in enumerate(poses) if x.get("http")=="POST" and "旁路" in json.dumps(x,ensure_ascii=False)), None)
-fin = next((i for i,x in enumerate(poses) if x.get("http")=="POST" and x.get("body",{}).get("content")=="好"), None)
+def _txt(x):
+    b = x.get("body", {})
+    return b.get("content", "") or (b.get("markdown") or {}).get("content", "")
+fin = next((i for i,x in enumerate(poses) if x.get("http")=="POST" and _txt(x)=="好"), None)
 print(f"{btw} {fin}")
 sys.exit(0 if (btw is not None and fin is not None and btw < fin) else 1)
 PY

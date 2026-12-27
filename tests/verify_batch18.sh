@@ -66,7 +66,10 @@ sleep 1
 FAIL=0
 python3 - "$T/qqlog.jsonl" "$PB" <<'PY' && echo "✅ A1 /model 列表 → /model mockb 切换 ack → 列表显示已切 → 后续对话走 mockb 端点" || FAIL=1
 import json,sys
-texts=[json.loads(l).get("body",{}).get("content","") for l in open(sys.argv[1]) if l.strip() and json.loads(l).get("http")=="POST"]
+def _txt(b):
+    return b.get("content","") or (b.get("markdown") or {}).get("content","")
+rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip() and json.loads(l).get("http")=="POST"]
+texts=[_txt(r.get("body",{})) for r in rows]
 texts=[t for t in texts if t]
 joined="\n".join(texts)
 pb=sys.argv[2]
