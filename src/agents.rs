@@ -2849,6 +2849,9 @@ impl<'a> Agent<'a> {
         // 双记忆库注入：memory=助手笔记/任务经验，user=用户画像/偏好；各自独立预算，带用量%提示
         // 群聊会话不注入（隐私，见 memory_injected_for）
         // 学 Hermes：超预算不静默丢条目——全量注入并在头部警示（写入口有预算墙，正常不会超）
+        // 位置：不在这里拼，攒进 mem_block 放到 prompt 尾部（[可用技能] 之后、[环境] 之前）——
+        // 记忆条目会随 remember/自动整理变动，放尾部保住前面静态段（人设/规则/soul/AGENTS/技能索引/摘要）的前缀缓存
+        let mut mem_block = String::new();
         for (which, title) in [("memory", "[记忆]"), ("user", "[用户画像]")] {
             if !memory_injected_for(session) {
                 break;
@@ -2860,16 +2863,16 @@ impl<'a> Agent<'a> {
             }
             let used = memory::used(self.store, which)?;
             let pct = if budget > 0 { used * 100 / budget } else { 0 };
-            p.push_str(&format!("\n{title}（用量 {used}/{budget} = {pct}%）\n"));
+            mem_block.push_str(&format!("\n{title}（用量 {used}/{budget} = {pct}%）\n"));
             for (id, m) in &mems {
-                p.push_str(&format!("[{id}] {m}\n"));
+                mem_block.push_str(&format!("[{id}] {m}\n"));
             }
             if used > budget {
-                p.push_str(&format!(
+                mem_block.push_str(&format!(
                     "（⚠️ 已超预算 {used}/{budget} 字符：新的 remember 会被拒；请先 patch_memory 压缩或 forget_memory 删除旧条目）\n"
                 ));
             } else if pct >= 80 {
-                p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——patch_memory 压缩、forget_memory 删除）\n");
+                mem_block.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——patch_memory 压缩、forget_memory 删除）\n");
             }
         }
         let sdir = self.cfg.skills_dir();
@@ -2902,7 +2905,9 @@ impl<'a> Agent<'a> {
                 p.push_str(&format!("- {}: {}\n", d.name, desc));
             }
         }
-        // 易变的 [环境] 块放最后：前面静态段（基础提示/关于你自己/soul/AGENTS.md/记忆/技能）可被 API 前缀缓存命中
+        // 易变段放最后：[记忆]/[用户画像]（会随 remember/整理变动）→ [环境]（时间/git 每次都变）——
+        // 前面静态段（基础提示/关于你自己/soul/AGENTS.md/摘要/技能索引）可被 API 前缀缓存命中
+        p.push_str(&mem_block);
         p.push_str(&env_block);
         Ok(p)
     }

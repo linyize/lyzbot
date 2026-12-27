@@ -18,6 +18,11 @@
 - **技能复盘成本控制（学 Hermes background_review）**：`review_max_input_tokens` 单次复盘输入 token 累计上限（0=不限；未设 = min(探测窗口×75%, 600000)，探测不到回退 120000；`model::cached_window` 只读 model_probe.json 不联网）；`review_defer = auto`（默认）：本地端点（127.0.0.1 等）回合结束不立即跑，快照入队等机器空闲 `review_defer_settle_secs`（默认 20s）后由 runner 跑，新快照覆盖旧的（合并排队），排队超过 `review_defer_max_age_secs`（默认 1800s）强制跑；`never` = 老行为立即跑；+2 单测（token_cap/defer_enabled 纯逻辑 + defer 空闲队列端到端跑起来）
 - **历史对话检索升级（学 Hermes session_search）**：messages 表加 FTS5 虚表 `messages_fts`（`content='messages'` external content + trigram tokenizer → 中文/任意子串 ≥3 字符可搜；INSERT/DELETE/UPDATE 触发器同步；schema v3→v4，老库首开 `rebuild` 重建索引）；`search_history` 升级四形态（主循环与子代理共用 `agents::history_tool_exec`）：①query 全文搜（FTS5 bm25 排序，空结果/短词<3字回退 LIKE 子串；默认当前会话、`all_sessions=true` 全库、`session=` 指定）；②`session+around_id` 看锚点前后 window 条上下文（含「还有 N 条」与翻页提示）；③`session` 单独读最近消息；④空参数浏览会话列表；结果带 `[id N]` 供翻上下文串接；+2 单测（store fts/around/recent/老库迁移重建 + history_tool_exec 四形态）；e2e `tests/verify_history_fts.sh`（4 项：v4+FTS 行数一致 / FTS5 命中 / browse / 短词回退）
   - 注：Hermes 的「跨会话记忆变更通知」（frozen snapshot + diff note）在 lyzbot **不适用**——lyzbot 每轮回合现读 DB 注入记忆（无冻结快照），不存在陈旧视图，故本批跳过该项
+- **技能内容安全扫描 + 记忆块挪 prompt 尾部（复核后补的两项）**：
+  - `memory::scan_skill_entry`（同 scan_entry 但**不拦管道接 shell**——技能文档 `curl … | bash` 安装示例/markdown 表格 `| Shell` 是正常内容，真语料实测 51 处误报，故 `BAD_MEMORY_ONLY` 只在记忆侧生效）；挂在 `skills::save`（create/update）与 `skills::write_attached`，注入话术/不可见字符/模型控制符/authorized_keys/私钥头一律拒绝（报「技能内容被安全检查拦截…」）；scan_entry 文案去「记忆」前缀通用化
+  - `system_prompt`：`[记忆]/[用户画像]` 从摘要之后挪到 **prompt 尾部**（`[可用技能]`/`[更多工具]` 之后、`[环境]` 之前）——记忆条目的增改不再使后面的技能索引/项目指令等前缀缓存失效（原先只有 `[环境]` 在尾部）
+  - +1 单测（skills save/write_attached 拒不安全内容、放行 curl|bash 与表格；scan_skill_entry 断言并入 scan 测试）；e2e `tests/verify_skill_scan_promptpos.sh`（4 项：注入被拦未落盘 / 正常技能带管道示例可建 / `[可用技能]<[记忆]<[环境]` 顺序 / `[环境]` 仍最末）
+  - 注：真语料 1 个 reference 文件（gsa-human-open-access-download.md）含历史遗留 U+200B——未擅改，agent 下次重写该文件会被拦并报出 U+200B 位置
 
 ## [0.5.5] - 2026-12-26
 
