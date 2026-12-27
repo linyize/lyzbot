@@ -94,6 +94,27 @@ pub struct Config {
     /// 技能复盘的工具迭代阈值（默认 10；0 = 不触发）
     #[serde(default)]
     pub skill_review_iters: Option<u64>,
+    /// 记忆写入审批（学 Hermes memory.write_approval；默认 false）：开启后 remember/patch_memory/forget_memory
+    /// 及后台抽记忆/整理都先暂存，用户 /memory approve 后才落盘；/memory approval on|off 写 <data_dir>/approval_gates.json 覆盖
+    #[serde(default)]
+    pub memory_write_approval: Option<bool>,
+    /// 技能写入审批（学 Hermes skills.write_approval；默认 false）：skill_manage 写操作先暂存，/skills approve 后落盘
+    #[serde(default)]
+    pub skills_write_approval: Option<bool>,
+    /// 技能复盘单次输入 token 上限（学 Hermes background_review.max_input_tokens）：0 = 不限；
+    /// 未设 = min(探测窗口×75%, 600000)，探测不到回退 120000
+    #[serde(default)]
+    pub review_max_input_tokens: Option<usize>,
+    /// 技能复盘 defer（学 Hermes background_review.defer）：auto（默认）= 本地端点（127.0.0.1 等）等空闲 settle 秒再跑、
+    /// 新消息打断就排队合并（最新快照覆盖旧的）；never = 总是回合结束立即跑
+    #[serde(default)]
+    pub review_defer: Option<String>,
+    /// defer 的空闲等待秒数（默认 20）
+    #[serde(default)]
+    pub review_defer_settle_secs: Option<u64>,
+    /// defer 的最长等待秒数（默认 1800）：等太久即使不空闲也跑
+    #[serde(default)]
+    pub review_defer_max_age_secs: Option<u64>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）

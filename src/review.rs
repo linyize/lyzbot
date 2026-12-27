@@ -91,69 +91,208 @@ pub fn review_snapshot(msgs: &[Message], tail: usize) -> String {
     out
 }
 
-/// 技能复盘（后台，不阻塞回复）：模型只能调 skill_manage，最多 4 次模型调用。
-pub fn spawn_skill_review(cfg: Config, session: String, snapshot: String) {
-    tokio::spawn(async move {
-        let dir = cfg.skills_dir();
-        let mut catalog = String::new();
-        for s in crate::skills::index_for_model(&dir).into_iter().take(60) {
-            catalog.push_str(&format!(
-                "- {}: {}\n",
-                s.name,
-                crate::skills::truncate_desc(&s.description, 60)
-            ));
+/// 复盘输入 token 上限（学 Hermes auxiliary.background_review.max_input_tokens）：
+/// Some(cap) 有上限；None = 不限（显式 0）。未设 = min(探测窗口×75%, 600000)，探测不到回退 120000
+pub fn token_cap(cfg: &Config) -> Option<usize> {
+    match cfg.review_max_input_tokens {
+        Some(0) => None,
+        Some(v) => Some(v),
+        None => {
+            let w = crate::model::cached_window(&cfg.model).unwrap_or(0);
+            if w > 0 {
+                Some(((w as u64 * 3 / 4) as usize).min(600_000))
+            } else {
+                Some(120_000)
+            }
         }
-        let sys = Message::system(
-            "你是技能复盘器（后台复盘，学 Hermes background review）。刚刚结束了一轮真实工作对话，快照给你。\
+    }
+}
+
+/// 复盘是否 defer（学 Hermes background_review.defer）：auto（默认）= 本地端点（127.0.0.1 等）等空闲再跑；
+/// never = 总是回合结束立即跑
+pub fn defer_enabled(cfg: &Config) -> bool {
+    let mode = cfg
+        .review_defer
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    mode != "never" && crate::model::is_local_base(&cfg.model.api_base)
+}
+
+fn approx_msgs_tokens(msgs: &[Message]) -> usize {
+    let mut n = 0usize;
+    for m in msgs {
+        if let Some(Value::String(s)) = &m.content {
+            n += crate::agents::est_tokens(s);
+        }
+        if let Some(tc) = &m.tool_calls {
+            n += crate::agents::est_tokens(&tc.to_string());
+        }
+    }
+    n
+}
+
+struct Deferred {
+    cfg: Config,
+    session: String,
+    snapshot: String,
+    queued_at: std::time::Instant,
+}
+
+static DEFERRED: std::sync::Mutex<Option<Deferred>> = std::sync::Mutex::new(None);
+static RUNNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 技能复盘（后台，不阻塞回复）：模型只能调 skill_manage，最多 4 次模型调用。
+/// defer（本地端点默认开，学 Hermes background_review.defer）：快照入队等机器空闲再跑，新快照覆盖旧的（合并排队）。
+pub fn spawn_skill_review(cfg: Config, session: String, snapshot: String) {
+    if defer_enabled(&cfg) {
+        if let Ok(mut g) = DEFERRED.lock() {
+            *g = Some(Deferred {
+                cfg,
+                session,
+                snapshot,
+                queued_at: std::time::Instant::now(),
+            });
+        }
+        ensure_defer_runner();
+        return;
+    }
+    tokio::spawn(async move {
+        run_skill_review(cfg, session, snapshot).await;
+    });
+}
+
+/// defer runner：每秒查一次；无人跑回合且空闲达到 settle 秒（或排队超过 max_age）就取最新快照跑一次
+fn ensure_defer_runner() {
+    if RUNNER.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut idle_since: Option<std::time::Instant> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let busy = crate::progress::any_running();
+            if busy {
+                idle_since = None;
+            } else if idle_since.is_none() {
+                idle_since = Some(std::time::Instant::now());
+            }
+            let take = {
+                let g = match DEFERRED.lock() {
+                    Ok(g) => g,
+                    Err(_) => continue,
+                };
+                match g.as_ref() {
+                    None => false,
+                    Some(d) => {
+                        let age = d.queued_at.elapsed().as_secs();
+                        let settle = d.cfg.review_defer_settle_secs.unwrap_or(20);
+                        let max_age = d.cfg.review_defer_max_age_secs.unwrap_or(1800);
+                        age >= max_age
+                            || (!busy && settle == 0)
+                            || idle_since
+                                .map(|t| t.elapsed().as_secs() >= settle)
+                                .unwrap_or(false)
+                    }
+                }
+            };
+            if take {
+                let item = DEFERRED.lock().ok().and_then(|mut g| g.take());
+                if let Some(d) = item {
+                    tracing::info!(
+                        session = %d.session,
+                        "skill review defer：空闲，开始复盘（已排队 {}s）",
+                        d.queued_at.elapsed().as_secs()
+                    );
+                    run_skill_review(d.cfg, d.session, d.snapshot).await;
+                    idle_since = None;
+                }
+            }
+        }
+    });
+}
+
+/// 复盘本体：模型只能调 skill_manage，最多 4 次模型调用；输入 token 累计超过上限即止
+pub async fn run_skill_review(cfg: Config, session: String, snapshot: String) {
+    let dir = cfg.skills_dir();
+    let mut catalog = String::new();
+    for s in crate::skills::index_for_model(&dir).into_iter().take(60) {
+        catalog.push_str(&format!(
+            "- {}: {}\n",
+            s.name,
+            crate::skills::truncate_desc(&s.description, 60)
+        ));
+    }
+    let sys = Message::system(
+        "你是技能复盘器（后台复盘，学 Hermes background review）。刚刚结束了一轮真实工作对话，快照给你。\
 判断：这轮里有没有值得沉淀进技能库的打法/命令/踩过的坑？\
 规则：1) 优先更新已有技能（用 op=update + old_string/new_string 打补丁，old_string 必须是原文里唯一命中的片段）；\
 2) 只有确实没有相关技能时才 op=create 建新技能（frontmatter 要有 name/description，正文写清关键命令和坑）；\
 3) 禁止 op=delete；最多改 2 个技能；一次性的任务内容不要写成技能；\
 4) 没有值得沉淀的就不要调任何工具，只回复 NONE。",
-        );
-        let usr = Message::text(
-            "user",
-            &format!(
-                "对话快照：\n{snapshot}\n现有技能目录（改已有技能时用这些名字）：\n{catalog}\n请判断并按规则处理。"
-            ),
-        );
-        let tools = vec![crate::agents::builtin_skill_manage_schema()];
-        let mut msgs = vec![sys, usr];
-        let mut calls = 0u32;
-        for _ in 0..4 {
-            let r = match model::chat_stream(&cfg.model, &msgs, tools.clone()).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(%session, "skill review 调用失败: {e}");
-                    return;
-                }
-            };
-            if r.tool_calls.is_empty() {
+    );
+    let usr = Message::text(
+        "user",
+        &format!(
+            "对话快照：\n{snapshot}\n现有技能目录（改已有技能时用这些名字）：\n{catalog}\n请判断并按规则处理。"
+        ),
+    );
+    let tools = vec![crate::agents::builtin_skill_manage_schema()];
+    let mut msgs = vec![sys, usr];
+    let mut calls = 0u32;
+    let cap = token_cap(&cfg);
+    let mut spent = 0usize;
+    for _ in 0..4 {
+        let est = approx_msgs_tokens(&msgs) + 300;
+        if let Some(c) = cap {
+            if spent > 0 && spent + est > c {
+                tracing::info!(%session, spent, est, cap = c, "skill review 达到输入 token 上限，提前结束");
                 break;
             }
-            msgs.push(Message::assistant_raw(&r.message));
-            for tc in &r.tool_calls {
-                let out = if tc.name == "skill_manage" {
-                    calls += 1;
-                    let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_default();
-                    let out = crate::agents::skill_manage_exec(&dir, &args);
-                    tracing::info!(
-                        %session,
-                        op = args["op"].as_str().unwrap_or(""),
-                        name = args["name"].as_str().unwrap_or(""),
-                        "skill review 操作: {out}"
-                    );
-                    out
-                } else {
-                    "ERROR: 只允许 skill_manage 工具".to_string()
-                };
-                msgs.push(Message::tool_result(&tc.id, out));
+        }
+        spent += est;
+        let r = match model::chat_stream(&cfg.model, &msgs, tools.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%session, "skill review 调用失败: {e}");
+                return;
             }
+        };
+        if r.tool_calls.is_empty() {
+            break;
         }
-        if calls > 0 {
-            tracing::info!(%session, calls, "skill review 完成");
+        msgs.push(Message::assistant_raw(&r.message));
+        for tc in &r.tool_calls {
+            let out = if tc.name == "skill_manage" {
+                calls += 1;
+                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_default();
+                // 写入审批闸（学 Hermes write_approval）：技能写入审批开启时复盘 fork 也只能暂存
+                let out = match crate::gate::try_stage_skill_manage_in(
+                    &crate::config::data_dir(),
+                    &cfg,
+                    &args,
+                ) {
+                    Ok(Some(m)) => m,
+                    Err(e) => format!("ERROR: {e}"),
+                    Ok(None) => crate::agents::skill_manage_exec(&dir, &args),
+                };
+                tracing::info!(
+                    %session,
+                    op = args["op"].as_str().unwrap_or(""),
+                    name = args["name"].as_str().unwrap_or(""),
+                    "skill review 操作: {out}"
+                );
+                out
+            } else {
+                "ERROR: 只允许 skill_manage 工具".to_string()
+            };
+            msgs.push(Message::tool_result(&tc.id, out));
         }
-    });
+    }
+    if calls > 0 {
+        tracing::info!(%session, calls, "skill review 完成");
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +342,30 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["iters"], 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_cap_and_defer_logic() {
+        let mk = |extra: &str| -> Config {
+            let s = format!(
+                "{extra}\n[model]\napi_base = \"http://127.0.0.1:1/v1\"\napi_key = \"x\"\nmodel = \"mock\"\n"
+            );
+            toml::from_str::<Config>(&s).unwrap()
+        };
+        // 显式上限；0 = 不限
+        assert_eq!(token_cap(&mk("review_max_input_tokens = 50000")), Some(50000));
+        assert_eq!(token_cap(&mk("review_max_input_tokens = 0")), None);
+        // 未设且无探测缓存 → 回退 120000
+        assert_eq!(token_cap(&mk("")), Some(120_000));
+        // defer：本地端点默认 auto=开；never=关；云端端点=关
+        let local = mk("");
+        assert!(defer_enabled(&local));
+        assert!(!defer_enabled(&mk("review_defer = \"never\"")));
+        let remote: Config = toml::from_str(
+            "review_defer = \"auto\"\n[model]\napi_base = \"https://api.deepseek.com/v1\"\napi_key = \"x\"\nmodel = \"mock\"\n",
+        )
+        .unwrap();
+        assert!(!defer_enabled(&remote));
     }
 
     #[test]

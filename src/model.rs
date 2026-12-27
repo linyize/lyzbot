@@ -283,6 +283,21 @@ pub async fn probe_cached(cfg: &ModelCfg) -> ProbeInfo {
     probe_cached_in(&crate::config::data_dir(), cfg).await
 }
 
+/// 只读探测缓存（不联网）：拿已缓存的 context_window（用于复盘 token 上限推导等）
+pub fn cached_window_in(dir: &std::path::Path, cfg: &ModelCfg) -> Option<usize> {
+    let path = dir.join("model_probe.json");
+    let key = probe_key(&cfg.api_base, &cfg.model);
+    let s = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    let info: ProbeInfo = serde_json::from_value(v.get(&key)?.clone()).ok()?;
+    info.context_window
+}
+
+/// 同 cached_window_in，缓存目录取 data_dir()
+pub fn cached_window(cfg: &ModelCfg) -> Option<usize> {
+    cached_window_in(&crate::config::data_dir(), cfg)
+}
+
 /// hooks/before_model：请求发出前拦截变换（stdin=完整请求体 JSON，env REQUEST_KIND=chat/stream）。
 /// 钩子 stdout 输出 JSON 对象：顶层字段合并进请求（如 messages/model/tools）；{"drop":true,"reason":"..."} 中止本次请求；非 JSON 忽略。
 fn apply_before_model(cfg: &ModelCfg, mut body: Value, kind: &str) -> Result<Value> {

@@ -16,6 +16,7 @@ mod link;
 mod exec;
 mod evidence;
 mod execpolicy;
+mod gate;
 mod mcp;
 mod ctrlframe;
 mod memory;
@@ -1053,8 +1054,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     agents::side_question(&cfg, &store, "local", &q).await?
                 }
             } else {
-                let prompt = crate::skills::expand_slash_skill(&cfg.skills_dir(), prompt);
-                agent.run("local", &prompt).await?
+                let expanded = crate::skills::expand_slash_skill(&cfg.skills_dir(), prompt.clone());
+                if expanded != prompt {
+                    agent.run("local", &expanded).await?
+                } else if let Some(reply) = exec::session_command(&prompt, &store, &cfg, "local") {
+                    reply
+                } else {
+                    agent.run("local", &prompt).await?
+                }
             };
             println!("{out}");
             for p in outbox.into_inner().unwrap() {
@@ -3982,6 +3989,12 @@ mod tests {
             auto_dream_hours: None,
             skill_review: None,
             skill_review_iters: None,
+            memory_write_approval: None,
+            skills_write_approval: None,
+            review_max_input_tokens: None,
+            review_defer: None,
+            review_defer_settle_secs: None,
+            review_defer_max_age_secs: None,
         })
     }
 
@@ -4293,7 +4306,9 @@ mod tests {
         ])
         .await;
         let cfg = test_cfg(&dir, mock.port);
-        crate::review::spawn_skill_review((*cfg).clone(), "test:review:e2e".into(), "对话快照：用户让改技能".into());
+        let mut spawn_cfg = (*cfg).clone();
+        spawn_cfg.review_defer = Some("never".into()); // 本测走立即执行路径；defer 路径见下个测试
+        crate::review::spawn_skill_review(spawn_cfg, "test:review:e2e".into(), "对话快照：用户让改技能".into());
         let mut patched = false;
         for _ in 0..50 {
             if crate::skills::load(&dir.join("skills"), "demo-skill")
@@ -4315,6 +4330,45 @@ mod tests {
         let second = serde_json::to_string(&reqs[1]).unwrap();
         assert!(second.contains("已更新技能 demo-skill"), "第二次请求应带回工具执行结果: {second}");
         drop(reqs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn skill_review_defer_runs_when_idle() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_review_defer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        crate::skills::save(
+            &dir.join("skills"),
+            "defer-skill",
+            "---\nname: defer-skill\ndescription: 演示\n---\n旧内容\n",
+            None,
+        )
+        .unwrap();
+        let mock = start_mock_sse(vec![
+            serde_json::json!({"tool_calls": [{"tool": "skill_manage", "arguments": {"op": "update", "name": "defer-skill", "old_string": "旧内容", "new_string": "defer 新内容"}, "id": "r1"}]}),
+            serde_json::json!({"text": "NONE"}),
+        ])
+        .await;
+        let cfg = test_cfg(&dir, mock.port);
+        let mut spawn_cfg = (*cfg).clone();
+        // 本地 mock 端点默认 defer（auto）；把 settle 设 0 让它一空闲就跑
+        spawn_cfg.review_defer = Some("auto".into());
+        spawn_cfg.review_defer_settle_secs = Some(0);
+        assert!(crate::review::defer_enabled(&spawn_cfg));
+        crate::review::spawn_skill_review(spawn_cfg, "test:review:defer".into(), "对话快照：defer 路径".into());
+        let mut patched = false;
+        for _ in 0..80 {
+            if crate::skills::load(&dir.join("skills"), "defer-skill")
+                .map(|c| c.contains("defer 新内容"))
+                .unwrap_or(false)
+            {
+                patched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(patched, "defer 队列空闲后应跑复盘并更新技能");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

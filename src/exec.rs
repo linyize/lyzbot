@@ -263,6 +263,13 @@ pub fn session_command(
             Some(goal_command(&t[5..], store, session, cap))
         }
         "/btw" => Some(BTW_HELP.to_string()),
+        "/memory" => Some(memory_help_text()),
+        _ if lower.starts_with("/memory ") || lower.starts_with("/memory\t") => {
+            Some(memory_command(&t[8..], store, cfg))
+        }
+        _ if lower.starts_with("/skills ") || lower.starts_with("/skills\t") => {
+            Some(skills_command(&t[8..], cfg))
+        }
         "/help" | "帮助" | "/帮助" => Some(help_text()),
         _ => None,
     }
@@ -373,6 +380,72 @@ fn goal_command(rest: &str, store: &crate::store::Store, session: &str, cap: usi
     }
 }
 
+fn memory_help_text() -> String {
+    [
+        "用法：",
+        "/memory pending — 列出待审批的记忆写入",
+        "/memory approve <id|all> — 应用某条/全部待审批写入",
+        "/memory reject <id|all> — 丢弃某条/全部",
+        "/memory approval [on|off] — 开/关记忆写入审批（remember/patch_memory/forget_memory 及后台抽记忆/整理先暂存，即时生效）",
+    ]
+    .join("\n")
+}
+
+fn split_cmd(rest: &str) -> (String, &str) {
+    let t = rest.trim();
+    match t.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.to_ascii_lowercase(), r.trim()),
+        None => (t.to_ascii_lowercase(), ""),
+    }
+}
+
+fn gate_toggle_text(kind: &str, arg: &str, cfg: &crate::config::Config) -> String {
+    let base = crate::config::data_dir();
+    let now = crate::gate::enabled_in(&base, cfg, kind);
+    let label = if kind == "memory" { "记忆" } else { "技能" };
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "on" | "开" => match crate::gate::set_gate(kind, true) {
+            Ok(_) => format!("🔒 已开启{label}写入审批：{label}写操作会先暂存，批准后才落盘（即时生效，写入 approval_gates.json）"),
+            Err(e) => format!("设置失败: {e}"),
+        },
+        "off" | "关" => match crate::gate::set_gate(kind, false) {
+            Ok(_) => format!("🔓 已关闭{label}写入审批：{label}写操作直接生效"),
+            Err(e) => format!("设置失败: {e}"),
+        },
+        "" => format!(
+            "{label}写入审批：{}（用法：/{} approval on|off）",
+            if now { "开" } else { "关" },
+            if kind == "memory" { "memory" } else { "skills" }
+        ),
+        other => format!("用法：/{} approval [on|off]（不认 {other}）", if kind == "memory" { "memory" } else { "skills" }),
+    }
+}
+
+fn memory_command(rest: &str, store: &crate::store::Store, cfg: &crate::config::Config) -> String {
+    let (cmd, arg) = split_cmd(rest);
+    let base = crate::config::data_dir();
+    match cmd.as_str() {
+        "pending" | "待审" => crate::gate::pending_list_text_in(&base, cfg, "memory"),
+        "approve" | "批准" => crate::gate::approve_memory_in(&base, store, cfg, arg),
+        "reject" | "丢弃" | "拒绝" => crate::gate::reject_memory_in(&base, arg),
+        "approval" => gate_toggle_text("memory", arg, cfg),
+        _ => memory_help_text(),
+    }
+}
+
+fn skills_command(rest: &str, cfg: &crate::config::Config) -> String {
+    let (cmd, arg) = split_cmd(rest);
+    let base = crate::config::data_dir();
+    match cmd.as_str() {
+        "pending" | "待审" => crate::gate::pending_list_text_in(&base, cfg, "skills"),
+        "diff" => crate::gate::skills_diff_in(&base, arg),
+        "approve" | "批准" => crate::gate::approve_skills_in(&base, cfg, arg),
+        "reject" | "丢弃" | "拒绝" => crate::gate::reject_skills_in(&base, arg),
+        "approval" => gate_toggle_text("skills", arg, cfg),
+        _ => "用法：/skills（列表）｜/skills pending｜/skills diff <id>｜/skills approve <id|all>｜/skills reject <id|all>｜/skills approval on|off".to_string(),
+    }
+}
+
 fn help_text() -> String {
     [
         "可用指令：",
@@ -390,6 +463,8 @@ fn help_text() -> String {
         "/plan [on|off] — 规划模式：只读调研并给执行计划，不执行改动",
         "/btw <问题> — 旁路提问：一次性回答，不进历史、不打断在跑任务、无工具",
         "/goal <目标> — 持久目标：设定后自动续跑（最多 N 轮）；pause/resume/done/clear 管理",
+        "/memory [pending|approve <id|all>|reject <id|all>|approval on|off] — 记忆写入审批（暂存/应用/丢弃/开关）",
+        "/skills pending|diff <id>|approve <id|all>|reject <id|all>|approval on|off — 技能写入审批",
         "/<技能名> [请求] — 直接调用某个技能（/skills 看名单）",
         "/agents — 本会话执行中的任务数",
         "/skills — 已装技能列表",
@@ -616,6 +691,12 @@ mod tests {
             auto_dream_hours: None,
             skill_review: None,
             skill_review_iters: None,
+            memory_write_approval: None,
+            skills_write_approval: None,
+            review_max_input_tokens: None,
+            review_defer: None,
+            review_defer_settle_secs: None,
+            review_defer_max_age_secs: None,
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
         (cfg, st, dir)

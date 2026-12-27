@@ -158,19 +158,14 @@ pub fn forget(store: &Store, which: Option<&str>, spec: &str) -> Result<Vec<Stri
     Ok(rows.into_iter().map(|(_, c)| c).collect())
 }
 
-/// 补丁式修改（学 Hermes memory patch，取代整条 replace）：在 which 库里按子串找条目（唯一命中），
-/// 把该条目内 old_text 这一段换成 new_text，条目其余内容保留。
-/// - old_text 恰好等于某条整条内容时直接整条重写（整条精确匹配优先于子串匹配）；
-/// - 否则 old_text 必须在命中条目内只出现一次（多了要带更多上下文）；
-/// - new_text 不能为空（要删一段就 patch 一个包含它的更大范围）；
-/// - 替换后超预算拒绝（Err）。返回被改的旧条目内容；命中 0/多条返回 Err（附引导信息）
-pub fn patch(
+/// 计算一次 patch 的目标与结果（不落库）：返回 (条目id, 旧条目, 新条目)。
+/// 匹配规则同 `patch`：整条精确匹配优先，否则找包含 old_text 的唯一条目；old_text 在条目内须只出现一次。
+pub fn compute_patch(
     store: &Store,
     which: &str,
     old_text: &str,
     new_text: &str,
-    budget: usize,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(i64, String, String), String> {
     let old_span = old_text.trim();
     let new_span = new_text.trim();
     if old_span.is_empty() || new_span.is_empty() {
@@ -207,18 +202,7 @@ pub fn patch(
                 }
                 old.replacen(old_span, new_span, 1)
             };
-            let cur = used(store, which).map_err(|e| e.to_string())?;
-            let after = cur - cost(old) + cost(&new_entry);
-            if after > budget {
-                return Err(format!(
-                    "替换后超出预算（{}→{} > {budget} 字符），请把 new_text 压缩得更短，或先 forget_memory 删掉不用的条目",
-                    cur, after
-                ));
-            }
-            store
-                .update_memory_content(*id, &new_entry)
-                .map_err(|e| e.to_string())?;
-            Ok(old.clone())
+            Ok((*id, old.clone(), new_entry))
         }
         n => {
             let list: Vec<String> = hits
@@ -231,6 +215,79 @@ pub fn patch(
             ))
         }
     }
+}
+
+/// 补丁式修改（学 Hermes memory patch，取代整条 replace）：在 which 库里按子串找条目（唯一命中），
+/// 把该条目内 old_text 这一段换成 new_text，条目其余内容保留。
+/// - old_text 恰好等于某条整条内容时直接整条重写（整条精确匹配优先于子串匹配）；
+/// - 否则 old_text 必须在命中条目内只出现一次（多了要带更多上下文）；
+/// - new_text 不能为空（要删一段就 patch 一个包含它的更大范围）；
+/// - 替换后超预算拒绝（Err）。返回被改的旧条目内容；命中 0/多条返回 Err（附引导信息）
+pub fn patch(
+    store: &Store,
+    which: &str,
+    old_text: &str,
+    new_text: &str,
+    budget: usize,
+) -> std::result::Result<String, String> {
+    let (id, old, new_entry) = compute_patch(store, which, old_text, new_text)?;
+    let cur = used(store, which).map_err(|e| e.to_string())?;
+    let after = cur - cost(&old) + cost(&new_entry);
+    if after > budget {
+        return Err(format!(
+            "替换后超出预算（{}→{} > {budget} 字符），请把 new_text 压缩得更短，或先 forget_memory 删掉不用的条目",
+            cur, after
+        ));
+    }
+    store
+        .update_memory_content(id, &new_entry)
+        .map_err(|e| e.to_string())?;
+    Ok(old)
+}
+
+/// 解析 forget 的匹配结果（不删）：返回 (store名, id, 内容)。spec 全数字按 id（跨库），否则按子串。
+/// which=None 时两个库都搜。
+pub fn resolve_forget(
+    store: &Store,
+    which: Option<&str>,
+    spec: &str,
+) -> Result<Vec<(String, i64, String)>> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Ok(id) = spec.parse::<i64>() {
+        // 按 id 找（不区分库）
+        for w in STORES {
+            if let Some(mw) = which {
+                if mw != w {
+                    continue;
+                }
+            }
+            if let Ok(rows) = store.memories_with_ids(w) {
+                if let Some((_, m)) = rows.into_iter().find(|(rid, _)| *rid == id) {
+                    return Ok(vec![(w.to_string(), id, m)]);
+                }
+            }
+        }
+        // 数字没命中 id → 退回子串匹配
+    }
+    let mut out = Vec::new();
+    for w in STORES {
+        if let Some(mw) = which {
+            if mw != w {
+                continue;
+            }
+        }
+        if let Ok(rows) = store.memories_with_ids(w) {
+            for (id, m) in rows {
+                if m.contains(spec) {
+                    out.push((w.to_string(), id, m));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

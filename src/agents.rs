@@ -188,9 +188,20 @@ fn spawn_extract_memories(cfg: crate::config::Config, session: String, transcrip
         let Ok(store) = crate::store::Store::open(&cfg.db_path()) else {
             return;
         };
+        let gated = crate::gate::enabled(&cfg, "memory");
         let mut added = 0;
         for it in items {
-            if let Ok(true) = memory::add_dedup(&store, "memory", &it) {
+            if gated {
+                // 写入审批闸开启：后台抽的记忆也走暂存
+                if let Ok(Some(_)) = crate::gate::try_stage_memory_add_in(
+                    &crate::config::data_dir(),
+                    &cfg,
+                    "memory",
+                    &it,
+                ) {
+                    added += 1;
+                }
+            } else if let Ok(true) = memory::add_dedup(&store, "memory", &it) {
                 added += 1;
             }
         }
@@ -267,6 +278,14 @@ async fn dream_consolidate(cfg: &crate::config::Config) -> Result<usize> {
     let backup_dir = crate::config::data_dir().join("memory_backups");
     std::fs::create_dir_all(&backup_dir)?;
     std::fs::write(backup_dir.join(format!("memory-{}.txt", now_ts())), old.join("\n") + "\n")?;
+    // 写入审批闸（学 Hermes write_approval）：开启时把整理结果暂存（/memory approve 后才清空+写回）
+    if let Ok(Some(_)) = crate::gate::try_stage_memory_dream_in(
+        &crate::config::data_dir(),
+        cfg,
+        &new_items,
+    ) {
+        return Ok(new_items.len());
+    }
     // 应用
     store.clear_memories("memory")?;
     let mut n = 0;
@@ -919,23 +938,35 @@ impl<'a> Agent<'a> {
                         let out = if content.is_empty() {
                             "ERROR: content 不能为空".to_string()
                         } else {
-                            let u = memory::used(self.store, which).unwrap_or(0);
-                            if u + memory::cost(content) > budget {
-                                memory::over_budget_error(
-                                    self.store,
-                                    which,
-                                    u,
-                                    budget,
-                                    memory::cost(content),
-                                )
-                            } else {
-                                match memory::add_dedup(self.store, which, content) {
-                                    Ok(true) => {
-                                        tracing::info!("remember 新增记忆[{which}]: {content}");
-                                        format!("已记住[{which}]: {content}")
+                            // 写入审批闸（学 Hermes write_approval）：开启时先暂存，/memory approve 后才落库
+                            match crate::gate::try_stage_memory_add_in(
+                                &crate::config::data_dir(),
+                                self.cfg,
+                                which,
+                                content,
+                            ) {
+                                Ok(Some(m)) => m,
+                                Err(e) => format!("ERROR: {e}"),
+                                Ok(None) => {
+                                    let u = memory::used(self.store, which).unwrap_or(0);
+                                    if u + memory::cost(content) > budget {
+                                        memory::over_budget_error(
+                                            self.store,
+                                            which,
+                                            u,
+                                            budget,
+                                            memory::cost(content),
+                                        )
+                                    } else {
+                                        match memory::add_dedup(self.store, which, content) {
+                                            Ok(true) => {
+                                                tracing::info!("remember 新增记忆[{which}]: {content}");
+                                                format!("已记住[{which}]: {content}")
+                                            }
+                                            Ok(false) => "已存在相同记忆，未重复添加".to_string(),
+                                            Err(e) => format!("ERROR: {e}"),
+                                        }
                                     }
-                                    Ok(false) => "已存在相同记忆，未重复添加".to_string(),
-                                    Err(e) => format!("ERROR: {e}"),
                                 }
                             }
                         };
@@ -960,13 +991,23 @@ impl<'a> Agent<'a> {
                                 }
                             },
                         };
-                        let out = match memory::forget(self.store, scope, spec) {
-                            Ok(v) if v.is_empty() => format!("没有找到匹配「{spec}」的记忆"),
-                            Ok(v) => {
-                                tracing::info!("forget_memory 删除 {} 条: {spec}", v.len());
-                                format!("已删除 {} 条记忆: {}", v.len(), v.join("；"))
-                            }
+                        let out = match crate::gate::try_stage_memory_forget_in(
+                            &crate::config::data_dir(),
+                            self.store,
+                            self.cfg,
+                            scope,
+                            spec,
+                        ) {
+                            Ok(Some(m)) => m,
                             Err(e) => format!("ERROR: {e}"),
+                            Ok(None) => match memory::forget(self.store, scope, spec) {
+                                Ok(v) if v.is_empty() => format!("没有找到匹配「{spec}」的记忆"),
+                                Ok(v) => {
+                                    tracing::info!("forget_memory 删除 {} 条: {spec}", v.len());
+                                    format!("已删除 {} 条记忆: {}", v.len(), v.join("；"))
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            },
                         };
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
@@ -986,14 +1027,25 @@ impl<'a> Agent<'a> {
                             }
                         };
                         let budget = self.mem_budget(which);
-                        let out = match memory::patch(
-                            self.store, which, old_text, new_text, budget,
+                        let out = match crate::gate::try_stage_memory_patch_in(
+                            &crate::config::data_dir(),
+                            self.store,
+                            self.cfg,
+                            which,
+                            old_text,
+                            new_text,
                         ) {
-                            Ok(old) => {
-                                tracing::info!("patch_memory[{which}]: {old} -> {new_text}");
-                                format!("已修改记忆: 「{old}」→「{new_text}」")
-                            }
+                            Ok(Some(m)) => m,
                             Err(e) => format!("ERROR: {e}"),
+                            Ok(None) => match memory::patch(
+                                self.store, which, old_text, new_text, budget,
+                            ) {
+                                Ok(old) => {
+                                    tracing::info!("patch_memory[{which}]: {old} -> {new_text}");
+                                    format!("已修改记忆: 「{old}」→「{new_text}」")
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            },
                         };
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
@@ -1593,7 +1645,15 @@ impl<'a> Agent<'a> {
                     "skill_manage" => {
                         let args: serde_json::Value =
                             serde_json::from_str(&tc.arguments).unwrap_or_default();
-                        let out = skill_manage_exec(&self.cfg.skills_dir(), &args);
+                        let out = match crate::gate::try_stage_skill_manage_in(
+                            &crate::config::data_dir(),
+                            self.cfg,
+                            &args,
+                        ) {
+                            Ok(Some(m)) => m,
+                            Err(e) => format!("ERROR: {e}"),
+                            Ok(None) => skill_manage_exec(&self.cfg.skills_dir(), &args),
+                        };
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
                     }
@@ -2311,10 +2371,23 @@ impl<'a> Agent<'a> {
         let (text, mem_items) = split_summary_memory(&text);
         if !mem_items.is_empty() && memory_injected_for(session) {
             let budget = self.mem_budget("memory");
+            let gated = crate::gate::enabled(self.cfg, "memory");
             let mut added = 0usize;
             for it in mem_items {
                 let item: String = it.chars().take(120).collect();
                 if item.trim().is_empty() {
+                    continue;
+                }
+                if gated {
+                    // 写入审批闸开启：flush 也走暂存，等 /memory approve
+                    if let Ok(Some(_)) = crate::gate::try_stage_memory_add_in(
+                        &crate::config::data_dir(),
+                        self.cfg,
+                        "memory",
+                        &item,
+                    ) {
+                        added += 1;
+                    }
                     continue;
                 }
                 let u = memory::used(self.store, "memory").unwrap_or(0);
@@ -2392,6 +2465,16 @@ impl<'a> Agent<'a> {
                 if content.is_empty() {
                     return Some("ERROR: content 不能为空".to_string());
                 }
+                match crate::gate::try_stage_memory_add_in(
+                    &crate::config::data_dir(),
+                    self.cfg,
+                    which,
+                    content,
+                ) {
+                    Ok(Some(m)) => return Some(m),
+                    Err(e) => return Some(format!("ERROR: {e}")),
+                    Ok(None) => {}
+                }
                 let budget = self.mem_budget(which);
                 let u = memory::used(self.store, which).unwrap_or(0);
                 if u + memory::cost(content) > budget {
@@ -2418,6 +2501,17 @@ impl<'a> Agent<'a> {
                         Err(e) => return Some(format!("ERROR: {e}")),
                     },
                 };
+                match crate::gate::try_stage_memory_forget_in(
+                    &crate::config::data_dir(),
+                    self.store,
+                    self.cfg,
+                    scope,
+                    spec,
+                ) {
+                    Ok(Some(m)) => return Some(m),
+                    Err(e) => return Some(format!("ERROR: {e}")),
+                    Ok(None) => {}
+                }
                 Some(match memory::forget(self.store, scope, spec) {
                     Ok(v) if v.is_empty() => format!("没有找到匹配「{spec}」的记忆"),
                     Ok(v) => format!("已删除 {} 条记忆: {}", v.len(), v.join("；")),
@@ -2432,6 +2526,18 @@ impl<'a> Agent<'a> {
                     Err(e) => return Some(format!("ERROR: {e}")),
                 };
                 let budget = self.mem_budget(which);
+                match crate::gate::try_stage_memory_patch_in(
+                    &crate::config::data_dir(),
+                    self.store,
+                    self.cfg,
+                    which,
+                    old_text,
+                    new_text,
+                ) {
+                    Ok(Some(m)) => return Some(m),
+                    Err(e) => return Some(format!("ERROR: {e}")),
+                    Ok(None) => {}
+                }
                 Some(match memory::patch(self.store, which, old_text, new_text, budget) {
                     Ok(old) => format!("已修改记忆: 「{old}」→「{new_text}」"),
                     Err(e) => format!("ERROR: {e}"),
@@ -4986,6 +5092,12 @@ mod tests {
             auto_dream_hours: None,
             skill_review: None,
             skill_review_iters: None,
+            memory_write_approval: None,
+            skills_write_approval: None,
+            review_max_input_tokens: None,
+            review_defer: None,
+            review_defer_settle_secs: None,
+            review_defer_max_age_secs: None,
         };
         let st = Store::open(&cfg.db_path()).unwrap();
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();

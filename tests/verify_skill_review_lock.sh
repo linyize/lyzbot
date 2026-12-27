@@ -27,6 +27,7 @@ phase_start() { # $1 events.json $2 scenario.json $3 tag
   rm -f $T/port_$3; for i in $(seq 1 50); do [ -s $T/port_$3 ] && break; sleep 0.1; done
   cat > $T/.lyzbot/config.toml <<EOF
 skill_review_iters = 1
+review_defer = "never"
 extract_memories = false
 auto_dream = false
 
