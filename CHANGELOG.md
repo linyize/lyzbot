@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-26
+
 ### Changed
 - **工具调用超时按参数放宽**：`tools.rs effective_timeout()` —— 工具参数显式 `timeout` 秒（terminal 语义 ≤600s）大于默认 300s 时，harness 放宽到 args.timeout + 15s 宽限（此前 300s 硬杀盖住了 terminal.json 声明的 600s 上限，`timeout:600` 的 admix 脚本 300s 被杀白跑）；`LYZBOT_TOOL_TIMEOUT_SECS` 显式设置（测试）时不放宽；+1 单测
 - **sleep 护栏扩到循环内轮询**：`loop_sleep_polling_secs()` —— 命令含 for/while/until 循环时，循环内 `sleep N`（N≥2 直接拦；N≥1 且命令带 break/pgrep/ps 等待条件也拦）一并打回，纯限速循环（无等待条件、sleep<2）照旧放行；+1 单测（实测一晚 16 次 `for i in $(seq …); do sleep …; done` 干等）
@@ -303,7 +305,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/linyize/lyzbot/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/linyize/lyzbot/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/linyize/lyzbot/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/linyize/lyzbot/compare/v0.5.1...v0.5.2
