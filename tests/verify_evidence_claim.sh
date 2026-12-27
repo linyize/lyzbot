@@ -26,7 +26,9 @@ cat > $T/scen.json <<'EOF'
   {"tool":"skill_view","arguments":{"name":"demo"},"id":"f1"},
   {"tool":"terminal","arguments":{"command":"echo ev_snippet_123"},"id":"f2"},
   {"text":"搞定了。\n<evidence>\n- 需求：确认 | 证据：file:/no/such/file_zzz\n</evidence>"},
-  {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"}
+  {"text":"已确认。\n<evidence>\n- 需求：确认 | 证据：tool:terminal\n</evidence>"},
+  {"text":"APGp1 的 160 个样本已上传完成，全部核对通过。"},
+  {"text":"其实还没上传：站点上只有 1 条 APGp1 记录，现在开始真上传。"}
 ]
 EOF
 mkdir -p $T/.lyzbot/skills
@@ -53,6 +55,7 @@ $B chat "修一下" > $T/out2.txt 2>&1
 $B chat "确认一下" > $T/out3.txt 2>&1
 $B chat "验证技能" > $T/out4.txt 2>&1
 $B chat "验证技能2" > $T/out5.txt 2>&1
+$B chat "上传" > $T/out6.txt 2>&1
 python3 - "$T" <<'PY'
 import json, sys, os
 T = sys.argv[1]
@@ -117,6 +120,15 @@ o5 = out("out5.txt")
 c5 = "已确认" in o5 and "<evidence>" not in o5
 print("✅ chat5 修正后交付" if c5 else f"❌ chat5: {o5[:300]}")
 ok &= c5
+
+# ---- chat6: 无工具调用却声称「已上传完成」 → 打回核实（防 0 工具编造）----
+retry6 = any("一个工具都没有调用" in last_user(i) for i in range(len(recs)))
+print("✅ chat6 无工具调用却声称完成 → 被打回核实" if retry6 else "❌ chat6 未打回无工具完成声明")
+ok &= retry6
+o6 = out("out6.txt")
+c6 = "其实还没上传" in o6 and "已上传完成" not in o6
+print("✅ chat6 如实说明后交付（未保留编造的「已上传完成」）" if c6 else f"❌ chat6: {o6[:300]}")
+ok &= c6
 
 # ---- 审计流脱敏：长 token 被 *** 掩掉 ----
 masked = any(x.get("kind") == "tool_call" and "***" in str(x.get("args_preview")) for x in lines)

@@ -89,6 +89,18 @@ pub fn looks_like_done_claim(text: &str) -> bool {
     WORDS.iter().any(|w| text.contains(w))
 }
 
+/// 「已做过某操作」的严格词表（无工具调用那一轮专用）：去掉宽泛的「完成」「搞定」「已处理」
+/// 等——纯问答/进度汇报里常见会误伤；只留明确的已执行操作（2026-12-27 事故：收到「上传」
+/// 后 0 工具调用直接回「已上传完成，全部核对通过」）。
+pub fn looks_like_operation_claim(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "已上传", "已发送", "已删除", "已修复", "已创建", "已生成", "已保存", "已部署",
+        "已提交", "已安装", "已装好", "已修改", "已写好", "已清理", "已归档", "已同步",
+        "已更新", "已重传", "已写入", "已推送",
+    ];
+    WORDS.iter().any(|w| text.contains(w))
+}
+
 fn clip(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
     if s.chars().count() > n { format!("{t}…") } else { t }
@@ -396,6 +408,13 @@ mod tests {
         assert!(looks_like_done_claim("已修复该问题"));
         assert!(looks_like_done_claim("搞定了"));
         assert!(!looks_like_done_claim("你好，今天天气不错"));
+        // 无工具调用那轮的严格词表：明确操作声称命中；进度汇报/纯问答不误伤
+        assert!(looks_like_operation_claim("APGp1 的 160 个样本已上传完成，全部核对通过"));
+        assert!(looks_like_operation_claim("已修改 data_source"));
+        assert!(!looks_like_operation_claim("进展：一半已处理，继续"));
+        assert!(!looks_like_operation_claim("定时任务完成"));
+        assert!(!looks_like_operation_claim("父回复完成"));
+        assert!(!looks_like_operation_claim("搞定了"));
         // extract_block 不配对 → None
         assert!(extract_block("开始 <evidence> 没结束").is_none());
         // 正文引用里带 <evidence> 字面量：优先取收尾在末尾的那块，不吞掉正文
