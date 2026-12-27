@@ -246,7 +246,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// 改一条记忆的内容（replace_memory 用）；返回原内容（不存在返回 None）
+    /// 改一条记忆的内容（patch_memory 用）；返回原内容（不存在返回 None）
     pub fn update_memory_content(&self, id: i64, content: &str) -> Result<Option<String>> {
         let c = self.conn.lock().unwrap();
         let old: Option<String> = c

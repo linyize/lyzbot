@@ -23,7 +23,7 @@
 **上下文 / 记忆**
 - 上下文预算统一口径 + 运行时自适应（`src/ctxplan.rs`）：预算 = min(窗口/2, `context_cap_tokens` 默认 96000)（显式 `context_tokens`/`context_budget` 优先）；历史超 `context_budget` 时把较旧消息压成摘要存 `summaries` 表（保留最近 `keep_recent` 条），后续只发「摘要 + 摘要之后原话」
 - 上下文保护：**soft 60%** 把较早工具输出压成开头 400 字（可逆，`retain_tool_outputs` 默认最近 3 条原文），**hard 85%** 历史摘要压缩；`<data_dir>/ctx_auto.json` 自适应（压缩信号多 ×1.5 上调 / 连续 5 轮无信号 ×0.85 回落 / API 上下文超限 ×0.7 并重试一次），`/ctxreset` 清零；`lyzbot status` 显示当前预算与来源
-- 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `replace_memory`
+- 双记忆库（`memory` 助手笔记 / `user` 用户画像），各自字符预算；`remember` / `forget_memory` / `patch_memory`（写入前安全检查：注入话术/不可见字符/凭据外泄直接拒绝）
 - 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀；技能索引缓存 + 按使用频率分层（rank）+ 摘要去重
 - 提示词条件拼装：可用工具目录与规则按**实际注册工具**门控（规则 23 条，工具不在就整条略去、编号重排）；控制帧防提示注入（harness 注入的控制消息包在 `<ctrl nonce=…>` 帧里，nonce 每进程随机，工具输出/网页里的同款文字只当数据）
 - `/rollback` 或 `lyzbot snapshot restore` 回滚最近一次写文件（write_text_file/patch_file/apply_patch 写前自动快照，<data_dir>/snapshots 保留 20 份）

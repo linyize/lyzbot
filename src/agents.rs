@@ -500,7 +500,7 @@ impl<'a> Agent<'a> {
         schemas.push(builtin_skill_manage_schema());
         schemas.push(builtin_remember_schema());
         schemas.push(builtin_forget_memory_schema());
-        schemas.push(builtin_replace_memory_schema());
+        schemas.push(builtin_patch_memory_schema());
         schemas.push(builtin_ask_user_schema());
         schemas.push(builtin_cron_manage_schema());
         schemas.push(builtin_bg_manage_schema());
@@ -921,8 +921,12 @@ impl<'a> Agent<'a> {
                         } else {
                             let u = memory::used(self.store, which).unwrap_or(0);
                             if u + memory::cost(content) > budget {
-                                format!(
-                                    "ERROR: [{which}] 记忆已满（{u}/{budget} 字符）。先用 forget_memory 删掉不用的旧条目，或用 replace_memory 压缩替换旧条目，再 remember。"
+                                memory::over_budget_error(
+                                    self.store,
+                                    which,
+                                    u,
+                                    budget,
+                                    memory::cost(content),
                                 )
                             } else {
                                 match memory::add_dedup(self.store, which, content) {
@@ -967,7 +971,7 @@ impl<'a> Agent<'a> {
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
                     }
-                    "replace_memory" => {
+                    "patch_memory" => {
                         let args: serde_json::Value =
                             serde_json::from_str(&tc.arguments).unwrap_or_default();
                         let old_text = args["old_text"].as_str().unwrap_or("").trim();
@@ -982,12 +986,12 @@ impl<'a> Agent<'a> {
                             }
                         };
                         let budget = self.mem_budget(which);
-                        let out = match memory::replace(
+                        let out = match memory::patch(
                             self.store, which, old_text, new_text, budget,
                         ) {
                             Ok(old) => {
-                                tracing::info!("replace_memory[{which}]: {old} -> {new_text}");
-                                format!("已替换记忆: 「{old}」→「{new_text}」")
+                                tracing::info!("patch_memory[{which}]: {old} -> {new_text}");
+                                format!("已修改记忆: 「{old}」→「{new_text}」")
                             }
                             Err(e) => format!("ERROR: {e}"),
                         };
@@ -2391,8 +2395,12 @@ impl<'a> Agent<'a> {
                 let budget = self.mem_budget(which);
                 let u = memory::used(self.store, which).unwrap_or(0);
                 if u + memory::cost(content) > budget {
-                    return Some(format!(
-                        "ERROR: [{which}] 记忆已满（{u}/{budget} 字符），先删/压缩旧条目再 remember"
+                    return Some(memory::over_budget_error(
+                        self.store,
+                        which,
+                        u,
+                        budget,
+                        memory::cost(content),
                     ));
                 }
                 Some(match memory::add_dedup(self.store, which, content) {
@@ -2416,7 +2424,7 @@ impl<'a> Agent<'a> {
                     Err(e) => format!("ERROR: {e}"),
                 })
             }
-            "replace_memory" => {
+            "patch_memory" => {
                 let old_text = args["old_text"].as_str().unwrap_or("").trim();
                 let new_text = args["new_text"].as_str().unwrap_or("").trim();
                 let which = match memory::norm_store(args["store"].as_str().unwrap_or("")) {
@@ -2424,8 +2432,8 @@ impl<'a> Agent<'a> {
                     Err(e) => return Some(format!("ERROR: {e}")),
                 };
                 let budget = self.mem_budget(which);
-                Some(match memory::replace(self.store, which, old_text, new_text, budget) {
-                    Ok(old) => format!("已替换记忆: 「{old}」→「{new_text}」"),
+                Some(match memory::patch(self.store, which, old_text, new_text, budget) {
+                    Ok(old) => format!("已修改记忆: 「{old}」→「{new_text}」"),
                     Err(e) => format!("ERROR: {e}"),
                 })
             }
@@ -2482,7 +2490,7 @@ impl<'a> Agent<'a> {
         schemas.push(builtin_skill_view_schema());
         schemas.push(builtin_remember_schema());
         schemas.push(builtin_forget_memory_schema());
-        schemas.push(builtin_replace_memory_schema());
+        schemas.push(builtin_patch_memory_schema());
         schemas.push(builtin_search_history_schema());
         let mut schema_retries = 0usize; // output_schema 校验失败后的纠偏重试（最多 1 次）
         // 子代理步数跟主循环同一个预算（cfg.max_steps，默认 40；之前硬编码 6 步，复杂子任务易提前收尾）
@@ -2564,7 +2572,7 @@ impl<'a> Agent<'a> {
                         | "skill_view"
                         | "remember"
                         | "forget_memory"
-                        | "replace_memory"
+                        | "patch_memory"
                         | "search_history"
                 )
             };
@@ -2782,12 +2790,13 @@ impl<'a> Agent<'a> {
         }
         // 双记忆库注入：memory=助手笔记/任务经验，user=用户画像/偏好；各自独立预算，带用量%提示
         // 群聊会话不注入（隐私，见 memory_injected_for）
+        // 学 Hermes：超预算不静默丢条目——全量注入并在头部警示（写入口有预算墙，正常不会超）
         for (which, title) in [("memory", "[记忆]"), ("user", "[用户画像]")] {
             if !memory_injected_for(session) {
                 break;
             }
             let budget = self.mem_budget(which);
-            let mems = memory::with_budget(self.store, which, budget)?;
+            let mems = self.store.memories_with_ids(which)?;
             if mems.is_empty() {
                 continue;
             }
@@ -2797,15 +2806,12 @@ impl<'a> Agent<'a> {
             for (id, m) in &mems {
                 p.push_str(&format!("[{id}] {m}\n"));
             }
-            let total = self.store.memories(which)?.len();
-            if total > mems.len() {
+            if used > budget {
                 p.push_str(&format!(
-                    "（还有 {} 条更早的未在预算内；用 forget_memory 清理旧的）\n",
-                    total - mems.len()
+                    "（⚠️ 已超预算 {used}/{budget} 字符：新的 remember 会被拒；请先 patch_memory 压缩或 forget_memory 删除旧条目）\n"
                 ));
-            }
-            if pct >= 80 {
-                p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——replace_memory 替换、forget_memory 删除）\n");
+            } else if pct >= 80 {
+                p.push_str("（⚠️ 接近上限：新增前先压缩合并旧条目——patch_memory 压缩、forget_memory 删除）\n");
             }
         }
         let sdir = self.cfg.skills_dir();
@@ -3253,7 +3259,7 @@ const PROMPT_TOOL_CATALOG: &[(&str, &str)] = &[
     ("skill_view", "按名字读取技能全文"),
     ("remember", "保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好"),
     ("forget_memory", "按 id 或子串删除记忆"),
-    ("replace_memory", "按子串整条替换一条旧记忆，用于压缩合并"),
+    ("patch_memory", "改一条旧记忆：old_text 是条目内唯一子串，new_text 替换这一段、其余内容保留；用于压缩合并/更新过期事实"),
     ("ask_user", "向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项"),
     ("skill_manage", "创建/更新/删除技能"),
     ("cron_manage", "定时任务：list/add/rm/enable/disable，add 自动投递当前会话"),
@@ -3268,7 +3274,7 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("用户要你找/发文件时，先调用 find_files 或 search_files 找，找到后调用 send_media 发送；没有找到合适的再用 write_text_file 现写一个并 send_media。", &["find_files", "send_media"]),
     ("禁止声称自己「没有扫描/访问文件系统的权限」「没有工具」——你是有这些工具的。", &[]),
     ("只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。", &["send_media"]),
-    ("用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 replace_memory 压缩合并或 forget_memory 删旧条目。", &["remember", "forget_memory", "replace_memory"]),
+    ("用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 patch_memory 压缩合并或 forget_memory 删旧条目。", &["remember", "forget_memory", "patch_memory"]),
     ("回复前先扫 [可用技能] 列表：只要技能与当前任务相关（哪怕只是部分相关），就必须先调用 skill_view 读全文再照做——宁可多读一个也别漏了步骤、坑和既定流程；确实没有相关技能才直接开干。", &["skill_view"]),
     ("有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。", &["ask_user"]),
     ("用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。", &["cron_manage", "skill_manage"]),
@@ -3327,7 +3333,7 @@ const BUILTIN_TOOLS: &[&str] = &[
     "skill_view",
     "remember",
     "forget_memory",
-    "replace_memory",
+    "patch_memory",
     "delegate_task",
     "tool_search",
     "tool_describe",
@@ -4230,18 +4236,18 @@ pub fn builtin_remember_schema() -> serde_json::Value {
     })
 }
 
-/// 内置 replace_memory 工具 schema
-pub fn builtin_replace_memory_schema() -> serde_json::Value {
+/// 内置 patch_memory 工具 schema
+pub fn builtin_patch_memory_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
-            "name": "replace_memory",
-            "description": "替换一条旧记忆（按子串定位，恰好命中 1 条时整条换成新内容）。用于记忆库接近上限时压缩合并条目、更新过期事实。",
+            "name": "patch_memory",
+            "description": "修改一条旧记忆：old_text 是条目内的唯一子串，new_text 只替换这一段、条目其余内容保留（要整条重写就把整条旧内容当 old_text 传）。用于记忆库接近上限时压缩合并条目、更新过期事实。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "old_text": { "type": "string", "description": "旧记忆里的唯一子串（定位用）" },
-                    "new_text": { "type": "string", "description": "替换后的完整新内容（整条替换）" },
+                    "old_text": { "type": "string", "description": "要替换的那一段（唯一定位；整条旧内容=整条重写）" },
+                    "new_text": { "type": "string", "description": "替换这一段的新文本（其余内容保留）" },
                     "store": { "type": "string", "enum": ["memory", "user"], "description": "记忆库，默认 memory" }
                 },
                 "required": ["old_text", "new_text"]

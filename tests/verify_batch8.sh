@@ -115,7 +115,9 @@ else:
 sends = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
 reply = [s for s in sends if s.get("http") == "POST" and "/v2/users/u1/messages" in s.get("path", "")
          and s.get("body", {}).get("msg_type") != 6]
-if reply and reply[0]["body"].get("msg_id") == "m2" and "收到" in reply[0]["body"].get("content", ""):
+rb = reply[0]["body"] if reply else {}
+rc = rb.get("content", "") or (rb.get("markdown") or {}).get("content", "")
+if reply and rb.get("msg_id") == "m2" and "收到" in rc:
     print("✅ B3 回复用最新 msg_id=m2 发出，内容含「收到」")
 else:
     print(f"❌ B3 回复不对: {reply}"); ok = False

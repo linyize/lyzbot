@@ -9,6 +9,11 @@
 - **技能内容锁 `lyzbot curator lock/unlock <名>`（学 Hermes curator lock）**：`skills::set_locked/is_locked`（.usage.json `locked` 字段）——锁定后 agent 的 skill_manage update/delete/write_file/remove_file 一律拒绝，curator 自动巡检也豁免（与 pinned 同级），仍可读/自动加载；`curator status` 显示 🔒；+2 单测（锁拒绝/解锁复用、locked 不被自动归档）
 - **重放快照替代纯文本摘要**：`review::review_snapshot`（含 assistant 工具调用名+参数 300 字、工具结果 600 字、总长 14k 封顶），extractMemories 改用它（原 `memory_transcript_excerpt` 已删）；+1 单测
 - **端到端验收脚本 `tests/verify_skill_review_lock.sh`**（mock QQ 网关 + mock OpenAI）：A 段走真实通道回合→复盘 fork 创建技能（断言快照/工具集/工具结果回灌/技能落盘）；B 段 curator lock 后模型 update 被拒（「已锁定」回灌、文件未改）→ unlock 恢复；9 项断言全绿
+- **记忆三项（学 Hermes 记忆管理）**：
+  - **写入前安全检查** `memory::scan_entry`：不可见/控制字符（U+200B–200F、bidi、FEFF、UE0000–E007F tag 字符等）、提示注入话术（中英 ignore previous instructions / 忽略之前…）、模型控制符（<|im_start|> 等）、凭据外泄/SSH 后门特征（authorized_keys、-----BEGIN、curl|bash、base64 -d |）→ 拒绝写入；挂在 `add` / `add_dedup`（remember、extractMemories、autoDream、压缩 flush、CLI remember 全覆盖）；对现存 264 条真实记忆零误报（「update忽略」这类正常中文放行）
+  - **`patch_memory` 取代 `replace_memory`**（学 Hermes memory patch）：old_text 是条目内唯一子串，new_text 只替换这一段、条目其余内容保留；整条精确匹配 = 整条重写；span 在条目内出现多次报错要求带上下文；schema/catalog/规则/子代理内联白名单/BUILTIN_TOOLS/文档全部改名
+  - **超预算不再静默**：`memory::over_budget_error` 结构化错误（已用/预算、加这条会超出多少字符、需腾出 ≥N 字符、当前条目清单；单条就超过整库预算时改指引存 skill/文件+留指针），接入 remember 两处（主循环 + 子代理 builtin_safe）；系统提示注入改全量注入（原 `with_budget` 静默丢旧条目已删），超预算头部加 ⚠️ 警示行
+  - 单测 185→187（patch span 保留/精确整条/不唯一拒、scan 拦截/放行、over_budget 结构化）；e2e `verify_memory_dual.sh` 扩到 4 项（span 替换保留其余、安全检查拦截注入话术、结构化预算墙）
 
 ## [0.5.5] - 2026-12-26
 
