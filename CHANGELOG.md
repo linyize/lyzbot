@@ -23,6 +23,7 @@
   - `system_prompt`：`[记忆]/[用户画像]` 从摘要之后挪到 **prompt 尾部**（`[可用技能]`/`[更多工具]` 之后、`[环境]` 之前）——记忆条目的增改不再使后面的技能索引/项目指令等前缀缓存失效（原先只有 `[环境]` 在尾部）
   - +1 单测（skills save/write_attached 拒不安全内容、放行 curl|bash 与表格；scan_skill_entry 断言并入 scan 测试）；e2e `tests/verify_skill_scan_promptpos.sh`（4 项：注入被拦未落盘 / 正常技能带管道示例可建 / `[可用技能]<[记忆]<[环境]` 顺序 / `[环境]` 仍最末）
   - 注：真语料 1 个 reference 文件（gsa-human-open-access-download.md）含历史遗留 U+200B——未擅改，agent 下次重写该文件会被拦并报出 U+200B 位置
+- **回归套件收尾（测试基础设施）**：修 4 个 v0.5.2 markdown 化后留下的陈旧断言（`verify_batch11.sh` B1 的 `body.content=="好"`、`verify_batch12.sh` D 段的 `msg_type==0` 过滤、`verify_batch15.sh`/`verify_batch18.sh` 的 `body.content` 取文）→ 统一 `_txt(b)= content or markdown.content`；`scripts/ci.sh` 改**跑完全量再汇总**（单测/构建仍 fail-fast；40 个 verify 脚本 + e2e + 冒烟逐项跑，末尾列失败清单 exit 1）。**全量 ci 通过 179s、0 失败**
 
 ## [0.5.5] - 2026-12-26
 
