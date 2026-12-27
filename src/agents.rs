@@ -160,28 +160,6 @@ async fn away_summary_call(
     }
 }
 
-/// 取最近若干条消息做成对话节选（给抽记忆用）
-fn memory_transcript_excerpt(msgs: &[Message]) -> String {
-    let start = msgs.len().saturating_sub(14);
-    let mut out = String::new();
-    for m in &msgs[start..] {
-        let body = match &m.content {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => continue,
-        };
-        if body.trim().is_empty() {
-            continue;
-        }
-        let role = if m.role == "assistant" { "助手" } else if m.role == "tool" { "工具" } else { "用户" };
-        out.push_str(&format!("[{role}] {}\n", body.chars().take(800).collect::<String>()));
-        if out.chars().count() > 12_000 {
-            break;
-        }
-    }
-    out
-}
-
 /// 回合结束抽记忆（学 Claude Code extractMemories）：独立小调用抽「值得长期记住的事实」写入 memory 库
 fn spawn_extract_memories(cfg: crate::config::Config, session: String, transcript: String) {
     tokio::spawn(async move {
@@ -1611,91 +1589,7 @@ impl<'a> Agent<'a> {
                     "skill_manage" => {
                         let args: serde_json::Value =
                             serde_json::from_str(&tc.arguments).unwrap_or_default();
-                        let op = args["op"].as_str().unwrap_or("").trim();
-                        let name = args["name"].as_str().unwrap_or("").trim();
-                        let dir = self.cfg.skills_dir();
-                        let out = match op {
-                            "create" => {
-                                let content = args["content"].as_str().unwrap_or("");
-                                let category = args["category"].as_str();
-                                if content.trim().is_empty() {
-                                    "ERROR: create 需要 content".to_string()
-                                } else if skills::load(&dir, name).is_some() {
-                                    format!("ERROR: 技能 {name} 已存在，用 op=update 修改")
-                                } else {
-                                    match skills::save(&dir, name, content, category) {
-                                        Ok(()) => {
-                                            tracing::info!("skill_manage 创建技能: {name}");
-                                            skills::record_save(&dir, name, true);
-                                            skills::append_ledger(&dir, "agent", "create", name, "skill_manage");
-                                            match category.filter(|c| !c.trim().is_empty()) {
-                                                Some(c) => format!("已创建技能 {name}（分类 {}）", c.trim()),
-                                                None => format!("已创建技能 {name}"),
-                                            }
-                                        }
-                                        Err(e) => format!("ERROR: {e}"),
-                                    }
-                                }
-                            }
-                            "update" => match skills::load(&dir, name) {
-                                None => format!("ERROR: 没有这个技能: {name}"),
-                                Some(cur) => {
-                                    let new_content = if let Some(old) = args["old_string"].as_str() {
-                                        skills::patch_text(&cur, old, args["new_string"].as_str().unwrap_or(""))
-                                    } else {
-                                        let c = args["content"].as_str().unwrap_or("");
-                                        if c.trim().is_empty() {
-                                            Err("update 需要 content，或 old_string+new_string".to_string())
-                                        } else {
-                                            Ok(c.to_string())
-                                        }
-                                    };
-                                    match new_content.and_then(|c| skills::save(&dir, name, &c, None)) {
-                                        Ok(()) => {
-                                            tracing::info!("skill_manage 更新技能: {name}");
-                                            skills::record_save(&dir, name, false);
-                                            skills::append_ledger(&dir, "agent", "update", name, "skill_manage");
-                                            format!("已更新技能 {name}")
-                                        }
-                                        Err(e) => format!("ERROR: {e}"),
-                                    }
-                                }
-                            },
-                            "delete" => match skills::archive(&dir, name) {
-                                Ok(msg) => {
-                                    tracing::info!("skill_manage 归档技能: {name}");
-                                    skills::append_ledger(&dir, "agent", "archive", name, "skill_manage delete");
-                                    format!("{msg}（已归档可恢复；要彻底删除文件请直接删 skills/.archive/）")
-                                }
-                                Err(e) => format!("ERROR: {e}"),
-                            },
-                            "write_file" => {
-                                let rel = args["path"].as_str().unwrap_or("");
-                                let content = args["content"].as_str().unwrap_or("");
-                                match skills::write_attached(&dir, name, rel, content) {
-                                    Ok(p) => {
-                                        tracing::info!("skill_manage 写附属文件: {p}");
-                                        skills::record_save(&dir, name, false);
-                                        skills::append_ledger(&dir, "agent", "write_file", name, rel);
-                                        format!("已写入附属文件: {p}")
-                                    }
-                                    Err(e) => format!("ERROR: {e}"),
-                                }
-                            }
-                            "remove_file" => {
-                                let rel = args["path"].as_str().unwrap_or("");
-                                match skills::remove_attached(&dir, name, rel) {
-                                    Ok(true) => {
-                                        skills::record_save(&dir, name, false);
-                                        skills::append_ledger(&dir, "agent", "remove_file", name, rel);
-                                        format!("已删除附属文件: {name}/{rel}")
-                                    }
-                                    Ok(false) => format!("附属文件不存在: {name}/{rel}"),
-                                    Err(e) => format!("ERROR: {e}"),
-                                }
-                            }
-                            _ => "ERROR: op 必须是 create/update/delete/write_file/remove_file".to_string(),
-                        };
+                        let out = skill_manage_exec(&self.cfg.skills_dir(), &args);
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
                     }
@@ -2219,10 +2113,16 @@ impl<'a> Agent<'a> {
         }
         // ── 后台记忆机制（学 Claude Code extractMemories / autoDream；只在通道会话，不阻塞回复）──
         if is_channel_session(session) {
-            // 回合结束抽记忆：本轮发生过工具调用才做
+            // 回合结束抽记忆：本轮发生过工具调用才做（快照带工具细节，见 review::review_snapshot）
             if !tools_ok.is_empty() && self.cfg.extract_memories.unwrap_or(true) {
-                let excerpt = memory_transcript_excerpt(&msgs);
+                let excerpt = crate::review::review_snapshot(&msgs, 16);
                 spawn_extract_memories(self.cfg.clone(), session.to_string(), excerpt);
+            }
+            // 技能后台复盘（学 Hermes background_review）：按工具迭代节流（默认每 10 次），
+            // fork 一个只开放 skill_manage 的小循环，由模型自行沉淀/更新技能
+            if crate::review::skill_review_due(self.cfg, tools_ok.len() as u64) {
+                let snap = crate::review::review_snapshot(&msgs, 24);
+                crate::review::spawn_skill_review(self.cfg.clone(), session.to_string(), snap);
             }
             // autoDream：时间门控 + 条数门控 + 锁
             if self.cfg.auto_dream.unwrap_or(true) {
@@ -4665,6 +4565,99 @@ pub fn builtin_tool_call_schema() -> serde_json::Value {
     })
 }
 
+/// skill_manage 的统一执行体（主循环工具臂 + 后台技能复盘 review 共用）：按 args.op 执行并返回给模型的文本。
+/// 锁定（`lyzbot curator lock <名>`）的技能拒绝所有改动类操作（仍可读/自动加载）。
+pub fn skill_manage_exec(dir: &std::path::Path, args: &serde_json::Value) -> String {
+    let op = args["op"].as_str().unwrap_or("").trim();
+    let name = args["name"].as_str().unwrap_or("").trim();
+    let mutating = matches!(op, "update" | "delete" | "write_file" | "remove_file");
+    if mutating && crate::skills::is_locked(dir, name) {
+        return format!("ERROR: 技能 {name} 已锁定（lyzbot curator unlock {name} 解锁后才能改）");
+    }
+    match op {
+        "create" => {
+            let content = args["content"].as_str().unwrap_or("");
+            let category = args["category"].as_str();
+            if content.trim().is_empty() {
+                "ERROR: create 需要 content".to_string()
+            } else if crate::skills::load(dir, name).is_some() {
+                format!("ERROR: 技能 {name} 已存在，用 op=update 修改")
+            } else {
+                match crate::skills::save(dir, name, content, category) {
+                    Ok(()) => {
+                        tracing::info!("skill_manage 创建技能: {name}");
+                        crate::skills::record_save(dir, name, true);
+                        crate::skills::append_ledger(dir, "agent", "create", name, "skill_manage");
+                        match category.filter(|c| !c.trim().is_empty()) {
+                            Some(c) => format!("已创建技能 {name}（分类 {}）", c.trim()),
+                            None => format!("已创建技能 {name}"),
+                        }
+                    }
+                    Err(e) => format!("ERROR: {e}"),
+                }
+            }
+        }
+        "update" => match crate::skills::load(dir, name) {
+            None => format!("ERROR: 没有这个技能: {name}"),
+            Some(cur) => {
+                let new_content = if let Some(old) = args["old_string"].as_str() {
+                    crate::skills::patch_text(&cur, old, args["new_string"].as_str().unwrap_or(""))
+                } else {
+                    let c = args["content"].as_str().unwrap_or("");
+                    if c.trim().is_empty() {
+                        Err("update 需要 content，或 old_string+new_string".to_string())
+                    } else {
+                        Ok(c.to_string())
+                    }
+                };
+                match new_content.and_then(|c| crate::skills::save(dir, name, &c, None)) {
+                    Ok(()) => {
+                        tracing::info!("skill_manage 更新技能: {name}");
+                        crate::skills::record_save(dir, name, false);
+                        crate::skills::append_ledger(dir, "agent", "update", name, "skill_manage");
+                        format!("已更新技能 {name}")
+                    }
+                    Err(e) => format!("ERROR: {e}"),
+                }
+            }
+        },
+        "delete" => match crate::skills::archive(dir, name) {
+            Ok(msg) => {
+                tracing::info!("skill_manage 归档技能: {name}");
+                crate::skills::append_ledger(dir, "agent", "archive", name, "skill_manage delete");
+                format!("{msg}（已归档可恢复；要彻底删除文件请直接删 skills/.archive/）")
+            }
+            Err(e) => format!("ERROR: {e}"),
+        },
+        "write_file" => {
+            let rel = args["path"].as_str().unwrap_or("");
+            let content = args["content"].as_str().unwrap_or("");
+            match crate::skills::write_attached(dir, name, rel, content) {
+                Ok(p) => {
+                    tracing::info!("skill_manage 写附属文件: {p}");
+                    crate::skills::record_save(dir, name, false);
+                    crate::skills::append_ledger(dir, "agent", "write_file", name, rel);
+                    format!("已写入附属文件: {p}")
+                }
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        "remove_file" => {
+            let rel = args["path"].as_str().unwrap_or("");
+            match crate::skills::remove_attached(dir, name, rel) {
+                Ok(true) => {
+                    crate::skills::record_save(dir, name, false);
+                    crate::skills::append_ledger(dir, "agent", "remove_file", name, rel);
+                    format!("已删除附属文件: {name}/{rel}")
+                }
+                Ok(false) => format!("附属文件不存在: {name}/{rel}"),
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        _ => "ERROR: op 必须是 create/update/delete/write_file/remove_file".to_string(),
+    }
+}
+
 /// 内置 skill_manage schema：创建/修改/删除技能
 pub fn builtin_skill_manage_schema() -> serde_json::Value {
     serde_json::json!({
@@ -4985,6 +4978,8 @@ mod tests {
             extract_memories: None,
             auto_dream: None,
             auto_dream_hours: None,
+            skill_review: None,
+            skill_review_iters: None,
         };
         let st = Store::open(&cfg.db_path()).unwrap();
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();

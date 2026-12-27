@@ -22,6 +22,7 @@ mod memory;
 mod model;
 mod plugins;
 mod qqbind;
+mod review;
 mod sandbox;
 mod service;
 mod skills;
@@ -796,6 +797,25 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     skills::append_ledger(&dir, "user", if p { "pin" } else { "unpin" }, &n, "");
                     println!("{} {}", n, if p { "已 pin（豁免 curator 自动转换）" } else { "已 unpin" });
                 }
+                "lock" | "unlock" => {
+                    let n = need(1)?;
+                    let l = sub == "lock";
+                    if skills::load(&dir, &n).is_none() {
+                        println!("没有这个技能: {n}");
+                    } else {
+                        skills::set_locked(&dir, &n, l);
+                        skills::append_ledger(&dir, "user", if l { "lock" } else { "unlock" }, &n, "");
+                        println!(
+                            "{} {}",
+                            n,
+                            if l {
+                                "已锁定（agent 的 skill_manage 改不动它；curator 自动巡检豁免；仍可读/自动加载）"
+                            } else {
+                                "已解锁"
+                            }
+                        );
+                    }
+                }
                 "adopt" => {
                     let arg = need(1)?;
                     if arg == "--all" {
@@ -829,7 +849,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     println!("{}", skills::rollback(&dir, &ts).map_err(|e| anyhow::anyhow!(e))?);
                 }
                 _ => println!(
-                    "用法: lyzbot curator status | run [--apply] | archive <名> | restore <名> | pin <名> | unpin <名> | adopt <名|--all> | ledger | backup | rollback <备份时间戳>"
+                    "用法: lyzbot curator status | run [--apply] | archive <名> | restore <名> | pin <名> | unpin <名> | lock <名> | unlock <名> | adopt <名|--all> | ledger | backup | rollback <备份时间戳>"
                 ),
             }
         }
@@ -3960,6 +3980,8 @@ mod tests {
             extract_memories: None,
             auto_dream: None,
             auto_dream_hours: None,
+            skill_review: None,
+            skill_review_iters: None,
         })
     }
 
@@ -4249,6 +4271,50 @@ mod tests {
         let out = crate::model_command_in(&dir, "/model deepseek-reasoner", &cfg).unwrap();
         assert!(out.contains("deepseek-reasoner"), "{out}");
         assert_eq!(std::fs::read_to_string(dir.join("model_override.txt")).unwrap().trim(), "deepseek-reasoner");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 技能后台复盘端到端（离线 mock）：review fork 收到快照 → 调 skill_manage update → 技能真的被改
+    #[tokio::test]
+    async fn skill_review_fork_applies_skill_manage() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_review_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        crate::skills::save(
+            &dir.join("skills"),
+            "demo-skill",
+            "---\nname: demo-skill\ndescription: 演示\n---\n旧内容\n",
+            None,
+        )
+        .unwrap();
+        let mock = start_mock_sse(vec![
+            serde_json::json!({"tool_calls": [{"tool": "skill_manage", "arguments": {"op": "update", "name": "demo-skill", "old_string": "旧内容", "new_string": "新内容"}, "id": "r1"}]}),
+            serde_json::json!({"text": "NONE"}),
+        ])
+        .await;
+        let cfg = test_cfg(&dir, mock.port);
+        crate::review::spawn_skill_review((*cfg).clone(), "test:review:e2e".into(), "对话快照：用户让改技能".into());
+        let mut patched = false;
+        for _ in 0..50 {
+            if crate::skills::load(&dir.join("skills"), "demo-skill")
+                .map(|c| c.contains("新内容"))
+                .unwrap_or(false)
+            {
+                patched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(patched, "review fork 应把 demo-skill 更新为「新内容」");
+        let reqs = mock.reqs.lock().unwrap();
+        assert!(reqs.len() >= 2, "review 应至少 2 次模型请求（工具调用 + 收尾），实际 {}", reqs.len());
+        let first = serde_json::to_string(&reqs[0]).unwrap();
+        assert!(first.contains("skill_manage"), "第一次请求应带 skill_manage 工具: {first}");
+        assert!(first.contains("对话快照"), "第一次请求应带快照");
+        assert!(first.contains("demo-skill"), "第一次请求应带现有技能目录");
+        let second = serde_json::to_string(&reqs[1]).unwrap();
+        assert!(second.contains("已更新技能 demo-skill"), "第二次请求应带回工具执行结果: {second}");
+        drop(reqs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

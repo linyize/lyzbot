@@ -807,6 +807,23 @@ pub fn set_pinned(dir: &Path, name: &str, pinned: bool) {
     });
 }
 
+/// 内容锁（学 Hermes curator lock）：锁定后 agent 的 skill_manage 改不动该技能（仍可读/可被自动加载），
+/// curator 自动巡检也豁免它；解锁用 set_locked(false)。用户自己的编辑不受影响。
+pub fn set_locked(dir: &Path, name: &str, locked: bool) {
+    usage_update(dir, |m| {
+        let o = rec_mut(m, name);
+        o.insert("locked".into(), json!(locked));
+    });
+}
+
+pub fn is_locked(dir: &Path, name: &str) -> bool {
+    load_usage_map(dir)
+        .get(name)
+        .and_then(|r| r.get("locked"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// 纳管：把手工/历史技能标为 created_by=agent（curator 才会自动归档它）
 pub fn curator_adopt(dir: &Path, name: &str) {
     usage_update(dir, |m| {
@@ -1138,6 +1155,7 @@ pub fn curator_run(
             .unwrap_or("active")
             .to_string();
         let pinned = rec.and_then(|r| r.get("pinned")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let locked = rec.and_then(|r| r.get("locked")).and_then(|v| v.as_bool()).unwrap_or(false);
         let created_by = rec
             .and_then(|r| r.get("created_by"))
             .and_then(|v| v.as_str())
@@ -1145,7 +1163,7 @@ pub fn curator_run(
             .to_string();
         let last = last_activity_unix(dir, &name, rec);
         let idle = now.saturating_sub(last);
-        if pinned {
+        if pinned || locked {
             if idle >= stale_after {
                 rep.kept_pinned.push(name.clone());
             }
@@ -1281,12 +1299,17 @@ pub fn curator_status_text(dir: &Path, policy: &CuratorPolicy) -> String {
         } else {
             ""
         };
+        let lock = if rec.and_then(|r| r.get("locked")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            " 🔒"
+        } else {
+            ""
+        };
         let tag = if cb == "agent" { "纳管" } else { "未纳管" };
         rows.push((
             last,
             format!(
-                "{:<30} 闲置 {:>4} 天  用 {:>3} 次  改 {:>3} 次  [{}]{}",
-                s.name, idle, uses, patches, tag, pin
+                "{:<30} 闲置 {:>4} 天  用 {:>3} 次  改 {:>3} 次  [{}]{}{}",
+                s.name, idle, uses, patches, tag, pin, lock
             ),
         ));
     }

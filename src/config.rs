@@ -87,6 +87,13 @@ pub struct Config {
     /// autoDream 间隔小时数（默认 24）
     #[serde(default)]
     pub auto_dream_hours: Option<u64>,
+    /// 技能后台复盘（学 Hermes background_review）：通道会话回合结束后按工具迭代节流（默认每 10 次），
+    /// 后台 fork 一个带 skill_manage 的小循环，由模型自行创建/更新技能（默认 true）
+    #[serde(default)]
+    pub skill_review: Option<bool>,
+    /// 技能复盘的工具迭代阈值（默认 10；0 = 不触发）
+    #[serde(default)]
+    pub skill_review_iters: Option<u64>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）

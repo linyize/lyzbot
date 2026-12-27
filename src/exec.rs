@@ -614,6 +614,8 @@ mod tests {
             extract_memories: None,
             auto_dream: None,
             auto_dream_hours: None,
+            skill_review: None,
+            skill_review_iters: None,
         };
         let st = crate::store::Store::open(&cfg.db_path()).unwrap();
         (cfg, st, dir)
