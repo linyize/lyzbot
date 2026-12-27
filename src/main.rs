@@ -1348,12 +1348,12 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     });
                 }
             }
-            respawn_bg_watchers_qq(&cfg, &client);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::qq::Inbound>(64);
 
             // 审批：本进程内各会话的待确认答复通道（session → oneshot）
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_bg_watchers_qq(&cfg, &client, &exec_rx);
             respawn_subagents_qq(&cfg, &client, &exec_rx);
 
             // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
@@ -1730,8 +1730,9 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         for j in bg_jobs.into_inner().unwrap() {
                             let c5 = c3.clone();
                             let t5 = inb.target.clone();
-                            let db5 = cfg3.db_path();
-                            tokio::spawn(async move { watch_bg_job_qq(&c5, &t5, j, db5).await; });
+                            let cfg5 = cfg3.clone();
+                            let ex5 = exec3.clone();
+                            tokio::spawn(async move { watch_bg_job_qq(&c5, &t5, j, &cfg5, &ex5).await; });
                         }
                         // 后台子代理还没跑完 → 起 watcher，完成后发回会话
                         if subagents::running(&session) > 0 {
@@ -1791,12 +1792,12 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     });
                 }
             }
-            respawn_bg_watchers_wecom(&cfg, &client);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::wecom::Inbound>(64);
 
             // 审批通道（同 QQ）
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_bg_watchers_wecom(&cfg, &client, &exec_rx);
             respawn_subagents_wecom(&cfg, &client, &exec_rx);
 
             // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
@@ -2162,8 +2163,9 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         for j in bg_jobs.into_inner().unwrap() {
                             let c5 = c3.clone();
                             let t5 = inb.target.clone();
-                            let db5 = cfg3.db_path();
-                            tokio::spawn(async move { watch_bg_job_wecom(&c5, &t5, j, db5).await; });
+                            let cfg5 = cfg3.clone();
+                            let ex5 = exec3.clone();
+                            tokio::spawn(async move { watch_bg_job_wecom(&c5, &t5, j, &cfg5, &ex5).await; });
                         }
                         // 后台子代理还没跑完 → 起 watcher，完成后发回会话
                         if subagents::running(&session) > 0 {
@@ -2229,11 +2231,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     });
                 }
             }
-            respawn_bg_watchers_weixin(&cfg, &client);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<channel::weixin::Inbound>(64);
 
             let pending: approve::Pending = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let exec_rx = exec::SessionExec::new();
+            respawn_bg_watchers_weixin(&cfg, &client, &exec_rx);
             respawn_subagents_weixin(&cfg, &client, &exec_rx);
 
             // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
@@ -2575,8 +2577,9 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         for j in bg_jobs.into_inner().unwrap() {
                             let c5 = c3.clone();
                             let t5 = inb.target.clone();
-                            let db5 = cfg3.db_path();
-                            tokio::spawn(async move { watch_bg_job_weixin(&c5, &t5, j, db5).await; });
+                            let cfg5 = cfg3.clone();
+                            let ex5 = exec3.clone();
+                            tokio::spawn(async move { watch_bg_job_weixin(&c5, &t5, j, &cfg5, &ex5).await; });
                         }
                         // 后台子代理还没跑完 → 起 watcher，完成后发回会话
                         if subagents::running(&session) > 0 {
@@ -2854,7 +2857,11 @@ fn respawn_subagents_weixin(
 
 /// 轮询后台任务退出码文件，出现后把结果推送到 QQ 会话（最长约 4 小时）
 /// 重启恢复：把上轮未完成的后台任务重新挂上 watcher（rc 已存在则立刻补发通知）
-fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClient>) {
+fn respawn_bg_watchers_qq(
+    cfg: &Arc<config::Config>,
+    client: &Arc<channel::qq::QqClient>,
+    exec: &Arc<exec::SessionExec>,
+) {
     let Ok(st) = store::Store::open(&cfg.db_path()) else {
         return;
     };
@@ -2877,9 +2884,10 @@ fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::Q
             created_at: r.created_at,
         };
         let c = client.clone();
-        let dbp = cfg.db_path();
+        let cfgc = cfg.clone();
+        let ex = exec.clone();
         tokio::spawn(async move {
-            watch_bg_job_qq(&c, &target, job, dbp).await;
+            watch_bg_job_qq(&c, &target, job, &cfgc, &ex).await;
         });
     }
 }
@@ -2888,6 +2896,7 @@ fn respawn_bg_watchers_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::Q
 fn respawn_bg_watchers_wecom(
     cfg: &Arc<config::Config>,
     client: &Arc<channel::wecom::WecomClient>,
+    exec: &Arc<exec::SessionExec>,
 ) {
     let Ok(st) = store::Store::open(&cfg.db_path()) else {
         return;
@@ -2911,10 +2920,58 @@ fn respawn_bg_watchers_wecom(
             created_at: r.created_at,
         };
         let c = client.clone();
-        let dbp = cfg.db_path();
+        let cfgc = cfg.clone();
+        let ex = exec.clone();
         tokio::spawn(async move {
-            watch_bg_job_wecom(&c, &target, job, dbp).await;
+            watch_bg_job_wecom(&c, &target, job, &cfgc, &ex).await;
         });
+    }
+}
+
+/// 后台任务结束是否成功（unit 型看 Result=success；普通型看 rc 文件内容 == "0"）
+fn bg_looks_ok(rc: &str) -> bool {
+    let r = rc.trim();
+    r.contains("Result=success") || r == "0"
+}
+
+/// 后台任务结束通知的模板文本（模型汇报回合不可用时的兜底；成功/失败分标题）
+fn bg_notice_text(job: &agents::BgJob, rc: &str, tail: &str) -> String {
+    let head = if bg_looks_ok(rc) { "🔔 后台任务完成" } else { "❌ 后台任务失败" };
+    format!("{head}：{}\n退出码/状态 {}\n最近输出:\n{}", job.cmd, rc, tail)
+}
+
+/// 后台任务结束后起一个 agent 回合向用户正经汇报（成功给结论；失败查日志说原因+下一步）。
+/// 拿不到会话锁（正在跑别的回合，最多等 90s）/ 出错 → None（调用方退回模板通知）。
+async fn bg_followup(
+    session: &str,
+    cfg: &Arc<config::Config>,
+    exec: &Arc<exec::SessionExec>,
+    job: &agents::BgJob,
+    rc: &str,
+    tail: &str,
+) -> Option<String> {
+    let slock = exec.lock_for(session);
+    let _g = tokio::time::timeout(std::time::Duration::from_secs(90), slock.lock())
+        .await
+        .ok()?;
+    let store = store::Store::open(&cfg.db_path()).ok()?;
+    let reg = tools::ToolRegistry::discover(&cfg.tools_dir()).ok()?;
+    let outbox = std::sync::Mutex::new(Vec::new());
+    let bg_jobs = std::sync::Mutex::new(Vec::new());
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    let notice = bg_notice_text(job, rc, tail);
+    let prompt = if bg_looks_ok(rc) {
+        format!("{notice}\n\n（后台任务刚结束，成功。请向用户简洁汇报结论：做了什么、关键数字；可疑的话可看日志核实）")
+    } else {
+        format!("{notice}\n\n（后台任务刚结束，失败了。请先查明原因（可读日志/跑只读命令），再用几句话告诉用户：失败原因 + 现在该怎么办/下一步建议）")
+    };
+    match agent.run(session, &prompt).await {
+        Ok(r) if !r.trim().is_empty() => Some(r),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(%session, "后台任务汇报回合出错: {e}");
+            None
+        }
     }
 }
 
@@ -2922,19 +2979,21 @@ async fn watch_bg_job_qq(
     client: &Arc<channel::qq::QqClient>,
     target: &channel::qq::Target,
     job: agents::BgJob,
-    db_path: std::path::PathBuf,
+    cfg: &Arc<config::Config>,
+    exec: &Arc<exec::SessionExec>,
 ) {
-    let store = store::Store::open(&db_path).ok();
+    let store = store::Store::open(&cfg.db_path()).ok();
     let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 }; // unit 型 24h，普通 4h
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
         if let Some((rc, tail)) = bg_done_result(&job) {
-            let msg = format!(
-                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd, rc, tail
-            );
+            let sess = target.session_key();
+            let msg = match bg_followup(&sess, cfg, exec, &job, &rc, &tail).await {
+                Some(r) => r,
+                None => bg_notice_text(&job, &rc, &tail),
+            };
             if let Err(e) = client.send(target, "", &msg).await {
                 tracing::error!("后台任务通知发送失败: {e}");
             }
@@ -2974,19 +3033,21 @@ async fn watch_bg_job_wecom(
     client: &Arc<channel::wecom::WecomClient>,
     target: &channel::wecom::Target,
     job: agents::BgJob,
-    db_path: std::path::PathBuf,
+    cfg: &Arc<config::Config>,
+    exec: &Arc<exec::SessionExec>,
 ) {
-    let store = store::Store::open(&db_path).ok();
+    let store = store::Store::open(&cfg.db_path()).ok();
     let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 };
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
         if let Some((rc, tail)) = bg_done_result(&job) {
-            let msg = format!(
-                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd, rc, tail
-            );
+            let sess = target.session_key();
+            let msg = match bg_followup(&sess, cfg, exec, &job, &rc, &tail).await {
+                Some(r) => r,
+                None => bg_notice_text(&job, &rc, &tail),
+            };
             if let Err(e) = client.send_proactive(target, &msg).await {
                 tracing::error!("企微后台任务通知失败: {e}");
             }
@@ -3026,7 +3087,7 @@ async fn watch_subagents_qq(
     target: &channel::qq::Target,
     session: &str,
     cfg: &Arc<config::Config>,
-    exec: &exec::SessionExec,
+    exec: &Arc<exec::SessionExec>,
 ) {
     for _ in 0..1800 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -3047,7 +3108,7 @@ async fn watch_subagents_wecom(
     target: &channel::wecom::Target,
     session: &str,
     cfg: &Arc<config::Config>,
-    exec: &exec::SessionExec,
+    exec: &Arc<exec::SessionExec>,
 ) {
     for _ in 0..1800 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -3066,7 +3127,7 @@ async fn watch_subagents_wecom(
 async fn run_subagent_followup(
     session: &str,
     cfg: &Arc<config::Config>,
-    exec: &exec::SessionExec,
+    exec: &Arc<exec::SessionExec>,
 ) -> Option<String> {
     let finished = subagents::take_finished(session);
     if finished.is_empty() {
@@ -3513,6 +3574,7 @@ async fn run_cron_wecom(
 fn respawn_bg_watchers_weixin(
     cfg: &Arc<config::Config>,
     client: &Arc<channel::weixin::WeixinClient>,
+    exec: &Arc<exec::SessionExec>,
 ) {
     let Ok(st) = store::Store::open(&cfg.db_path()) else {
         return;
@@ -3536,9 +3598,10 @@ fn respawn_bg_watchers_weixin(
             created_at: r.created_at,
         };
         let c = client.clone();
-        let dbp = cfg.db_path();
+        let cfgc = cfg.clone();
+        let ex = exec.clone();
         tokio::spawn(async move {
-            watch_bg_job_weixin(&c, &target, job, dbp).await;
+            watch_bg_job_weixin(&c, &target, job, &cfgc, &ex).await;
         });
     }
 }
@@ -3548,19 +3611,21 @@ async fn watch_bg_job_weixin(
     client: &Arc<channel::weixin::WeixinClient>,
     target: &channel::weixin::Target,
     job: agents::BgJob,
-    db_path: std::path::PathBuf,
+    cfg: &Arc<config::Config>,
+    exec: &Arc<exec::SessionExec>,
 ) {
-    let store = store::Store::open(&db_path).ok();
+    let store = store::Store::open(&cfg.db_path()).ok();
     let deadline = job.created_at + if job.rc.starts_with("unit:") { 24 * 3600 } else { 4 * 3600 };
     let mut i = 0u32;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         i += 1;
         if let Some((rc, tail)) = bg_done_result(&job) {
-            let msg = format!(
-                "🔔 后台任务完成：{}\n退出码 {}\n最近输出:\n{}",
-                job.cmd, rc, tail
-            );
+            let sess = target.session_key();
+            let msg = match bg_followup(&sess, cfg, exec, &job, &rc, &tail).await {
+                Some(r) => r,
+                None => bg_notice_text(&job, &rc, &tail),
+            };
             if let Err(e) = client.send_proactive(target, &msg).await {
                 tracing::error!("微信后台任务通知失败: {e}");
             }
@@ -3600,7 +3665,7 @@ async fn watch_subagents_weixin(
     target: &channel::weixin::Target,
     session: &str,
     cfg: &Arc<config::Config>,
-    exec: &exec::SessionExec,
+    exec: &Arc<exec::SessionExec>,
 ) {
     for _ in 0..1800 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -4104,6 +4169,40 @@ mod tests {
         assert!(last.contains("补充指令XYZ"), "中途补充未注入后续上下文");
         assert!(last.contains("用户中途补充"), "缺少中途补充标注");
         drop(reqs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_notice_titles_and_status() {
+        assert!(super::bg_looks_ok("inactive（Result=success）"));
+        assert!(!super::bg_looks_ok("failed（Result=exit-code）"));
+        assert!(super::bg_looks_ok("0"));
+        assert!(!super::bg_looks_ok("2"));
+        assert!(!super::bg_looks_ok(""));
+        let job = crate::agents::BgJob { id: 0, pid: 0, cmd: "run.sh".into(), log: String::new(), rc: "unit:x".into(), created_at: 0 };
+        assert!(super::bg_notice_text(&job, "inactive（Result=success）", "ok").starts_with("🔔 后台任务完成：run.sh"));
+        assert!(super::bg_notice_text(&job, "failed（Result=exit-code）", "oops").starts_with("❌ 后台任务失败：run.sh"));
+    }
+
+    #[tokio::test]
+    async fn bg_followup_reports_with_agent_turn() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_bg_followup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let mock = start_mock_sse(vec![serde_json::json!({"text": "后台任务失败：KOR01 重名，建议改名重跑"})]).await;
+        let cfg = test_cfg(&dir, mock.port);
+        let session = format!("test:bgf:{}", std::process::id());
+        let exec = crate::exec::SessionExec::new();
+        let job = crate::agents::BgJob { id: 0, pid: 0, cmd: "upload_csv.py".into(), log: String::new(), rc: "unit:apgp1-upload".into(), created_at: 0 };
+        let r = super::bg_followup(&session, &cfg, &exec, &job, "failed（Result=exit-code）", "boom tail").await;
+        assert!(r.as_deref().unwrap_or("").contains("KOR01 重名"), "{r:?}");
+        {
+            let reqs = mock.reqs.lock().unwrap();
+            let body = serde_json::to_string(&reqs[reqs.len() - 1]).unwrap();
+            let head: String = body.chars().take(300).collect();
+            assert!(body.contains("后台任务结束通知") || body.contains("后台任务失败"), "提示里应带后台任务通知: {head}");
+            assert!(body.contains("失败"), "提示应带失败语义: {head}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

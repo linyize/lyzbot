@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **后台任务结束通知改成 agent 回合汇报**：`watch_bg_job_{qq,wecom,weixin}` 检测到任务结束（systemd unit 退出 / rc 文件出现）后不再只推原始模板，而是调 `bg_followup()` 起一个 agent 回合（拿会话锁、最多等 90s）向用户汇报：成功→一句话结论；失败→查日志说原因+下一步（12-27 apgp1-upload 秒退 exit 2 只收到「🔔 后台任务完成」没解释）；拿不到锁/出错退回模板 `bg_notice_text`（标题按 `bg_looks_ok` 分「🔔 后台任务完成」/「❌ 后台任务失败」）；`respawn_bg_watchers_*` 也带 cfg/exec；+2 单测（标题/状态判定 + mock SSE 验证 bg_followup 真的起了回合且提示含失败语义）
 - **技能复盘提醒（用户可见）**：后台复盘真改了技能（create/update/write_file 生效，报错与暂存待审批的不算）时，往原会话发一条短消息「🔧 后台技能复盘：新建 X、更新 Y（附属文件）」——`review::take_notices` 入队、QQ/企微/微信 三通道各自轮询发送（间隔 env `LYZBOT_NOTICE_TICK_SECS`，默认 5s）；没改动不提醒；+1 单测（摘要去重+按前缀取队列）；e2e `verify_skill_review_lock.sh` A5 断言 QQ 收到提醒
 
 ### Fixed
