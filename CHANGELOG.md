@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **技能复盘提醒（用户可见）**：后台复盘真改了技能（create/update/write_file 生效，报错与暂存待审批的不算）时，往原会话发一条短消息「🔧 后台技能复盘：新建 X、更新 Y（附属文件）」——`review::take_notices` 入队、QQ/企微/微信 三通道各自轮询发送（间隔 env `LYZBOT_NOTICE_TICK_SECS`，默认 5s）；没改动不提醒；+1 单测（摘要去重+按前缀取队列）；e2e `verify_skill_review_lock.sh` A5 断言 QQ 收到提醒
+
 ## [0.5.6] - 2026-12-27
 
 ### Added
