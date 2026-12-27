@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// 当前 schema 版本（写进 SQLite PRAGMA user_version；doctor 用来判定库是否落后/超前）
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -128,6 +128,33 @@ impl Store {
             "ALTER TABLE memories ADD COLUMN store TEXT NOT NULL DEFAULT 'memory'",
             [],
         );
+        // 历史消息 FTS5 全文检索（trigram：中文与任意子串 ≥3 字符可搜；v4 起）
+        let old_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        conn.execute_batch(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                content,
+                content='messages', content_rowid='id',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+            "#,
+        )?;
+        if old_ver < 4 {
+            // 老库首建 FTS：从 messages 重建索引（空库/新库也无害）
+            let _ = conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+        }
         // busy_timeout：多进程（网关 + CLI）短暂争用时等一等而不是立刻 database is locked
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
         // schema 版本戳（幂等迁移全部跑完后盖上当前版本）
@@ -633,32 +660,149 @@ impl Store {
         session: Option<&str>,
         q: &str,
         limit: usize,
-    ) -> Result<Vec<(String, String, String, i64)>> {
+    ) -> Result<Vec<(String, i64, String, String, i64)>> {
         let c = self.conn.lock().unwrap();
         let pattern = format!("%{q}%");
-        let rows: Vec<(String, String, String, i64)> = match session {
+        let rows: Vec<(String, i64, String, String, i64)> = match session {
             Some(s) => {
                 let mut stmt = c.prepare(
-                    "SELECT session, role, content, ts FROM messages \
+                    "SELECT session, id, role, content, ts FROM messages \
                      WHERE session=?1 AND content LIKE ?2 ORDER BY id DESC LIMIT ?3",
                 )?;
                 let it = stmt.query_map(rusqlite::params![s, pattern, limit as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?;
                 it.collect::<std::result::Result<_, _>>()?
             }
             None => {
                 let mut stmt = c.prepare(
-                    "SELECT session, role, content, ts FROM messages \
+                    "SELECT session, id, role, content, ts FROM messages \
                      WHERE content LIKE ?1 ORDER BY id DESC LIMIT ?2",
                 )?;
                 let it = stmt.query_map(rusqlite::params![pattern, limit as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?;
                 it.collect::<std::result::Result<_, _>>()?
             }
         };
         Ok(rows)
+    }
+
+    /// FTS5 全文检索（trigram：中文/任意子串 ≥3 字符；bm25 相关度排序）。
+    /// session=Some 限定该会话；query 去掉空白后 <3 字符直接空结果（trigram 限制，调用方回退 LIKE）。
+    /// 返回 (session, id, role, content, ts)
+    pub fn search_messages_fts(
+        &self,
+        session: Option<&str>,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, String, String, i64)>> {
+        let q = q.trim();
+        if q.chars().count() < 3 {
+            return Ok(vec![]);
+        }
+        let phrase = format!("\"{}\"", q.replace('"', "\"\""));
+        let c = self.conn.lock().unwrap();
+        let rows: Vec<(String, i64, String, String, i64)> = match session {
+            Some(s) => {
+                let mut stmt = c.prepare(
+                    "SELECT m.session, m.id, m.role, m.content, m.ts \
+                     FROM messages_fts f JOIN messages m ON m.id = f.rowid \
+                     WHERE messages_fts MATCH ?1 AND m.session = ?2 \
+                     ORDER BY bm25(messages_fts) LIMIT ?3",
+                )?;
+                let it = stmt.query_map(rusqlite::params![phrase, s, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
+                it.collect::<std::result::Result<_, _>>()?
+            }
+            None => {
+                let mut stmt = c.prepare(
+                    "SELECT m.session, m.id, m.role, m.content, m.ts \
+                     FROM messages_fts f JOIN messages m ON m.id = f.rowid \
+                     WHERE messages_fts MATCH ?1 \
+                     ORDER BY bm25(messages_fts) LIMIT ?2",
+                )?;
+                let it = stmt.query_map(rusqlite::params![phrase, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
+                it.collect::<std::result::Result<_, _>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// 会话内锚点上下文：锚点消息前后各 `window` 条（升序返回）。
+    /// 返回 (消息(id, role, content, ts), 锚点前还有几条, 锚点后还有几条)
+    pub fn messages_around(
+        &self,
+        session: &str,
+        anchor_id: i64,
+        window: usize,
+    ) -> Result<(Vec<(i64, String, String, i64)>, i64, i64)> {
+        let w = window.clamp(1, 30) as i64;
+        let c = self.conn.lock().unwrap();
+        let mut before: Vec<(i64, String, String, i64)> = {
+            let mut stmt = c.prepare(
+                "SELECT id, role, content, ts FROM messages WHERE session=?1 AND id<=?2 \
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let it = stmt.query_map(rusqlite::params![session, anchor_id, w + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            it.collect::<std::result::Result<_, _>>()?
+        };
+        before.reverse();
+        let after: Vec<(i64, String, String, i64)> = {
+            let mut stmt = c.prepare(
+                "SELECT id, role, content, ts FROM messages WHERE session=?1 AND id>?2 \
+                 ORDER BY id ASC LIMIT ?3",
+            )?;
+            let it = stmt.query_map(rusqlite::params![session, anchor_id, w], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            it.collect::<std::result::Result<_, _>>()?
+        };
+        let total_before: i64 = c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session=?1 AND id<=?2",
+            rusqlite::params![session, anchor_id],
+            |r| r.get(0),
+        )?;
+        let total_after: i64 = c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session=?1 AND id>?2",
+            rusqlite::params![session, anchor_id],
+            |r| r.get(0),
+        )?;
+        let rest_before = (total_before - before.len() as i64).max(0);
+        let rest_after = (total_after - after.len() as i64).max(0);
+        let mut all = before;
+        all.extend(after);
+        Ok((all, rest_before, rest_after))
+    }
+
+    /// 会话最近 limit 条消息（升序）+ 该会话总条数
+    pub fn session_recent(
+        &self,
+        session: &str,
+        limit: usize,
+    ) -> Result<(Vec<(i64, String, String, i64)>, i64)> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, role, content, ts FROM messages WHERE session=?1 \
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<(i64, String, String, i64)> = stmt
+            .query_map(rusqlite::params![session, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        rows.reverse();
+        let total: i64 = c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session=?1",
+            rusqlite::params![session],
+            |r| r.get(0),
+        )?;
+        Ok((rows, total))
     }
 
     // ---------- token 用量统计 ----------
@@ -1175,5 +1319,55 @@ mod tests {
         assert!(st.sub_rows_prefix("qq:").unwrap().is_empty());
         assert_eq!(st.sub_rows_prefix("").unwrap().len(), 1);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn fts_search_around_and_recent() {
+        let (st, p) = tmp_store("fts");
+        st.add_message("s1", "user", "我们在讨论白尾鹿线粒体单倍群的问题").unwrap();
+        st.add_message("s1", "assistant", "白尾鹿属于Cervidae；先切chrM再比对").unwrap();
+        st.add_message("s1", "user", "另一话题：整理家谱数据").unwrap();
+        st.add_message("s2", "user", "白尾鹿的样本号是 HRR123").unwrap();
+        // FTS5 trigram：中文 ≥3 字命中，按会话过滤，含 id
+        let hit = st.search_messages_fts(Some("s1"), "白尾鹿", 10).unwrap();
+        assert_eq!(hit.len(), 2, "{hit:?}");
+        assert!(hit.iter().all(|(s, _, _, _, _)| s == "s1"));
+        assert!(hit.iter().any(|(_, _, _, c, _)| c.contains("单倍群")));
+        let all = st.search_messages_fts(None, "白尾鹿", 10).unwrap();
+        assert_eq!(all.len(), 3);
+        // 短词（<3 字符）FTS 返回空 → 调用方回退 LIKE
+        assert!(st.search_messages_fts(None, "白尾", 10).unwrap().is_empty());
+        let like = st.search_messages(None, "白尾", 10).unwrap();
+        assert_eq!(like.len(), 3);
+        // scroll：锚点前后骨架 + 剩余计数
+        let allm = st.all_messages("s1").unwrap();
+        let anchor = allm[1].0;
+        let (rows, before, after) = st.messages_around("s1", anchor, 1).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].0, anchor);
+        assert_eq!((before, after), (0, 0));
+        // read：最近 N 条 + 总数
+        let (recent, total) = st.session_recent("s1", 2).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(recent.len(), 2);
+        assert!(recent[0].2.contains("Cervidae"));
+        // 老库迁移：user_version<4 且已有消息 → 重建索引能搜到
+        let p2 = std::env::temp_dir().join(format!("lyzbot_fts_mig_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p2);
+        {
+            let conn = Connection::open(&p2).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL);
+                 INSERT INTO messages(session,role,content,ts) VALUES ('old','user','旧库里的雪豹记录',1);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let st2 = Store::open(&p2).unwrap();
+        assert_eq!(st2.user_version().unwrap(), SCHEMA_VERSION);
+        let hits = st2.search_messages_fts(None, "雪豹记录", 5).unwrap();
+        assert_eq!(hits.len(), 1, "老库重建后应能搜到: {hits:?}");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p2);
     }
 }

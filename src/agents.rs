@@ -1600,40 +1600,7 @@ impl<'a> Agent<'a> {
                     "search_history" => {
                         let args: serde_json::Value =
                             serde_json::from_str(&tc.arguments).unwrap_or_default();
-                        let query = args["query"].as_str().unwrap_or("").trim().to_string();
-                        let all = args["all_sessions"].as_bool().unwrap_or(false);
-                        let limit = args["limit"].as_u64().unwrap_or(10).min(30) as usize;
-                        let out = if query.is_empty() {
-                            "ERROR: query 不能为空".to_string()
-                        } else {
-                            let scope = if all { None } else { Some(session) };
-                            match self.store.search_messages(scope, &query, limit) {
-                                Ok(rows) if rows.is_empty() => {
-                                    format!("没有找到包含「{query}」的历史消息")
-                                }
-                                Ok(rows) => {
-                                    let ql = query.to_lowercase();
-                                    rows.iter()
-                                        .map(|(sess, role, content, ts)| {
-                                            // 截取命中位置前后片段
-                                            let snippet: String = match content.to_lowercase().find(&ql) {
-                                                Some(pos) => {
-                                                    let cs: Vec<char> = content.chars().collect();
-                                                    // pos 是字节偏移，粗略转字符窗口：直接按字节取并容错
-                                                    let start = content[..pos].chars().count().saturating_sub(60);
-                                                    let take: String = cs.into_iter().skip(start).take(180).collect();
-                                                    take
-                                                }
-                                                None => content.chars().take(160).collect(),
-                                            };
-                                            format!("[{sess}] {role} ts={ts}: {snippet}")
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                }
-                                Err(e) => format!("ERROR: {e}"),
-                            }
-                        };
+                        let out = history_tool_exec(self.store, Some(session), &args);
                         msgs.push(Message::tool_result(&tc.id, out));
                         continue;
                     }
@@ -2544,23 +2511,8 @@ impl<'a> Agent<'a> {
                 })
             }
             "search_history" => {
-                let query = args["query"].as_str().unwrap_or("").trim().to_string();
-                let limit = args["limit"].as_u64().unwrap_or(10).min(30) as usize;
-                if query.is_empty() {
-                    return Some("ERROR: query 不能为空".to_string());
-                }
-                // 子代理无自己的会话 → 默认全库搜
-                Some(match self.store.search_messages(None, &query, limit) {
-                    Ok(rows) if rows.is_empty() => format!("没有找到包含「{query}」的历史消息"),
-                    Ok(rows) => rows
-                        .iter()
-                        .map(|(sess, role, content, ts)| {
-                            format!("[{sess}] {role} ts={ts}: {}", content.chars().take(160).collect::<String>())
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Err(e) => format!("ERROR: {e}"),
-                })
+                // 子代理无自己的会话 → 默认全库
+                Some(history_tool_exec(self.store, None, &args))
             }
             _ => None,
         }
@@ -3361,7 +3313,7 @@ const PROMPT_TOOL_CATALOG: &[(&str, &str)] = &[
     ("find_files", "按关键词/扩展名找文件，带大小"),
     ("send_media", "把文件绝对路径发送到当前会话，支持任意大小——>5MB 会自动分片上传，无需担心 5MB 限制"),
     ("send_voice", "文字合成语音发到会话，用户要语音回复时用"),
-    ("search_history", "按关键词搜历史对话"),
+    ("search_history", "检索/回看历史对话（search_history：query 全文搜 / session+around_id 翻上下文 / session 单独读最近 / 空参数浏览会话；跨会话长期记忆）"),
     ("skill_view", "按名字读取技能全文"),
     ("remember", "保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好"),
     ("forget_memory", "按 id 或子串删除记忆"),
@@ -4284,24 +4236,149 @@ pub fn builtin_send_voice_schema() -> serde_json::Value {
     })
 }
 
-/// 内置 search_history schema：搜索历史对话
+/// 内置 search_history schema：历史对话检索/回看（学 Hermes session_search 多形态）
 pub fn builtin_search_history_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
             "name": "search_history",
-            "description": "在本会话（或全部会话）的历史消息里按关键词搜索，返回命中片段。用户说「之前/上次说过的…」找旧消息时用。",
+            "description": "检索/回看历史对话（跨会话长期记忆：返回真实消息，无 LLM 调用）。四种用法：① 给 query 搜关键词（FTS5 全文，默认搜当前会话，all_sessions=true 搜全部会话）；② 给 session + around_id 看该消息前后上下文（window 条）；③ 只给 session 读该会话最近消息；④ 什么都不给 = 浏览有记录的会话列表。用户说「之前/上次说过的…」先搜再翻上下文。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "搜索关键词（子串匹配）" },
-                    "all_sessions": { "type": "boolean", "description": "true=搜所有会话，默认只搜当前会话" },
+                    "query": { "type": "string", "description": "搜索关键词（全文检索；中文≥3 字走 FTS，短词自动回退子串匹配）" },
+                    "session": { "type": "string", "description": "会话 key（如 qq:c2c:xxx / local）；限定搜索范围，或配合 around_id 翻上下文，或单独使用=读最近消息" },
+                    "around_id": { "type": "integer", "description": "锚点消息 id（配合 session）：返回该消息前后各 window 条" },
+                    "window": { "type": "integer", "description": "around_id 的上下条数（默认 8，最多 30）" },
+                    "all_sessions": { "type": "boolean", "description": "true=搜所有会话（默认只搜当前会话；给了 session 则按 session）" },
                     "limit": { "type": "integer", "description": "返回条数上限（默认 10，最多 30）" }
                 },
-                "required": ["query"]
+                "required": []
             }
         }
     })
+}
+
+/// search_history 执行体（主循环与子代理共用）：四形态 = discovery（query）/ scroll（session+around_id）/
+/// read（session 单独）/ browse（空参数）。
+pub(crate) fn history_tool_exec(
+    store: &crate::store::Store,
+    session_current: Option<&str>,
+    args: &serde_json::Value,
+) -> String {
+    let q = args["query"].as_str().unwrap_or("").trim().to_string();
+    let sess = args["session"].as_str().unwrap_or("").trim().to_string();
+    let around = args["around_id"].as_i64().unwrap_or(0);
+    let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
+    let window = args["window"].as_u64().unwrap_or(8).clamp(1, 30) as usize;
+    let all = args["all_sessions"].as_bool().unwrap_or(false);
+    let cut = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
+
+    // ② scroll：session + around_id
+    if !sess.is_empty() && around > 0 {
+        return match store.messages_around(&sess, around, window) {
+            Ok((rows, before, after)) => {
+                if rows.is_empty() {
+                    return format!("ERROR: 会话 {sess} 里没有 id={around} 附近的消息（id 可能越界或不属于该会话）");
+                }
+                let mut lines = vec![format!(
+                    "会话 {sess} 锚点 #{around} 的上下文（±{window}）：前面还有 {before} 条、后面还有 {after} 条"
+                )];
+                for (id, role, content, ts) in &rows {
+                    let mark = if *id == around { " ◀锚点" } else { "" };
+                    lines.push(format!("[id {id}] {role} ts={ts}{mark}: {}", cut(content, 180)));
+                }
+                lines.push("翻页：forward 用最后一条的 id 当 around_id；backward 用第一条的 id（边界那条会重复出现当路标）".to_string());
+                lines.join("\n")
+            }
+            Err(e) => format!("ERROR: {e}"),
+        };
+    }
+
+    // ③ read：session 单独（无 query）
+    if sess.is_empty() == false && q.is_empty() {
+        let n = args["limit"].as_u64().unwrap_or(20).clamp(1, 60) as usize;
+        return match store.session_recent(&sess, n) {
+            Ok((rows, total)) if rows.is_empty() => format!(
+                "会话 {sess} 没有消息（不带参数调 search_history 可浏览有记录的会话列表）"
+            ),
+            Ok((rows, total)) => {
+                let mut lines = vec![format!("会话 {sess}：共 {total} 条，显示最近 {} 条（id 升序）", rows.len())];
+                for (id, role, content, ts) in &rows {
+                    lines.push(format!("[id {id}] {role} ts={ts}: {}", cut(content, 200)));
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("ERROR: {e}"),
+        };
+    }
+
+    // ① discovery：query 全文搜（FTS5 优先，空结果/短词回退 LIKE）
+    if !q.is_empty() {
+        let scope: Option<String> = if !sess.is_empty() {
+            Some(sess.clone())
+        } else if all {
+            None
+        } else {
+            session_current.map(|s| s.to_string())
+        };
+        let ql = q.to_lowercase();
+        let snippet = |content: &str| -> String {
+            match content.to_lowercase().find(&ql) {
+                Some(pos) => {
+                    let cs: Vec<char> = content.chars().collect();
+                    let start = content[..pos].chars().count().saturating_sub(60);
+                    cs.into_iter().skip(start).take(180).collect()
+                }
+                None => cut(content, 160),
+            }
+        };
+        let mut used_fts = true;
+        let rows = match store.search_messages_fts(scope.as_deref(), &q, limit) {
+            Ok(r) if !r.is_empty() => r,
+            _ => {
+                used_fts = false;
+                match store.search_messages(scope.as_deref(), &q, limit) {
+                    Ok(r) => r,
+                    Err(e) => return format!("ERROR: {e}"),
+                }
+            }
+        };
+        if rows.is_empty() {
+            return format!(
+                "没有找到包含「{q}」的历史消息（可用 all_sessions=true 扩大范围；或空参数浏览会话列表）"
+            );
+        }
+        let scope_txt = match &scope {
+            Some(s) => format!("范围 {s}"),
+            None => "范围 全部会话".to_string(),
+        };
+        let mut lines = vec![format!(
+            "命中 {} 条（{}，{}）：",
+            rows.len(),
+            scope_txt,
+            if used_fts { "FTS5 相关度排序" } else { "子串匹配 新→旧" }
+        )];
+        for (s, id, role, content, ts) in &rows {
+            lines.push(format!("[{s}] [id {id}] {role} ts={ts}: {}", snippet(content)));
+        }
+        lines.push("看某条上下文：search_history(session=<会话>, around_id=<id>)；读该会话最近消息：search_history(session=<会话>)".to_string());
+        return lines.join("\n");
+    }
+
+    // ④ browse：什么都不给
+    match store.session_list() {
+        Ok(list) if list.is_empty() => "没有任何历史会话记录".to_string(),
+        Ok(list) => {
+            let mut lines = vec![format!("有记录的会话 {} 个（按最近活跃排序，显示前 15）：", list.len())];
+            for (s, n, ts) in list.iter().take(15) {
+                lines.push(format!("- {s}（{n} 条，最近 ts={ts}）"));
+            }
+            lines.push("读会话最近消息：search_history(session=<会话>)；搜关键词：search_history(query=<词>[, all_sessions=true])".to_string());
+            lines.join("\n")
+        }
+        Err(e) => format!("ERROR: {e}"),
+    }
 }
 
 /// 内置 skill_view 工具 schema
@@ -5605,4 +5682,37 @@ elif "ALLOWME" in cmd:
         assert_eq!(v2.len(), 2);
     }
 
+    #[test]
+    fn history_tool_four_shapes() {
+        let p = std::env::temp_dir().join(format!("lyzbot_histtool_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let st = crate::store::Store::open(&p).unwrap();
+        st.add_message("qq:c2c:u1", "user", "帮我查白尾鹿线粒体样本").unwrap();
+        st.add_message("qq:c2c:u1", "assistant", "白尾鹿样本已找到 HRR999").unwrap();
+        st.add_message("local", "user", "白尾鹿另一个会话的记录").unwrap();
+        // ① discovery：默认当前会话范围；all_sessions 全库
+        let out = history_tool_exec(&st, Some("qq:c2c:u1"), &serde_json::json!({"query": "白尾鹿"}));
+        assert!(out.contains("命中 2 条") && out.contains("范围 qq:c2c:u1"), "{out}");
+        assert!(out.contains("FTS5"), "{out}");
+        let out = history_tool_exec(&st, Some("qq:c2c:u1"), &serde_json::json!({"query": "白尾鹿", "all_sessions": true}));
+        assert!(out.contains("命中 3 条") && out.contains("全部会话"), "{out}");
+        // 短词回退 LIKE
+        let out = history_tool_exec(&st, Some("qq:c2c:u1"), &serde_json::json!({"query": "样本"}));
+        assert!(out.contains("子串匹配") && out.contains("HRR999"), "{out}");
+        // 无命中提示
+        let out = history_tool_exec(&st, Some("qq:c2c:u1"), &serde_json::json!({"query": "不存在的关键词zzz"}));
+        assert!(out.contains("没有找到"), "{out}");
+        // ② scroll：session + around_id
+        let all = st.all_messages("qq:c2c:u1").unwrap();
+        let anchor = all[0].0;
+        let out = history_tool_exec(&st, None, &serde_json::json!({"session": "qq:c2c:u1", "around_id": anchor, "window": 5}));
+        assert!(out.contains("◀锚点") && out.contains("HRR999"), "{out}");
+        // ③ read：session 单独
+        let out = history_tool_exec(&st, None, &serde_json::json!({"session": "local"}));
+        assert!(out.contains("共 1 条") && out.contains("另一个会话"), "{out}");
+        // ④ browse：空参数
+        let out = history_tool_exec(&st, None, &serde_json::json!({}));
+        assert!(out.contains("有记录的会话 2 个") && out.contains("qq:c2c:u1") && out.contains("local"), "{out}");
+        let _ = std::fs::remove_file(&p);
+    }
 }
