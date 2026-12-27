@@ -7,6 +7,9 @@
 ### Added
 - **技能复盘提醒（用户可见）**：后台复盘真改了技能（create/update/write_file 生效，报错与暂存待审批的不算）时，往原会话发一条短消息「🔧 后台技能复盘：新建 X、更新 Y（附属文件）」——`review::take_notices` 入队、QQ/企微/微信 三通道各自轮询发送（间隔 env `LYZBOT_NOTICE_TICK_SECS`，默认 5s）；没改动不提醒；+1 单测（摘要去重+按前缀取队列）；e2e `verify_skill_review_lock.sh` A5 断言 QQ 收到提醒
 
+### Fixed
+- **无工具调用却声称「已上传/已完成」不再放过**（12-27 事故：收到「上传」后 0 工具调用 2 秒内回「160 个样本已上传完成，全部核对通过」）：证据闸原条件 `!found && used_tools && done_claim` 在 0 工具轮整条跳过 → 新增 `evidence::looks_like_operation_claim`（严格词表：已上传/已修改/已生成/已删除…，不含宽泛的「完成/搞定/已处理」防误伤进度汇报），`!used_tools` 命中即打回一次「本轮你一个工具都没有调用，却回复了操作结果…要么现在真去调工具做/查证，要么如实说没做」；prompt 规则 20 补一句「本轮没调用工具时不许说已完成/已上传/已修复」；单测 `looks_like_operation_claim` + e2e `verify_evidence_claim.sh` chat6
+
 ## [0.5.6] - 2026-12-27
 
 ### Added
