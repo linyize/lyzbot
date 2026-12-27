@@ -1383,6 +1383,24 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                 });
             }
+            // 技能复盘提醒：后台复盘真改了技能 → 发一条短消息告诉用户（review::take_notices）
+            {
+                let c_n = client.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_NOTICE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(5u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for (sess, text) in crate::review::take_notices("qq:") {
+                            if let Some(t) = channel::qq::Target::parse(&sess) {
+                                if let Err(e) = c_n.send(&t, "", &text).await {
+                                    tracing::warn!(%sess, "技能复盘提醒发送失败: {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1808,6 +1826,24 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                 });
             }
+            // 技能复盘提醒：后台复盘真改了技能 → 发一条短消息告诉用户（review::take_notices）
+            {
+                let c_n = client.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_NOTICE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(5u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for (sess, text) in crate::review::take_notices("wecom:") {
+                            if let Some(t) = channel::wecom::Target::parse(&sess) {
+                                if let Err(e) = c_n.send_proactive(&t, &text).await {
+                                    tracing::warn!(%sess, "技能复盘提醒发送失败: {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -2221,6 +2257,24 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                     if let Err(e) = c_g.send_proactive(&t, &reply).await {
                                         tracing::warn!(%sess, "goal 续跑回复发送失败: {e}");
                                     }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            // 技能复盘提醒：后台复盘真改了技能 → 发一条短消息告诉用户（review::take_notices）
+            {
+                let c_n = client.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_NOTICE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(5u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        for (sess, text) in crate::review::take_notices("weixin:") {
+                            if let Some(t) = channel::weixin::Target::parse(&sess) {
+                                if let Err(e) = c_n.send_proactive(&t, &text).await {
+                                    tracing::warn!(%sess, "技能复盘提醒发送失败: {e}");
                                 }
                             }
                         }

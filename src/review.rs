@@ -213,6 +213,54 @@ fn ensure_defer_runner() {
     });
 }
 
+/// 复盘完成后的待发提醒（学 Hermes `_publish_review_summary` 的用户可见通知）：
+/// `(session, text)` 入队，通道侧定时轮询 `take_notices` 取走经 `send`/`send_proactive` 发出。
+static NOTICES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// 一次复盘里成功改动的技能摘要（纯函数便于单测）：去重保序，如
+/// `[("create","foo"),("write_file","bar")]` → `🔧 后台技能复盘：新建 foo、更新 bar（附属文件）`
+pub fn review_notice_text(changed: &[(String, String)]) -> String {
+    let mut seen: Vec<&(String, String)> = Vec::new();
+    for c in changed {
+        if !seen.contains(&c) {
+            seen.push(c);
+        }
+    }
+    let parts: Vec<String> = seen
+        .iter()
+        .map(|(op, name)| match op.as_str() {
+            "create" => format!("新建 {name}"),
+            "update" => format!("更新 {name}"),
+            "write_file" | "remove_file" => format!("更新 {name}（附属文件）"),
+            "delete" => format!("归档 {name}"),
+            other => format!("{other} {name}"),
+        })
+        .collect();
+    format!("🔧 后台技能复盘：{}", parts.join("、"))
+}
+
+/// 入队一条提醒（上限 16 条，超了丢最旧）
+pub fn push_notice(session: &str, text: String) {
+    if let Ok(mut g) = NOTICES.lock() {
+        g.push((session.to_string(), text));
+        if g.len() > 16 {
+            let n = g.len() - 16;
+            g.drain(0..n);
+        }
+    }
+}
+
+/// 取走属于某通道前缀（如 `"qq:"`）的待发提醒；其余前缀的留在队列里给各自通道
+pub fn take_notices(prefix: &str) -> Vec<(String, String)> {
+    if let Ok(mut g) = NOTICES.lock() {
+        let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|(s, _)| s.starts_with(prefix));
+        *g = rest;
+        mine
+    } else {
+        Vec::new()
+    }
+}
+
 /// 复盘本体：模型只能调 skill_manage，最多 4 次模型调用；输入 token 累计超过上限即止
 pub async fn run_skill_review(cfg: Config, session: String, snapshot: String) {
     let dir = cfg.skills_dir();
@@ -241,6 +289,7 @@ pub async fn run_skill_review(cfg: Config, session: String, snapshot: String) {
     let tools = vec![crate::agents::builtin_skill_manage_schema()];
     let mut msgs = vec![sys, usr];
     let mut calls = 0u32;
+    let mut changed: Vec<(String, String)> = Vec::new();
     let cap = token_cap(&cfg);
     let mut spent = 0usize;
     for _ in 0..4 {
@@ -283,6 +332,13 @@ pub async fn run_skill_review(cfg: Config, session: String, snapshot: String) {
                     name = args["name"].as_str().unwrap_or(""),
                     "skill review 操作: {out}"
                 );
+                // 记下真实生效的改动（报错 / 暂存待审批的不算）用于回合后的用户提醒
+                if !out.starts_with("ERROR") && !out.contains("已暂存待审批") {
+                    changed.push((
+                        args["op"].as_str().unwrap_or("").trim().to_string(),
+                        args["name"].as_str().unwrap_or("").trim().to_string(),
+                    ));
+                }
                 out
             } else {
                 "ERROR: 只允许 skill_manage 工具".to_string()
@@ -292,6 +348,11 @@ pub async fn run_skill_review(cfg: Config, session: String, snapshot: String) {
     }
     if calls > 0 {
         tracing::info!(%session, calls, "skill review 完成");
+    }
+    if !changed.is_empty() {
+        let text = review_notice_text(&changed);
+        tracing::info!(%session, "技能复盘提醒入队: {text}");
+        push_notice(&session, text);
     }
 }
 
@@ -342,6 +403,26 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["iters"], 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notice_text_and_queue_partition() {
+        // 摘要：去重保序 + 操作中文
+        let t = review_notice_text(&[
+            ("write_file".into(), "a".into()),
+            ("create".into(), "b".into()),
+            ("write_file".into(), "a".into()),
+        ]);
+        assert_eq!(t, "🔧 后台技能复盘：更新 a（附属文件）、新建 b");
+        // 入队 / 按通道前缀取走（别的通道的留在队列）
+        push_notice("qq:c2c:u1", "N1".into());
+        push_notice("wecom:x", "N2".into());
+        push_notice("qq:c2c:u2", "N3".into());
+        let qq = take_notices("qq:");
+        assert_eq!(qq.len(), 2, "{qq:?}");
+        assert!(qq.iter().all(|(s, _)| s.starts_with("qq:")));
+        assert_eq!(take_notices("wecom:"), vec![("wecom:x".to_string(), "N2".to_string())]);
+        assert!(take_notices("qq:").is_empty());
     }
 
     #[test]

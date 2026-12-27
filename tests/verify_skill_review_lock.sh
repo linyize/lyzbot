@@ -9,6 +9,7 @@ QGMOCK=$R/tests/mock_qq_gateway.py
 WSPATH=$(python3 -c "import websockets,os;print(os.path.dirname(os.path.dirname(websockets.__file__)))" 2>/dev/null)
 REALHOME=$HOME
 T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+export LYZBOT_NOTICE_TICK_SECS=1   # 复盘提醒轮询间隔（默认 5s），e2e 提速
 PIDS=""
 FAIL=0
 cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf $T; }
@@ -64,6 +65,13 @@ phase_start $T/ev1.json $T/sc1.json 1
 SK=$T/.lyzbot/skills/rev-demo.md
 for i in $(seq 1 100); do [ -s "$SK" ] && break; sleep 0.1; done
 if [ -s "$SK" ] && grep -q "正文 v1" "$SK"; then echo "✅ A1 复盘 fork 调 skill_manage create → skills/rev-demo.md 已创建（正文 v1）"; else echo "❌ A1 技能文件未创建: $SK"; FAIL=1; fi
+# A5: 复盘真改了技能 → 通道收到「技能复盘」短提醒（review::take_notices → client.send）
+for i in $(seq 1 100); do grep -q "技能复盘" $T/qqlog_1.jsonl 2>/dev/null && break; sleep 0.1; done
+if grep "技能复盘" $T/qqlog_1.jsonl 2>/dev/null | grep -q "新建 rev-demo"; then
+  echo "✅ A5 复盘改了技能 → QQ 通道收到提醒「🔧 后台技能复盘：新建 rev-demo」"
+else
+  echo "❌ A5 未见复盘提醒（qqlog 出站 $(wc -l < $T/qqlog_1.jsonl) 条）"; FAIL=1
+fi
 python3 - "$T/req_1.jsonl" <<'PY' || FAIL=1
 import json, sys
 reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
