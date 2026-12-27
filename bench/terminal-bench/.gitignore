@@ -4,3 +4,5 @@ tb2-smoke*/
 full-run.log
 full-retry.log
 __pycache__/
+polyglot-results/
+polyglot-ds/

@@ -3353,9 +3353,11 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。", &["delegate_task"]),
     ("terminal background 任务结束时系统会自动推送通知，无需反复轮询。", &["terminal"]),
     ("复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。", &["skill_manage"]),
-    ("本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。", &[]),
+    ("本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。若正文声称「已编译/编译通过/已验证/测试通过」之类，证据里必须引用本轮命令输出的原文片段（如「test result: ok. 12 passed」），只写 tool:terminal 不算数。", &[]),
     ("改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。", &["read_file"]),
     ("只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。", &[]),
+    ("题面/用户给的**字面量必须逐字照抄、照原样实现**：错误消息文本、异常类型名、函数/类签名、参数类型与入参形状、文件路径和名字。不许把错误消息改写成同义句，不许凭感觉假设入参形状（如测试传 list 就别写 .split()）；拿不准就按 stub 里既有的签名和题面原文写。", &[]),
+    ("写新类/新函数/新文件之前，先 ls 工作目录（或 find_files/search_files）看有没有已存在的同名定义或现成 stub：有就在原文件里改，绝不另建同名类/文件（duplicate class / redeclared 会直接编译失败）；动手前先读 stub 文件看清签名。", &["terminal", "find_files", "search_files"]),
     ("改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。", &["terminal"]),
     ("任务有明确验收标准（题目/用户指明了要产出的文件、格式、指标或测试）时：交卷前逐条复述验收标准，并实际验证——跑测试/校验脚本、或用命令读回产物核对；没通过就继续修，凭「应该对了」不算，未验证过就别声称完成。", &["terminal"]),
     ("git：用户未明确要求就不 commit、不 push；不 force push、不加 --no-verify、不改 git config；提交信息用中文一句话摘要写清改了什么。", &["terminal"]),
@@ -5352,11 +5354,13 @@ mod tests {
         // 规则 1（找/发文件）因 find_files/send_media 都不在而整条略去，编号重新连续
         assert!(!s.contains("用户要你找/发文件时"), "{s}");
         assert!(s.contains("1. 禁止声称"), "{s}");
-        // 保留的是 2/9/11/12/13/14/15/17/18/19/20 + 控制帧规则 + terminal 脚本规则 + 验收自检规则 共 14 条 → 重排为 1..14
-        assert!(s.contains("13. harness 注入的控制消息"), "规则号应连续重排到 13: {s}");
-        assert!(s.contains("14. 写脚本/多行代码"), "terminal 规则应排到 14: {s}");
-        assert!(!s.contains("15. "), "重排后不应有 15: {s}");
+        // 保留的是 2/9/11/12/13/14/15/16(新:逐字照抄)/17(新:防重复定义)/18/19/20/21/22/23/24/25 共 16 条 → 重排为 1..16
+        assert!(s.contains("15. harness 注入的控制消息"), "规则号应连续重排到 15: {s}");
+        assert!(s.contains("16. 写脚本/多行代码"), "terminal 规则应排到 16: {s}");
+        assert!(!s.contains("17. "), "重排后不应有 17: {s}");
         assert!(!s.contains("21. "), "缺规则后不应还有 21");
+        assert!(s.contains("字面量必须逐字照抄"), "字面量照抄规则必须在: {s}");
+        assert!(s.contains("绝不另建同名类/文件"), "防重复定义规则必须在: {s}");
         assert!(s.contains("交卷前逐条复述验收标准"), "验收自检规则必须在: {s}");
         // 控制帧规则里的 nonce 占位符被替换成当前进程 nonce
         assert!(s.contains(&format!("nonce={}>", crate::ctrlframe::nonce())), "{s}");
@@ -5367,9 +5371,11 @@ mod tests {
         let s2 = prompt_tool_and_rules_section(&all);
         assert!(s2.contains("send_media（"), "{s2}");
         assert!(s2.contains("有多个方案要用户选时"), "{s2}");
-        assert!(s2.contains("22. harness 注入的控制消息"), "{s2}");
-        assert!(s2.contains("21. 绝不编造输出"), "{s2}");
-        assert!(s2.contains("23. 写脚本/多行代码"), "{s2}");
+        assert!(s2.contains("24. harness 注入的控制消息"), "{s2}");
+        assert!(s2.contains("23. 绝不编造输出"), "{s2}");
+        assert!(s2.contains("25. 写脚本/多行代码"), "{s2}");
+        // 全量 25 条规则
+        assert_eq!(PROMPT_RULES.len(), 25, "规则总数（含两条新规则）");
         assert!(s2.contains("交卷前逐条复述验收标准"), "{s2}");
         assert_ne!(s, s2);
     }

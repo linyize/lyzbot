@@ -1,0 +1,66 @@
+schema_version: 1
+job_name: polyglot-java-fix
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/polyglot-results
+n_concurrent_trials: 4
+agent_setup_timeout_multiplier: 2.0
+agent_timeout_multiplier: 1.0
+verifier_timeout_multiplier: 2.0
+environment:
+  env:
+    HTTP_PROXY: http://172.17.0.1:10810
+    HTTPS_PROXY: http://172.17.0.1:10810
+    http_proxy: http://172.17.0.1:10810
+    https_proxy: http://172.17.0.1:10810
+    NO_PROXY: localhost,127.0.0.1,api.deepseek.com
+    no_proxy: localhost,127.0.0.1,api.deepseek.com
+tasks:
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_affine-cipher
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_all-your-base
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_alphametics
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_bank-account
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_book-store
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_bottle-song
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_bowling
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_change
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_circular-buffer
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_connect
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_custom-set
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_dominoes
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_food-chain
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_forth
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_go-counting
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_hangman
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_house
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_kindergarten-garden
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_ledger
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_mazy-mice
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_ocr-numbers
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_palindrome-products
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_phone-number
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_pig-latin
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_poker
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_pov
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_protein-translation
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_pythagorean-triplet
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_queen-attack
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_rational-numbers
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_react
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_resistor-color-trio
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_rest-api
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_satellite
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_series
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_sgf-parsing
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_simple-linked-list
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_state-of-tic-tac-toe
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_transpose
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_tree-building
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_twelve-days
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_two-bucket
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_variable-length-quantity
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_word-search
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_wordy
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_zebra-puzzle
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_zipper
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash

@@ -101,6 +101,23 @@ pub fn looks_like_operation_claim(text: &str) -> bool {
     WORDS.iter().any(|w| text.contains(w))
 }
 
+/// 正文是否声称「编译/测试/验证通过」类结果——这类宣称的证据必须引用本轮命令输出的原文片段，
+/// 只写 `tool:terminal` 不算（2026-12-28 aider-polyglot 复盘：94/97 失败题模型自称「已验证」）。
+pub fn claims_verification(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "已编译", "编译通过", "编译成功", "已验证", "验证通过", "测试通过", "测试全部通过",
+        "全部测试通过", "测试全过", "全部通过", "BUILD SUCCESSFUL", "tests passed", "all tests pass",
+    ];
+    let tl = text.to_lowercase();
+    WORDS.iter().any(|w| {
+        if w.chars().all(|c| c.is_ascii()) {
+            tl.contains(&w.to_lowercase())
+        } else {
+            text.contains(w)
+        }
+    })
+}
+
 fn clip(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
     if s.chars().count() > n { format!("{t}…") } else { t }
@@ -259,6 +276,7 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
         ..Default::default()
     };
     let mut n = 0usize;
+    let mut any_snippet = false;
     for raw in inner.lines() {
         let line = raw.trim().trim_start_matches(['-', '*', '•', '+']).trim();
         if line.is_empty() {
@@ -290,10 +308,20 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
             if r.is_empty() {
                 continue;
             }
-            if let Err(e) = validate_ref(r, ctx) {
-                out.ok = false;
-                out.errors
-                    .push(format!("第{n}行证据不成立（{}）：{e}", clip(need, 30)));
+            match validate_ref(r, ctx) {
+                Ok(()) => {
+                    // 片段型证据：output:/输出: 前缀，或带引号片段
+                    if r.starts_with("output:") || r.starts_with("output：") || r.starts_with("输出:") || r.starts_with("输出：")
+                        || quoted_fragment(r).is_some()
+                    {
+                        any_snippet = true;
+                    }
+                }
+                Err(e) => {
+                    out.ok = false;
+                    out.errors
+                        .push(format!("第{n}行证据不成立（{}）：{e}", clip(need, 30)));
+                }
             }
         }
     }
@@ -301,6 +329,13 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
     if n == 0 {
         out.ok = false;
         out.errors.push("证据块是空的（至少要一行「需求：… | 证据：…」）".to_string());
+    }
+    if out.ok && claims_verification(&out.stripped) && !any_snippet {
+        out.ok = false;
+        out.errors.push(
+            "正文声称编译/测试/验证通过，但证据块里只有工具名/文件，没有引用本轮命令输出的原文片段——只写 tool:xxx 不算数，把能证明通过的那行输出（如「test result: ok」）原样引用进证据"
+                .to_string(),
+        );
     }
     out
 }
@@ -393,6 +428,27 @@ mod tests {
         let t5 = "完成<evidence>\n- 需求：x | 证据：file:/no/such/file（其实存在）\n</evidence>";
         assert!(!check(t5, &c).ok);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_claim_needs_snippet() {
+        let (ok, results) = ctx_ok();
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        // 声称「测试通过」却只写 tool:terminal → 不通过
+        let t1 = "实现好了，测试通过。<evidence>\n- 需求：实现 | 证据：tool:terminal\n</evidence>";
+        let o = check(t1, &c);
+        assert!(o.found && !o.ok && o.errors.iter().any(|e| e.contains("原文片段")), "errors={:?}", o.errors);
+        // 同一宣称 + 引用了本轮输出片段 → 通过
+        let t2 = "实现好了，测试通过。<evidence>\n- 需求：实现 | 证据：tool:terminal；\"total 42\"\n</evidence>";
+        assert!(check(t2, &c).ok);
+        // 没有验证类宣称时，tool: 证据照旧通过
+        let t3 = "写好了。<evidence>\n- 需求：写文件 | 证据：tool:write_text_file\n</evidence>";
+        assert!(check(t3, &c).ok);
+        // claims_verification 词表
+        assert!(claims_verification("已编译并验证了示例"));
+        assert!(claims_verification("all tests pass"));
+        assert!(claims_verification("BUILD SUCCESSFUL"));
+        assert!(!claims_verification("实现思路说明"));
     }
 
     #[test]

@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **aider-polyglot 复盘驱动的三项加固**（2026-12-28，225 题只有 60.9%；88 个失败里 33 个是字面量/重复定义/宣称验证类）：① 新增 prompt 规则「题面字面量逐字照抄」（错误消息文本/异常类型/函数签名/参数与入参形状不得改写或假设，按 stub 与原文写）；② 新增规则「写新类/函数/文件前先 ls+find_files/search_files 看有无同名定义或 stub，有就在原文件改，绝不另建同名类/文件（duplicate class/redeclared）」；③ **证据校验加严**：最终答复若声称「已编译/编译通过/已验证/测试通过/BUILD SUCCESSFUL/tests passed…」（`evidence::claims_verification`）而证据块里只有 `tool:xxx`/`file:`、没有引用本轮命令输出的原文片段（`output:`/`"…"`/「…」），判不通过打回重写；规则 11 同步补一句说明；PROMPT_RULES 23→25 条（单测 prompt_section_gates_rules_on_present_tools 期望同步）；+1 单测 evidence::verification_claim_needs_snippet；单测 200→201
+
 ## [0.5.7] - 2026-12-27
 
 ### Added
