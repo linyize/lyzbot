@@ -8,6 +8,7 @@
 - **技能后台复盘（学 Hermes background review）**：`src/review.rs` —— 通道会话回合结束后按工具迭代节流（`skill_review` 默认开、`skill_review_iters` 默认 10，状态 `<data_dir>/skill_review.json`），fork 一个只开放 `skill_manage` 的独立小循环（最多 4 次模型调用、同模型），由模型自行创建/更新技能（优先 update 打补丁、禁 delete、最多改 2 个，没有就 NONE）；`skill_manage` 执行体抽成 `agents::skill_manage_exec` 主循环与复盘共用；+1 单测（节流）+1 离线 e2e（mock：review fork 调 skill_manage update 真把技能改了）
 - **技能内容锁 `lyzbot curator lock/unlock <名>`（学 Hermes curator lock）**：`skills::set_locked/is_locked`（.usage.json `locked` 字段）——锁定后 agent 的 skill_manage update/delete/write_file/remove_file 一律拒绝，curator 自动巡检也豁免（与 pinned 同级），仍可读/自动加载；`curator status` 显示 🔒；+2 单测（锁拒绝/解锁复用、locked 不被自动归档）
 - **重放快照替代纯文本摘要**：`review::review_snapshot`（含 assistant 工具调用名+参数 300 字、工具结果 600 字、总长 14k 封顶），extractMemories 改用它（原 `memory_transcript_excerpt` 已删）；+1 单测
+- **端到端验收脚本 `tests/verify_skill_review_lock.sh`**（mock QQ 网关 + mock OpenAI）：A 段走真实通道回合→复盘 fork 创建技能（断言快照/工具集/工具结果回灌/技能落盘）；B 段 curator lock 后模型 update 被拒（「已锁定」回灌、文件未改）→ unlock 恢复；9 项断言全绿
 
 ## [0.5.5] - 2026-12-26
 
