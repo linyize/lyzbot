@@ -53,3 +53,35 @@ print("✅ allow：自动放行并执行" if ok3 else f"❌ allow 异常: {tools
 ok4 = "PLAIN_OK" in tools[3] and "ERROR" not in tools[3]
 print("✅ 不表态：照旧执行" if ok4 else f"❌ plain 异常: {tools[3][:200]}")
 PY
+
+# ---- C: approvals_mode = "smart" → 被 strictInlineEval 标记的 python -c 先交 guardian 复核（execute 前二次校验同样经 guardian），APPROVE 放行 ----
+kill $MP 2>/dev/null
+cat > $T/scenC.json <<'EOF'
+[
+  {"tool":"terminal","arguments":{"command":"python3 -c \"print('guardian_ok')\""},"id":"g1"},
+  {"text":"APPROVE"},
+  {"text":"APPROVE"},
+  {"text":"done"}
+]
+EOF
+python3 $R/tests/mock_openai_full.py $T/scenC.json $T/reqC.jsonl $T/portC >/dev/null 2>&1 &
+MP=$!
+for i in $(seq 1 50); do [ -s $T/portC ] && break; sleep 0.1; done
+PC=$(cat $T/portC)
+printf 'approvals_mode = "smart"\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$PC" > $T/.lyzbot/config.toml
+$B chat "复核测试" >/dev/null 2>&1
+python3 - "$T/reqC.jsonl" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ok = True
+g = json.dumps(recs[1], ensure_ascii=False) if len(recs) > 1 else ""
+c1 = "UNTRUSTED INPUT" in g and "<command>" in g
+print("✅ smart 复核：被标记的 python -c 先交给 guardian（带 <command> 块）" if c1 else f"❌ 未见 guardian 请求: {g[:200]}")
+ok &= c1
+last = recs[-1]
+tools = [str(m.get("content")) for m in last["messages"] if m.get("role") == "tool"]
+c2 = any("guardian_ok" in t and "ERROR" not in t and "未确认" not in t for t in tools)
+print("✅ guardian APPROVE → python -c 自动放行并执行" if c2 else f"❌ 未放行: {tools}")
+ok &= c2
+raise SystemExit(0 if ok else 1)
+PY

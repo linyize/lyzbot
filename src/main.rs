@@ -4100,6 +4100,7 @@ mod tests {
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
+            approvals_mode: None,
             retain_tool_outputs: None,
             idle_tool_clear_minutes: None,
             away_summary_hours: None,
@@ -4169,6 +4170,63 @@ mod tests {
         assert!(last.contains("补充指令XYZ"), "中途补充未注入后续上下文");
         assert!(last.contains("用户中途补充"), "缺少中途补充标注");
         drop(reqs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn smart_guardian_maps_verdicts() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_guardian_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let mock = start_mock_sse(vec![
+            serde_json::json!({"text": "APPROVE"}),
+            serde_json::json!({"text": "DENY"}),
+            serde_json::json!({"text": "ESCLATE hmm"}),
+        ])
+        .await;
+        let cfg = test_cfg(&dir, mock.port);
+        let mut smart = (*cfg).clone();
+        smart.approvals_mode = Some("smart".into());
+        let ask = || {
+            Some(crate::agents::SmartDecision::Ask(
+                "strictInlineEval：内联代码（python -c）需要单独确认".into(),
+            ))
+        };
+        let args = r#"{"command":"python3 -c \"print(1)\""}"#;
+        // APPROVE → Allow
+        match crate::agents::apply_guardian(&smart, "terminal", args, ask()).await {
+            Some(crate::agents::SmartDecision::Allow(r)) => assert!(r.contains("智能复核"), "{r}"),
+            _ => panic!("APPROVE 应放行"),
+        }
+        // DENY → Deny
+        assert!(matches!(
+            crate::agents::apply_guardian(&smart, "terminal", args, ask()).await,
+            Some(crate::agents::SmartDecision::Deny(_))
+        ));
+        // 答非所问 → 保持 Ask
+        assert!(matches!(
+            crate::agents::apply_guardian(&smart, "terminal", args, ask()).await,
+            Some(crate::agents::SmartDecision::Ask(_))
+        ));
+        // 复核请求里带 <command> 块 + 不可信输入警示
+        {
+            let reqs = mock.reqs.lock().unwrap();
+            let body = serde_json::to_string(&reqs[0]).unwrap();
+            assert!(body.contains("<command>") && body.contains("UNTRUSTED INPUT"), "复核提示缺防护");
+            assert!(body.contains("python -c"), "应带命令原文");
+        }
+        // strict（未配置）→ 不调模型，Ask 原样返回
+        let n_before = mock.reqs.lock().unwrap().len();
+        assert!(matches!(
+            crate::agents::apply_guardian(&cfg, "terminal", args, ask()).await,
+            Some(crate::agents::SmartDecision::Ask(_))
+        ));
+        assert_eq!(mock.reqs.lock().unwrap().len(), n_before, "strict 模式不应调模型");
+        // Allow 原样穿过（不需要复核）
+        assert!(matches!(
+            crate::agents::apply_guardian(&smart, "terminal", args, Some(crate::agents::SmartDecision::Allow("x".into()))).await,
+            Some(crate::agents::SmartDecision::Allow(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

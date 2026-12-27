@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **审批智能复核（学 Hermes `approvals.mode: smart`）**：新配置 `approvals_mode = "smart"`（缺省/strict=原行为）。被规则/钩子标记为 ask 的命令（strictInlineEval 的 `python -c`、execpolicy prompt、hooks ask）不再直接弹人，先交一个辅助 LLM guardian（`agents::guardian_verdict`，20s 超时，提示词同 Hermes：命令包在 `<command>` 块里+不可信输入警示，APPROVE/DENY/ESCALATE 一词裁决）——APPROVE 自动放行、DENY 拒绝、ESCALATE/失败/超时仍走人工确认；`policy_recheck` 二次校验同走 guardian；`smart_approve_async` 接主循环两处 + 子代理；+1 单测（smart_guardian_maps_verdicts：APPROVE/DENY/答非所问/strict 不调模型/Allow 直通）+ e2e `verify_smart_approval.sh` C 段（guardian APPROVE → `python3 -c` 自动放行）；三份生产 config 已开 `approvals_mode = "smart"`
 - **后台任务结束通知改成 agent 回合汇报**：`watch_bg_job_{qq,wecom,weixin}` 检测到任务结束（systemd unit 退出 / rc 文件出现）后不再只推原始模板，而是调 `bg_followup()` 起一个 agent 回合（拿会话锁、最多等 90s）向用户汇报：成功→一句话结论；失败→查日志说原因+下一步（12-27 apgp1-upload 秒退 exit 2 只收到「🔔 后台任务完成」没解释）；拿不到锁/出错退回模板 `bg_notice_text`（标题按 `bg_looks_ok` 分「🔔 后台任务完成」/「❌ 后台任务失败」）；`respawn_bg_watchers_*` 也带 cfg/exec；+2 单测（标题/状态判定 + mock SSE 验证 bg_followup 真的起了回合且提示含失败语义）
 - **技能复盘提醒（用户可见）**：后台复盘真改了技能（create/update/write_file 生效，报错与暂存待审批的不算）时，往原会话发一条短消息「🔧 后台技能复盘：新建 X、更新 Y（附属文件）」——`review::take_notices` 入队、QQ/企微/微信 三通道各自轮询发送（间隔 env `LYZBOT_NOTICE_TICK_SECS`，默认 5s）；没改动不提醒；+1 单测（摘要去重+按前缀取队列）；e2e `verify_skill_review_lock.sh` A5 断言 QQ 收到提醒
 

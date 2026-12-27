@@ -65,6 +65,10 @@ pub struct Config {
     /// 沙箱语义档（学 Codex SandboxPolicy）：read-only / workspace-write（默认）/ danger-full-access
     #[serde(default)]
     pub sandbox: Option<String>,
+    /// 审批模式："smart" = 被规则/钩子标记的命令先交给辅助 LLM 复核（APPROVE 放行 / DENY 拒绝 /
+    /// ESCALATE 或调用失败仍问用户，学 Hermes approvals.mode=smart）；缺省 / "strict" = 当前行为（命中即问人）
+    #[serde(default)]
+    pub approvals_mode: Option<String>,
     /// 长任务上下文保护：较早的工具输出压缩时保留最近多少个原文（默认 3）
     #[serde(default)]
     pub retain_tool_outputs: Option<usize>,

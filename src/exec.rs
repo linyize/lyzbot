@@ -683,6 +683,7 @@ mod tests {
             curator: None,
             mcp_servers: vec![],
             sandbox: None,
+            approvals_mode: None,
             retain_tool_outputs: None,
             idle_tool_clear_minutes: None,
             away_summary_hours: None,
