@@ -137,21 +137,29 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn quoted_fragment(s: &str) -> Option<&str> {
-    // 「…」
-    if let Some(a) = s.find('「') {
-        if let Some(b) = s[a..].find('」') {
-            return Some(&s[a + '「'.len_utf8()..a + b]);
+    // 「…」 『…』
+    for (open, close) in [('「', '」'), ('『', '』')] {
+        if let Some(a) = s.find(open) {
+            if let Some(b) = s[a..].find(close) {
+                return Some(&s[a + open.len_utf8()..a + b]);
+            }
         }
     }
-    // "…"
-    let c: Vec<usize> = s.match_indices('"').map(|(i, _)| i).collect();
-    if c.len() >= 2 && c[1] > c[0] + 1 {
-        return Some(&s[c[0] + 1..c[1]]);
-    }
-    // `…`
-    let c: Vec<usize> = s.match_indices('`').map(|(i, _)| i).collect();
-    if c.len() >= 2 && c[1] > c[0] + 1 {
-        return Some(&s[c[0] + 1..c[1]]);
+    // 成对引号："…" “…” ‘…’ `…`（弱模型爱用全角弯引号，2026-12-28 pv13：证据块写 “ok \tpaasio\t1.008s” 被判无法识别）
+    for (open, close) in [('"', '"'), ('\u{201C}', '\u{201D}'), ('\u{2018}', '\u{2019}'), ('`', '`')] {
+        if open == close {
+            let c: Vec<usize> = s.match_indices(open).map(|(i, _)| i).collect();
+            if c.len() >= 2 && c[1] > c[0] + open.len_utf8() {
+                return Some(&s[c[0] + open.len_utf8()..c[1]]);
+            }
+        } else if let Some(a) = s.find(open) {
+            let rest = &s[a + open.len_utf8()..];
+            if let Some(b) = rest.find(close) {
+                if b > 0 {
+                    return Some(&rest[..b]);
+                }
+            }
+        }
     }
     None
 }
@@ -186,13 +194,16 @@ fn ref_head_candidates(r: &str) -> Vec<&str> {
 }
 
 /// 校验一个证据引用（严格解析 + 尾部说明容错；容错失败时仍报原文的错误）
-fn validate_ref(r: &str, ctx: &Context) -> Result<(), String> {
+/// 返回 Ok(is_snippet)：is_snippet=true 表示引用的是本轮工具输出里的原文片段
+fn validate_ref(r: &str, ctx: &Context) -> Result<bool, String> {
     match validate_ref_strict(r, ctx) {
-        Ok(()) => Ok(()),
+        Ok(s) => Ok(s),
         Err(e) => {
+            // 尾部说明容错只允许 file:/tool:/带引号片段这种「结构化引用」被截断后成立，
+            // 不允许裸原文兜底（否则「total 99 files」截成「total」也能命中输出）
             for h in ref_head_candidates(r) {
-                if validate_ref_strict(h, ctx).is_ok() {
-                    return Ok(());
+                if let Ok(s) = validate_ref_inner(h, ctx, false) {
+                    return Ok(s);
                 }
             }
             Err(e)
@@ -200,8 +211,12 @@ fn validate_ref(r: &str, ctx: &Context) -> Result<(), String> {
     }
 }
 
-/// 严格校验一个证据引用（不做尾部说明容错）
-fn validate_ref_strict(r: &str, ctx: &Context) -> Result<(), String> {
+/// 严格校验一个证据引用（不做尾部说明容错）；Ok(is_snippet)
+fn validate_ref_strict(r: &str, ctx: &Context) -> Result<bool, String> {
+    validate_ref_inner(r, ctx, true)
+}
+
+fn validate_ref_inner(r: &str, ctx: &Context, allow_bare: bool) -> Result<bool, String> {
     let r = r.trim().trim_matches('`').trim();
     if r.is_empty() {
         return Err("空证据".to_string());
@@ -219,7 +234,7 @@ fn validate_ref_strict(r: &str, ctx: &Context) -> Result<(), String> {
             return Err("file: 后面没给路径".to_string());
         }
         if Path::new(p).exists() {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!("文件不存在: {p}"));
     }
@@ -230,7 +245,7 @@ fn validate_ref_strict(r: &str, ctx: &Context) -> Result<(), String> {
             return Err("tool: 后面没给工具名".to_string());
         }
         if ctx.tools_ok.iter().any(|t| t.to_lowercase() == name) {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!("本轮没有成功调用过工具 {name}"));
     }
@@ -243,16 +258,21 @@ fn validate_ref_strict(r: &str, ctx: &Context) -> Result<(), String> {
     {
         let snip = s.trim().trim_matches('`').trim_matches('"');
         if snippet_in_results(snip, ctx.tool_results) {
-            return Ok(());
+            return Ok(true);
         }
         return Err(format!("片段不在本轮任何工具输出里: {}", clip(snip, 40)));
     }
     // "片段" / 「片段」 / `片段`
     if let Some(snip) = quoted_fragment(r) {
         if snippet_in_results(snip, ctx.tool_results) {
-            return Ok(());
+            return Ok(true);
         }
         return Err(format!("片段不在本轮任何工具输出里: {}", clip(snip, 40)));
+    }
+    // 兜底：模型直接把本轮输出的原文贴进证据（既没加引号也没写 output: 前缀）——只要原文确实在
+    // 本轮工具输出里就认，按片段型证据计（2026-12-28 pv13：证据写裸的 ok  \tpaasio\t1.008s）
+    if allow_bare && snippet_in_results(r, ctx.tool_results) {
+        return Ok(true);
     }
     Err(format!(
         "证据格式无法识别: {}（只支持 file:路径 / tool:工具名 / \"输出片段\"）",
@@ -309,11 +329,8 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
                 continue;
             }
             match validate_ref(r, ctx) {
-                Ok(()) => {
-                    // 片段型证据：output:/输出: 前缀，或带引号片段
-                    if r.starts_with("output:") || r.starts_with("output：") || r.starts_with("输出:") || r.starts_with("输出：")
-                        || quoted_fragment(r).is_some()
-                    {
+                Ok(is_snippet) => {
+                    if is_snippet {
                         any_snippet = true;
                     }
                 }
@@ -396,6 +413,30 @@ mod tests {
         // 越界：无法识别的证据形
         let t7 = "好了<evidence>\n- 需求：x | 证据：我觉得没问题\n</evidence>";
         assert!(!check(t7, &c).ok);
+    }
+
+    #[test]
+    fn curly_quotes_and_bare_snippet_accepted() {
+        let (ok, results) = ctx_ok();
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        // 全角弯引号（2026-12-28 pv13 误伤原文）
+        let t1 = "测试通过。<evidence>\n- 需求：验证编译与测试通过 | 证据：“total 42 files”\n</evidence>";
+        let o = check(t1, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 带 tab 的原文片段（pv13 真实文本）经空白规整后匹配
+        let ok2 = ok.clone();
+        let res2 = vec!["ok  \tpaasio\t1.008s\n".to_string()];
+        let c2 = Context { tool_results: &res2, tools_ok: &ok2 };
+        let t1b = "测试通过。<evidence>\n- 需求：验证编译与测试通过 | 证据：“ok  \tpaasio\t1.008s”\n</evidence>";
+        let o = check(t1b, &c2);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 裸原文（没引号没前缀）也在输出里 → 认
+        let t2 = "测试通过。<evidence>\n- 需求：验证编译与测试通过 | 证据：total 42 files\n</evidence>";
+        let o = check(t2, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 裸原文不在输出里 → 仍不通过
+        let t3 = "好了<evidence>\n- 需求：x | 证据：total 99 files\n</evidence>";
+        assert!(!check(t3, &c).ok);
     }
 
     #[test]
