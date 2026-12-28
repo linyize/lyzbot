@@ -132,6 +132,32 @@ fn strip_key<'a>(part: &'a str, keys: &[&str]) -> &'a str {
     part
 }
 
+/// 按 `;`/`；` 切多条证据，但跳过引号/括号内部的分号
+/// （2026-12-28 pv13：证据 `本轮命令输出「test result: ok. 9 passed; 0 ignored」` 被拆成两半）
+fn split_refs(ev: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_ascii_quote = false;
+    for ch in ev.chars() {
+        match ch {
+            '「' | '『' | '\u{201C}' | '\u{2018}' | '(' | '（' => depth += 1,
+            '」' | '』' | '\u{201D}' | '\u{2019}' | ')' | '）' => depth = (depth - 1).max(0),
+            '"' | '`' => in_ascii_quote = !in_ascii_quote,
+            ';' | '；' if depth == 0 && !in_ascii_quote => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -164,15 +190,21 @@ fn quoted_fragment(s: &str) -> Option<&str> {
     None
 }
 
+/// 宽松归一：空白规整后，再把分号/逗号/顿号也当空白（模型引用输出时爱把换行写成「; 」）
+fn loose_ws(s: &str) -> String {
+    collapse_ws(&s.replace([';', '；', ',', '，', '、'], " "))
+}
+
 fn snippet_in_results(snippet: &str, results: &[String]) -> bool {
     let snip = snippet.trim();
     if snip.chars().count() < 2 {
         return false;
     }
     let snip_ws = collapse_ws(snip);
-    results
-        .iter()
-        .any(|r| r.contains(snip) || collapse_ws(r).contains(&snip_ws))
+    let snip_loose = loose_ws(snip);
+    results.iter().any(|r| {
+        r.contains(snip) || collapse_ws(r).contains(&snip_ws) || loose_ws(r).contains(&snip_loose)
+    })
 }
 
 /// 容错候选：弱模型常在证据值后附解释文字，例如
@@ -358,7 +390,8 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
             out.errors.push(format!("第{n}行缺证据（需求：{}）", clip(need, 40)));
             continue;
         }
-        for r in ev.split([';', '；']) {
+        // 按分号拆成多条证据；但引号内的分号是片段的一部分，不拆
+        for r in split_refs(&ev) {
             let r = r.trim();
             if r.is_empty() {
                 continue;
@@ -490,6 +523,25 @@ mod tests {
         // 尾巴也不在输出里 → 仍不通过
         let t3 = "好了<evidence>\n- 需求：x | 证据：本轮 cargo run 输出 zzzqqq（说明）\n</evidence>";
         assert!(!check(t3, &c).ok);
+    }
+
+    #[test]
+    fn semicolon_inside_quote_kept_whole() {
+        let ok = HashSet::from(["terminal".to_string()]);
+        // 模型把输出里的换行写成「; 」
+        let results = vec!["test result: ok. 9 passed\n0 ignored\n".to_string()];
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        let t1 = "测试通过。<evidence>\n- 需求：验证 | 证据：本轮命令输出「test result: ok. 9 passed; 0 ignored」\n</evidence>";
+        let o = check(t1, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 真正的多条证据（分号分隔）照旧逐条校验
+        let (ok2, res2) = ctx_ok();
+        let c2 = Context { tool_results: &res2, tools_ok: &ok2 };
+        let t2 = "完成<evidence>\n- 需求：两项 | 证据：tool:terminal; \"total 42\"\n</evidence>";
+        assert!(check(t2, &c2).ok);
+        // 分号后是垃圾 → 仍不通过
+        let t3 = "完成<evidence>\n- 需求：两项 | 证据：tool:terminal; 我觉得没问题\n</evidence>";
+        assert!(!check(t3, &c2).ok);
     }
 
     #[test]
