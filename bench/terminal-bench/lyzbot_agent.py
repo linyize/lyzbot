@@ -46,6 +46,41 @@ TOOLS = [
     "execute_code",
 ]
 
+# pre_verify 钩子（学 Hermes pre_verify）：configure 时快照工作区原始源码 + 装 hooks/pre_verify 脚本
+# （10 声明保留检查 / 20 构建检查）；模型要收尾时触发，输出非空即打回继续（lyzbot 侧重试上限 3 次）。
+# 脚本实体放在 lyzbot_hooks/ 目录（纯 .py 文件，configure 时 base64 上传进容器）。
+HOOKS_LOCAL_DIR = Path(__file__).resolve().parent / "lyzbot_hooks"
+HOOK_FILES = ("10_stub_contract.py", "20_build_check.py")
+
+
+def _pre_verify_setup_command() -> str:
+    """生成在容器内跑的命令：快照工作区 + 写 hooks/pre_verify/*.py（base64 传，避开引号转义）。"""
+    import base64
+    import json as _json
+
+    blob = {
+        "snapshot": (HOOKS_LOCAL_DIR / "snapshot.py").read_text(encoding="utf-8"),
+        "hooks": {
+            n: (HOOKS_LOCAL_DIR / n).read_text(encoding="utf-8") for n in HOOK_FILES
+        },
+    }
+    payload = base64.b64encode(_json.dumps(blob).encode()).decode()
+    runner = (
+        "import base64, json, os, subprocess, sys\n"
+        f"d = json.loads(base64.b64decode({payload!r}))\n"
+        "open('/tmp/_lyzbot_snapshot.py', 'w').write(d['snapshot'])\n"
+        "subprocess.run([sys.executable, '/tmp/_lyzbot_snapshot.py'], cwd=os.getcwd())\n"
+        "hd = os.path.join(os.path.expanduser('~'), '.lyzbot', 'hooks', 'pre_verify')\n"
+        "os.makedirs(hd, exist_ok=True)\n"
+        "for n, src in d['hooks'].items():\n"
+        "    fp = os.path.join(hd, n)\n"
+        "    open(fp, 'w', encoding='utf-8').write(src)\n"
+        "    os.chmod(fp, 0o755)\n"
+        "print('pre_verify hooks installed:', sorted(d['hooks']))\n"
+    )
+    return runner
+
+
 
 class LyzbotAgent(BaseInstalledAgent):
     """Install lyzbot inside the task container and run one `lyzbot chat` turn."""
@@ -201,6 +236,13 @@ class LyzbotAgent(BaseInstalledAgent):
             content=state,
             remote_path=f"{data_dir}/terminal_state.json",
             filename="terminal_state.json",
+        )
+
+        # 4) pre_verify 钩子（学 Hermes pre_verify）：快照工作区原始源码 + 装 hooks/pre_verify 脚本
+        await self.exec_as_agent(
+            environment,
+            command="python3 - <<'PY'\n" + _pre_verify_setup_command() + "PY\n",
+            cwd=cwd,
         )
 
     @override

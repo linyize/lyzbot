@@ -550,6 +550,10 @@ impl<'a> Agent<'a> {
         let mut tools_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut evidence_retries: u32 = 0;
         let max_ev_retries: u32 = if weak { 1 } else { 2 };
+        // 收尾前校验门（hooks/pre_verify，学 Hermes pre_verify）：本轮改过的文件 + 打回计数
+        let mut verify_changed: Vec<String> = Vec::new();
+        let mut verify_nudges: u32 = 0;
+        let max_verify_nudges: u32 = self.cfg.max_verify_nudges.unwrap_or(3);
         // 本轮 skill_view 加载过的技能（完成声明证据校验时取它们的 Verification 段）
         let mut used_skills: Vec<String> = Vec::new();
         // 上下文预算自适应（ctxplan.rs）：本轮压缩事件计数 / 是否已上调 / 是否已做超限压缩重试
@@ -715,6 +719,46 @@ impl<'a> Agent<'a> {
                         text
                     }
                 };
+                // 收尾前校验门（学 Hermes pre_verify）：本轮改过文件才触发、一轮内最多打回 max_verify_nudges 次；
+                // hooks/pre_verify/* 的 stdout 非空 = 打回继续（原样文本，或 JSON {"action":"continue","message":…}
+                // / {"decision":"block","reason":…}）；合法 JSON 但非继续指令 = 放行。无钩子脚本时零开销。
+                let text = if verify_nudges < max_verify_nudges && !verify_changed.is_empty() {
+                    let payload = serde_json::json!({
+                        "session": session,
+                        "attempt": verify_nudges,
+                        "changed_paths": verify_changed,
+                        "final_response": text,
+                    })
+                    .to_string();
+                    let attempt_s = verify_nudges.to_string();
+                    let hooks = run_hooks_ctx_secs(
+                        "pre_verify",
+                        Some(&payload),
+                        &[("SESSION", session), ("ATTEMPT", &attempt_s)],
+                        120,
+                    );
+                    let msg: String = hooks
+                        .iter()
+                        .find_map(|(_, out)| pre_verify_message(out))
+                        .unwrap_or_default();
+                    if msg.trim().is_empty() {
+                        text
+                    } else {
+                        verify_nudges += 1;
+                        tracing::info!(%session, attempt = verify_nudges, "pre_verify 钩子打回继续");
+                        msgs.push(Message::assistant_raw(&reply.message));
+                        msgs.push(Message::text(
+                            "user",
+                            &ctrl_note(&format!(
+                                "（系统提示：收尾前校验未通过——{}。请按上面要求修正后重新给出最终答复。）",
+                                msg.trim()
+                            )),
+                        ));
+                        continue;
+                    }
+                } else {
+                    text
+                };
                 final_text = text;
                 // 收尾瞬间有后台子代理刚完成：不结束，注入结果继续一轮
                 let fin = crate::subagents::take_finished(session);
@@ -817,13 +861,19 @@ impl<'a> Agent<'a> {
                         tc_finish(self.store, row, ok, dur, &o);
                         crate::audit::tool_call(&sess, &name, &args, ok, dur, "none");
                         let out = cap_tool_output(&sess, apply_after_tool_hook(&name, humanize_tool_error(&name, o)));
-                        (id, name, ok, out)
+                        let changed = if ok { changed_paths_of_call(&name, &args) } else { Vec::new() };
+                        (id, name, ok, out, changed)
                     }
                 });
                 let results = futures_util::future::join_all(futs).await;
-                for (id, name, ok, out) in results {
+                for (id, name, ok, out, changed) in results {
                     if ok {
                         tools_ok.insert(name);
+                        for c in changed {
+                            if !verify_changed.contains(&c) {
+                                verify_changed.push(c);
+                            }
+                        }
                     }
                     msgs.push(Message::tool_result(&id, out));
                 }
@@ -851,6 +901,12 @@ impl<'a> Agent<'a> {
                         match crate::apply_patch::apply(patch, &cwd) {
                             Ok(summary) => {
                                 tracing::info!("apply_patch 成功");
+                                tools_ok.insert("apply_patch".to_string());
+                                for c in changed_paths_of_call("apply_patch", &tc.arguments) {
+                                    if !verify_changed.contains(&c) {
+                                        verify_changed.push(c);
+                                    }
+                                }
                                 summary
                             }
                             Err(e) => format!("ERROR: {e}"),
@@ -1497,6 +1553,11 @@ impl<'a> Agent<'a> {
                                             // 重放成功 → 该调用不再是「未知」
                                             unknown_outcome.remove(&replay_key);
                                             tools_ok.insert(name.clone());
+                                            for c in changed_paths_of_call(&name, &call_args_s) {
+                                                if !verify_changed.contains(&c) {
+                                                    verify_changed.push(c);
+                                                }
+                                            }
                                             call_ok = true;
                                             cap_tool_output(session, apply_after_tool_hook(&name, s))
                                         }
@@ -1964,6 +2025,11 @@ impl<'a> Agent<'a> {
                         // 重放成功 → 该调用不再是「未知」
                         unknown_outcome.remove(&replay_key);
                         tools_ok.insert(tc.name.clone());
+                        for c in changed_paths_of_call(&tc.name, &tc.arguments) {
+                            if !verify_changed.contains(&c) {
+                                verify_changed.push(c);
+                            }
+                        }
                         call_ok = true;
                         s
                     }
@@ -3290,6 +3356,59 @@ fn validate_json_schema(
     errs
 }
 
+/// 从一次成功的写工具调用参数里提取被改的文件路径（pre_verify 钩子 payload 用）
+pub(crate) fn changed_paths_of_call(tool: &str, args_json: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return Vec::new();
+    };
+    match tool {
+        "write_text_file" | "patch_file" => v
+            .get("path")
+            .and_then(|x| x.as_str())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        "apply_patch" => v
+            .get("patch")
+            .and_then(|x| x.as_str())
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| {
+                        let l = l.trim();
+                        ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"]
+                            .iter()
+                            .find_map(|p| l.strip_prefix(p).map(|r| r.trim().to_string()))
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// 解析 pre_verify 钩子 stdout：非空文本 = 打回消息（原样透传）；JSON 支持 Hermes 形状
+/// `{"action":"continue","message":…}` 与 Claude/Codex Stop 形状 `{"decision":"block","reason":…}`；
+/// 其余合法 JSON（如 {"decision":"allow"}）= 放行（None）。
+pub(crate) fn pre_verify_message(out: &str) -> Option<String> {
+    let t = out.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            let s = if v.get("decision").and_then(|d| d.as_str()) == Some("block") {
+                v.get("reason").and_then(|r| r.as_str())
+            } else if v.get("action").and_then(|d| d.as_str()) == Some("continue") {
+                v.get("message").and_then(|r| r.as_str())
+            } else {
+                None
+            };
+            return s.map(|x| x.to_string()).filter(|x| !x.trim().is_empty());
+        }
+    }
+    Some(t.to_string())
+}
+
 /// 运行 <data_dir>/hooks/<point>/ 下所有钩子脚本，返回 (文件名, stdout) 列表。
 /// .py→python3、.sh→bash、其他按可执行文件直跑；timeout 10s；失败/空输出跳过（不阻塞主流程）。
 fn run_hooks(point: &str) -> Vec<(String, String)> {
@@ -3301,12 +3420,22 @@ pub(crate) fn run_hooks_ctx(
     stdin: Option<&str>,
     envs: &[(&str, &str)],
 ) -> Vec<(String, String)> {
+    run_hooks_ctx_secs(point, stdin, envs, 10)
+}
+
+/// 同 run_hooks_ctx，自定义单钩子超时秒数（pre_verify 跑构建/测试要用更长超时）
+pub(crate) fn run_hooks_ctx_secs(
+    point: &str,
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+    secs: u64,
+) -> Vec<(String, String)> {
     let base = crate::config::data_dir();
     let mut dirs = vec![base.join("hooks").join(point)];
     dirs.extend(crate::plugins::plugin_subdirs(&base, &format!("hooks/{point}")));
     let mut out = Vec::new();
     for d in dirs {
-        out.extend(run_hooks_in_ctx(&d, stdin, envs));
+        out.extend(run_hooks_in_ctx_secs(&d, stdin, envs, secs));
     }
     out
 }
@@ -4207,6 +4336,15 @@ fn run_hooks_in_ctx(
     stdin: Option<&str>,
     envs: &[(&str, &str)],
 ) -> Vec<(String, String)> {
+    run_hooks_in_ctx_secs(dir, stdin, envs, 10)
+}
+
+fn run_hooks_in_ctx_secs(
+    dir: &std::path::Path,
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+    secs: u64,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return out;
@@ -4228,7 +4366,7 @@ fn run_hooks_in_ctx(
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        match run_limited(cmd, 10, stdin) {
+        match run_limited(cmd, secs, stdin) {
             Ok(t) => {
                 if !t.is_empty() {
                     out.push((name, t));
@@ -5278,6 +5416,7 @@ mod tests {
             owners: vec![],
             max_steps: None,
             turn_max_seconds: None,
+            max_verify_nudges: None,
             goal_max_rounds: None,
             curator: None,
             mcp_servers: vec![],
@@ -5664,6 +5803,48 @@ mod tests {
         let out2 = run_hooks_in_ctx(&dir, None, &[]);
         assert_eq!(out2[0].1, "|");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_verify_message_shapes() {
+        // 原样文本 = 打回消息
+        assert_eq!(
+            pre_verify_message("  sandbox 检查失败：x 行被删\n"),
+            Some("sandbox 检查失败：x 行被删".to_string())
+        );
+        // Hermes 形状
+        assert_eq!(
+            pre_verify_message(r#"{"action":"continue","message":"跑一下 cargo test"}"#),
+            Some("跑一下 cargo test".to_string())
+        );
+        // Claude/Codex Stop 形状
+        assert_eq!(
+            pre_verify_message(r#"{"decision":"block","reason":"签名改了，改回去"}"#),
+            Some("签名改了，改回去".to_string())
+        );
+        // 其他 JSON = 放行；空输出 = 放行；缺 message 的 continue 也放行
+        assert_eq!(pre_verify_message(r#"{"decision":"allow"}"#), None);
+        assert_eq!(pre_verify_message(r#"{"action":"continue"}"#), None);
+        assert_eq!(pre_verify_message("   \n"), None);
+        assert_eq!(pre_verify_message(""), None);
+    }
+
+    #[test]
+    fn changed_paths_of_call_extracts() {
+        assert_eq!(
+            changed_paths_of_call("write_text_file", r#"{"path":"/app/a.py","content":"x"}"#),
+            vec!["/app/a.py".to_string()]
+        );
+        assert_eq!(
+            changed_paths_of_call("patch_file", r#"{"path":"a.go"}"#),
+            vec!["a.go".to_string()]
+        );
+        let patch = "*** Begin Patch\n*** Update File: /app/yacht.h\n*** Add File: /app/helper.h\n*** End Patch";
+        let v = changed_paths_of_call("apply_patch", &serde_json::json!({"patch": patch}).to_string());
+        assert_eq!(v, vec!["/app/yacht.h".to_string(), "/app/helper.h".to_string()]);
+        // 非写工具 / 坏 JSON = 空
+        assert!(changed_paths_of_call("terminal", r#"{"command":"ls"}"#).is_empty());
+        assert!(changed_paths_of_call("write_text_file", "not json").is_empty());
     }
 
     #[test]

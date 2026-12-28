@@ -1,0 +1,19 @@
+schema_version: 1
+job_name: polyglot-java-smoke2
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/polyglot-results
+n_concurrent_trials: 1
+agent_timeout_multiplier: 1.0
+verifier_timeout_multiplier: 2.0
+environment:
+  env:
+    HTTP_PROXY: http://172.17.0.1:10810
+    HTTPS_PROXY: http://172.17.0.1:10810
+    http_proxy: http://172.17.0.1:10810
+    https_proxy: http://172.17.0.1:10810
+    NO_PROXY: localhost,127.0.0.1,api.deepseek.com
+    no_proxy: localhost,127.0.0.1,api.deepseek.com
+tasks:
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_java_alphametics
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash

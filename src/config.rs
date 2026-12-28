@@ -59,6 +59,9 @@ pub struct Config {
     /// 模型仍要调工具就不再执行、强制无工具总结收尾；0 = 关（默认 900 = 15 分钟）
     #[serde(default)]
     pub turn_max_seconds: Option<u64>,
+    /// 收尾前校验门（hooks/pre_verify，学 Hermes pre_verify）：一轮内连续打回上限（默认 3，0 = 关）
+    #[serde(default)]
+    pub max_verify_nudges: Option<u32>,
     /// 技能生命周期维护（curator）
     #[serde(default)]
     pub curator: Option<CuratorCfg>,

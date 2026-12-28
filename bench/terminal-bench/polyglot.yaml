@@ -1,5 +1,5 @@
 schema_version: 1
-job_name: polyglot-lyzbot-057d
+job_name: polyglot-lyzbot-r3
 jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/polyglot-results
 n_concurrent_trials: 4
 agent_setup_timeout_multiplier: 2.0

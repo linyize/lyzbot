@@ -4096,6 +4096,7 @@ mod tests {
             owners: vec![],
             max_steps: None,
             turn_max_seconds: None,
+            max_verify_nudges: None,
             goal_max_rounds: None,
             curator: None,
             mcp_servers: vec![],
