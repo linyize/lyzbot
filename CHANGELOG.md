@@ -4,8 +4,22 @@
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-28
+
+### Added
+- **收尾前校验门 pre_verify（学 Hermes `pre_verify`）**：agent 宣布完成前跑 `hooks/pre_verify/*`，任一钩子输出非空即打回继续修（上限 `max_verify_nudges` 默认 3，单钩子 120s 超时）；bench 侧装 2 个钩子：`10_stub_contract`（stub 声明保留检查，纯占位 stub 不约束）+ `20_build_check`（构建/类型检查门）；+ 单测 & 离线验证
+
 ### Changed
+- **prompt 规则合并去 benchmark 措辞**：字面量照抄 + stub API 契约并成一条，去掉「隐藏测试/语言报错码」，改通用表述「外部调用方/既有测试」；规则 26→25
+- **stub API 契约规则**：不改 stub 已有签名/命名空间/枚举作用域（aider-polyglot 13/38 失败根因）
+- **polyglot 非 java 38 题规格补齐**：36 道 instruction.md 加 API notes（函数签名/接口/边界语义/并发等）；修 go_octal、go_trinary 的 stub 签名（ParseOctal 多参数、Trinary 返回元组），go_paasio/go_react 补 interface.go/interfaces.go 供测试引用；复跑 38/38 通过；新自建 pv-tasks（6 题：go parseints、py calcfix/hiddensyntax/stats/textfmt、rs counter）与一批实验 yaml
 - **aider-polyglot 复盘驱动的三项加固**（2026-12-28，225 题只有 60.9%；88 个失败里 33 个是字面量/重复定义/宣称验证类）：① 新增 prompt 规则「题面字面量逐字照抄」（错误消息文本/异常类型/函数签名/参数与入参形状不得改写或假设，按 stub 与原文写）；② 新增规则「写新类/函数/文件前先 ls+find_files/search_files 看有无同名定义或 stub，有就在原文件改，绝不另建同名类/文件（duplicate class/redeclared）」；③ **证据校验加严**：最终答复若声称「已编译/编译通过/已验证/测试通过/BUILD SUCCESSFUL/tests passed…」（`evidence::claims_verification`）而证据块里只有 `tool:xxx`/`file:`、没有引用本轮命令输出的原文片段（`output:`/`"…"`/「…」），判不通过打回重写；规则 11 同步补一句说明；PROMPT_RULES 23→25 条（单测 prompt_section_gates_rules_on_present_tools 期望同步）；+1 单测 evidence::verification_claim_needs_snippet；单测 200→201
+- **stub 契约钩子宽松化**：非花括号类语言截到首个 `{` 再比对声明，避免同一行实现体改写误报
+
+### Fixed
+- **证据校验容错三连（12-28 pv13 误伤：证据写 “ok \tpaasio\t1.008s” 判无法识别）**：接受全角弯引号“…”和裸原文片段；证据行折行并回上一条，「本轮…输出 X（说明）」按输出标记后的尾巴认片段；分号拆条改引号感知，片段匹配加宽松归一（分号/逗号/顿号当空白）
+- **polyglot test.sh 补 reward 兜底 trap**：构建失败落 reward 0，不再 RewardFileNotFoundError
+
 
 ## [0.5.7] - 2026-12-27
 
