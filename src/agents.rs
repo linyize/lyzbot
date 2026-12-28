@@ -3357,6 +3357,7 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。", &["read_file"]),
     ("只做用户要求的事：不加未被要求的文档/README/注释/重构/多余兜底；顺手发现的问题在回复里提一句即可，别擅自改。", &[]),
     ("题面/用户给的**字面量必须逐字照抄、照原样实现**：错误消息文本、异常类型名、函数/类签名、参数类型与入参形状、文件路径和名字。不许把错误消息改写成同义句，不许凭感觉假设入参形状（如测试传 list 就别写 .split()）；拿不准就按 stub 里既有的签名和题面原文写。", &[]),
+    ("任务给了 stub/骨架文件时只往里面填实现，别改它已有的函数名、参数/返回类型、命名空间、枚举作用域（enum class ↔ enum）和导出名——外部/隐藏测试按原 stub 的精确签名编译，签名一改测试直接编译不过（Go 报 [build failed]、Rust 报 E0308/E0631、C++ 报 cannot convert）；要加辅助函数就起新名字、放私有实现里。", &[]),
     ("写新类/新函数/新文件之前，先 ls 工作目录（或 find_files/search_files）看有没有已存在的同名定义或现成 stub：有就在原文件里改，绝不另建同名类/文件（duplicate class / redeclared 会直接编译失败）；动手前先读 stub 文件看清签名。", &["terminal", "find_files", "search_files"]),
     ("改代码后至少跑一次构建或测试（cargo build / cargo test / 对应脚本），用真实输出作证据再声称完成。", &["terminal"]),
     ("任务有明确验收标准（题目/用户指明了要产出的文件、格式、指标或测试）时：交卷前逐条复述验收标准，并实际验证——跑测试/校验脚本、或用命令读回产物核对；没通过就继续修，凭「应该对了」不算，未验证过就别声称完成。", &["terminal"]),
@@ -5355,9 +5356,9 @@ mod tests {
         assert!(!s.contains("用户要你找/发文件时"), "{s}");
         assert!(s.contains("1. 禁止声称"), "{s}");
         // 保留的是 2/9/11/12/13/14/15/16(新:逐字照抄)/17(新:防重复定义)/18/19/20/21/22/23/24/25 共 16 条 → 重排为 1..16
-        assert!(s.contains("15. harness 注入的控制消息"), "规则号应连续重排到 15: {s}");
-        assert!(s.contains("16. 写脚本/多行代码"), "terminal 规则应排到 16: {s}");
-        assert!(!s.contains("17. "), "重排后不应有 17: {s}");
+        assert!(s.contains("16. harness 注入的控制消息"), "规则号应连续重排到 16: {s}");
+        assert!(s.contains("17. 写脚本/多行代码"), "terminal 规则应排到 17: {s}");
+        assert!(!s.contains("18. "), "重排后不应有 18: {s}");
         assert!(!s.contains("21. "), "缺规则后不应还有 21");
         assert!(s.contains("字面量必须逐字照抄"), "字面量照抄规则必须在: {s}");
         assert!(s.contains("绝不另建同名类/文件"), "防重复定义规则必须在: {s}");
@@ -5371,11 +5372,12 @@ mod tests {
         let s2 = prompt_tool_and_rules_section(&all);
         assert!(s2.contains("send_media（"), "{s2}");
         assert!(s2.contains("有多个方案要用户选时"), "{s2}");
-        assert!(s2.contains("24. harness 注入的控制消息"), "{s2}");
-        assert!(s2.contains("23. 绝不编造输出"), "{s2}");
-        assert!(s2.contains("25. 写脚本/多行代码"), "{s2}");
-        // 全量 25 条规则
-        assert_eq!(PROMPT_RULES.len(), 25, "规则总数（含两条新规则）");
+        assert!(s2.contains("25. harness 注入的控制消息"), "{s2}");
+        assert!(s2.contains("24. 绝不编造输出"), "{s2}");
+        assert!(s2.contains("26. 写脚本/多行代码"), "{s2}");
+        assert!(s2.contains("别改它已有的函数名"), "stub 契约规则必须在: {s2}");
+        // 全量 26 条规则
+        assert_eq!(PROMPT_RULES.len(), 26, "规则总数（含 stub 契约规则）");
         assert!(s2.contains("交卷前逐条复述验收标准"), "{s2}");
         assert_ne!(s, s2);
     }
