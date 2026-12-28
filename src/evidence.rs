@@ -179,14 +179,32 @@ fn snippet_in_results(snippet: &str, results: &[String]) -> bool {
 /// `tool:terminal（首次运行输出「-2」）`、`file:/tmp/x/q.txt（write_text_file 返回…）`、
 /// `tool:terminal，本轮输出…`、`tool:terminal 输出 42`。
 /// 严格校验失败后，逐个尝试截掉后面的说明再校验（截断点：全/半角括号、逗号、分号、句号、空白）。
-fn ref_head_candidates(r: &str) -> Vec<&str> {
-    const CUT: &[char] = &['（', '(', '，', ',', '；', ';', '。', ' ', '\t'];
-    let mut out = Vec::new();
-    for ch in CUT {
-        if let Some(i) = r.find(*ch) {
-            let head = r[..i].trim().trim_end_matches([':', '：']).trim();
-            if !head.is_empty() && head != r && !out.contains(&head) {
-                out.push(head);
+fn ref_head_candidates(r: &str) -> Vec<(&str, bool)> {
+    fn push_cuts<'a>(s: &'a str, allow_bare: bool, out: &mut Vec<(&'a str, bool)>) {
+        const CUT: &[char] = &['（', '(', '，', ',', '；', ';', '。', ' ', '\t'];
+        for ch in CUT {
+            if let Some(i) = s.find(*ch) {
+                let head = s[..i].trim().trim_end_matches([':', '：']).trim();
+                if !head.is_empty() && head != s && !out.iter().any(|(c, _)| *c == head) {
+                    out.push((head, allow_bare));
+                }
+            }
+        }
+    }
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    push_cuts(r, false, &mut out);
+    // 「输出/结果」标记后的尾巴（模型常写「本轮 cargo test 输出 ok（…）」）→ 允许裸原文兜底
+    for k in ["输出", "output", "结果"] {
+        if let Some(i) = r.find(k) {
+            let tail = r[i + k.len()..]
+                .trim_start_matches([':', '：', ' ', '\u{3000}'])
+                .trim_matches('`')
+                .trim();
+            if !tail.is_empty() && tail != r {
+                push_cuts(tail, true, &mut out);
+                if !out.iter().any(|(c, _)| *c == tail) {
+                    out.push((tail, true));
+                }
             }
         }
     }
@@ -201,8 +219,8 @@ fn validate_ref(r: &str, ctx: &Context) -> Result<bool, String> {
         Err(e) => {
             // 尾部说明容错只允许 file:/tool:/带引号片段这种「结构化引用」被截断后成立，
             // 不允许裸原文兜底（否则「total 99 files」截成「total」也能命中输出）
-            for h in ref_head_candidates(r) {
-                if let Ok(s) = validate_ref_inner(h, ctx, false) {
+            for (h, allow_bare) in ref_head_candidates(r) {
+                if let Ok(s) = validate_ref_inner(h, ctx, allow_bare) {
                     return Ok(s);
                 }
             }
@@ -295,9 +313,26 @@ pub fn check(text: &str, ctx: &Context) -> Outcome {
         stripped,
         ..Default::default()
     };
+    // 先把折行的证据并回上一条（模型引用的输出片段里常带换行，如「test result: ok. 9 passed\n0 ignored」）
+    let mut merged: Vec<String> = Vec::new();
+    for raw in inner.lines() {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let has_sep = t.contains('|') || t.contains('｜');
+        if !has_sep {
+            if let Some(last) = merged.last_mut() {
+                last.push(' ');
+                last.push_str(t);
+                continue;
+            }
+        }
+        merged.push(t.to_string());
+    }
     let mut n = 0usize;
     let mut any_snippet = false;
-    for raw in inner.lines() {
+    for raw in merged.iter().map(|s| s.as_str()) {
         let line = raw.trim().trim_start_matches(['-', '*', '•', '+']).trim();
         if line.is_empty() {
             continue;
@@ -436,6 +471,24 @@ mod tests {
         assert!(o.ok, "errors={:?}", o.errors);
         // 裸原文不在输出里 → 仍不通过
         let t3 = "好了<evidence>\n- 需求：x | 证据：total 99 files\n</evidence>";
+        assert!(!check(t3, &c).ok);
+    }
+
+    #[test]
+    fn multiline_quote_and_output_marker_tolerated() {
+        let ok = HashSet::from(["terminal".to_string()]);
+        let results = vec!["test result: ok. 9 passed\n0 ignored\n".to_string()];
+        let c = Context { tool_results: &results, tools_ok: &ok };
+        // 证据行里引用的输出片段自带换行（折行）
+        let t1 = "测试通过。<evidence>\n- 需求：验证 | 证据：本轮命令输出「test result: ok. 9 passed\n0 ignored」\n</evidence>";
+        let o = check(t1, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 「本轮 … 输出 ok（说明）」：输出标记后的尾巴按片段认
+        let t2 = "测试通过。<evidence>\n- 需求：验证 | 证据：本轮 cargo run 输出 ok（fizz_buzz 示例）\n</evidence>";
+        let o = check(t2, &c);
+        assert!(o.ok, "errors={:?}", o.errors);
+        // 尾巴也不在输出里 → 仍不通过
+        let t3 = "好了<evidence>\n- 需求：x | 证据：本轮 cargo run 输出 zzzqqq（说明）\n</evidence>";
         assert!(!check(t3, &c).ok);
     }
 
