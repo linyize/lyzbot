@@ -52,3 +52,19 @@ intervals, but they will not figure into this exercise.
 Use the instructions above to modify the supplied files: lib.rs, Cargo.toml
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API the tests use
+
+```rust
+pub struct Error;
+pub struct Scale(Vec<String>);
+impl Scale {
+    pub fn new(tonic: &str, intervals: &str) -> Result<Scale, Error>;
+    pub fn chromatic(tonic: &str) -> Result<Scale, Error>;
+    pub fn enumerate(&self) -> Vec<String>;
+}
+```
+
+- `Scale::chromatic("C")` yields the 13-note chromatic scale (the tonic repeated at the end): `["C","C#","D","D#","E","F","F#","G","G#","A","A#","B","C"]`.
+- `intervals` is a string of `m` (1 semitone), `M` (2 semitones), `A` (3 semitones); the returned scale starts with the tonic and does not repeat it unless the intervals take it back.
+- Flats (`Bb`, `Eb`, `Ab`, `Db`, `Gb`, and lowercase minor tonics such as `d`, `g`) use flat names; otherwise sharps.

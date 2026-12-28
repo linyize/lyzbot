@@ -39,3 +39,9 @@ Its factors are `(91, 99)`.
 Use the instructions above to modify the supplied files: palindrome_products.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `Products(fmin, fmax int) (Product, Product, error)` returns the smallest and largest palindromic product of two factors in `[fmin, fmax]` (`Product{Value, Factorizations}`).
+- Errors: the message must **start with** `"fmin > fmax"` when `fmin > fmax`; and start with `"no palindromes"` when the range has no palindromic product.
+- `Factorizations` lists all factor pairs (each pair sorted, `a <= b`) whose product equals `Value`.

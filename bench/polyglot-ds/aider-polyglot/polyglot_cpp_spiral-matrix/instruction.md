@@ -39,3 +39,14 @@ The matrix should be filled with natural numbers, starting from 1 in the top-lef
 Use the instructions above to modify the supplied files: spiral_matrix.cpp, spiral_matrix.h
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API (what the tests call)
+
+```cpp
+namespace spiral_matrix {
+std::vector<std::vector<std::uint32_t>> spiral_matrix(int size);
+}
+```
+
+- `spiral_matrix(0)` returns an empty vector.
+- Otherwise the matrix is `size x size` filled with `1..size*size` in a clockwise spiral starting at the top-left (see the example above).

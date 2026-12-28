@@ -130,3 +130,9 @@ raise EmptyListException("The list is empty.")
 Use the instructions above to modify the supplied files: simple_linked_list.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `LinkedList(values=None)`; `len(list)`, `list.head()` → `Node` (`.value()`, `.next()`), `push(value)`, `pop()` → value, `reversed()` → a new (reversed) `LinkedList`, `iter(list)` yields values from head to tail.
+- `head()`/`pop()` on an empty list raise `EmptyListException("The list is empty.")`.
+- `push` on an empty list makes the value the head; `LinkedList(values).head().value()` is the **last** element of `values` (values are pushed in order).

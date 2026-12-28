@@ -66,3 +66,10 @@ While asking for Bob's plants would yield:
 Use the instructions above to modify the supplied files: kindergarten_garden.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `NewGarden(diagram string, children []string) (*Garden, error)`: `diagram` starts with a leading newline and then two rows, e.g. `"\nRC\nGG"`.
+- `children` may be **any** names (not just the 12 standard ones) — the garden sorts them alphabetically and hands out cups in that order, two cups per row per child.
+- `NewGarden` must return an error when: a child name repeats, the diagram does not split (on `\n`) into an empty first line plus two equal-length rows, the cups per row is not `2*len(children)` (odd number of cups), or a cup code is not one of `G C R V`.
+- `(g *Garden) Plants(child string) ([]string, bool)`: returns the four plant names (`"clover"`, `"grass"`, `"radishes"`, `"violets"`) and `true`, or `nil,false` for an unknown child.

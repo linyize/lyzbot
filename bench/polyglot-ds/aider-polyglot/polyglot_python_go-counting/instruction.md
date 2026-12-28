@@ -49,3 +49,9 @@ raise ValueError('Invalid coordinate')
 Use the instructions above to modify the supplied files: go_counting.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- The module must define the constants the callers import: `WHITE = 'W'`, `BLACK = 'B'`, `NONE = ''`.
+- `Board(board)` takes a list of strings; `board.territory(x, y)` returns `(stone, set_of_(x, y)_tuples)`; `board.territories()` returns a dict with keys `BLACK`, `WHITE`, `NONE`.
+- Coordinates are `(x, y)` pairs (column, row). An out-of-range coordinate raises `ValueError("Invalid coordinate")`.

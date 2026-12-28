@@ -17,3 +17,9 @@ Your solution must ensure that every existing robot has a unique name.
 Use the instructions above to modify the supplied files: robot_name.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `Robot().name` returns a name matching `^[A-Z]{2}\d{3}$`; the name is stable until `reset()`.
+- `reset()` discards the current name so the next `.name` returns a **different name that this robot has never had before** (tests re-seed `random` before reset, so simply regenerating from the same RNG state would repeat — track used names).
+- Two different robots must never get the same name.

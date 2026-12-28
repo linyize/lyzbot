@@ -64,3 +64,9 @@ That means that if a column in the input text contains only spaces on its bottom
 Use the instructions above to modify the supplied files: transpose.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `transpose(text)` turns a multi-line string into its transpose (rows become columns), e.g. `"A1"` → `"A\n1"`, `"A\n1"` → `"A1"`.
+- Shorter rows are padded with spaces to the longest row's length; **trailing spaces are not stripped** (e.g. transposing `"The fourth line.\nThe fifth line."` contains the line `"  "`).
+- `transpose("") == ""`.

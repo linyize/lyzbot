@@ -64,3 +64,11 @@ raise ValueError("undefined operation")
 Use the instructions above to modify the supplied files: forth.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `evaluate(input_data)` takes a **list of strings** (lines) and returns a **list of ints** (the remaining stack), e.g. `evaluate(["1 2 +"]) == [3]`.
+- `StackUnderflowError` message: `"Insufficient number of items in stack"`. Other errors are `ValueError` with exact messages: `"undefined operation"` (unknown word), `"divide by zero"`, `"illegal operation"` (e.g. redefining a number like `: -1 2 ;`).
+- Negative numbers are valid stack items; word names are case-insensitive (defining `: SWAP ... ;` lets callers use `swap`/`Swap`).
+- Redefining a word is allowed: inside the new definition, uses of the same name refer to the **previous** definition (`: foo 10 ; : foo foo 1 + ; foo` → `[11]`); redefining a number is `"illegal operation"`.
+- User-defined words (`: name ... ;`) must be supported (tests cover defining and redefining words).

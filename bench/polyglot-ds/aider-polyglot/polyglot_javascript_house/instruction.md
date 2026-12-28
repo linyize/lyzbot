@@ -108,3 +108,8 @@ that lay in the house that Jack built.
 Use the instructions above to modify the supplied files: house.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `House.verse(n)` (static) returns an **array of lines**; `House.verse(1)` is `['This is the house that Jack built.']`.
+- `House.verses(start, end)` returns all verses from `start` to `end` (inclusive) as one array of lines.

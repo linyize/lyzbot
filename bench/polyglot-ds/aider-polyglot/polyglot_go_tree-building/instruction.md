@@ -27,3 +27,9 @@ root (ID: 0, parent ID: 0)
 Use the instructions above to modify the supplied files: tree_building.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `Build(records []Record) (*Node, error)` where `Record{ID, Parent}` and `Node{ID, Children}` (children sorted by ID).
+- `Build([])` returns `nil, nil`.
+- Errors (any non-nil error) when: an id is negative, ids are not contiguous from 0, an id appears twice, a parent id is `>=` the node's own id, or a non-zero id has the same parent as itself (only the root may have `ID == Parent == 0`).

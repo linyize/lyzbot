@@ -66,3 +66,19 @@ While asking for Bob's plants would yield:
 Use the instructions above to modify the supplied files: kindergarten_garden.cpp, kindergarten_garden.h
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API (what the tests call)
+
+Declare everything in namespace `kindergarten_garden`, visible from `kindergarten_garden.h`:
+
+```cpp
+namespace kindergarten_garden {
+enum class Plants { clover, grass, radishes, violets };
+
+// The four plants (two from each row) belonging to `child`.
+std::array<Plants, 4> plants(const std::string& diagram, const std::string& child);
+}
+```
+
+- `diagram` has exactly two rows separated by `\n`; rows may be shorter than 24 cups (e.g. `"RC\nGG"`).
+- `child` is one of the twelve capitalized first names listed above; cups are handed out in alphabetical order of the names, two per row per child.

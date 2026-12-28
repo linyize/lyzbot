@@ -324,3 +324,10 @@ experiment make the code better? Worse? Did you learn anything from it?
 Use the instructions above to modify the supplied files: beer_song.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- Signatures are in the stub: `Verse(n int) (string, error)`, `Verses(start, stop int) (string, error)`, `Song() string`.
+- Valid verses are `0..99`; `Verse(n)` returns an error for `n < 0` or `n > 99`. `Verses(start, stop)` errors when `start` or `stop` is out of range or `start < stop`.
+- Each verse string ends with `"\n"` (e.g. `Verse(8)` ends with `...98 bottles of beer on the wall.\n`).
+- `Verses(start, stop)` joins the verse strings with `"\n"` and the result ends with an extra `"\n"` (so the last verse is followed by a blank line).

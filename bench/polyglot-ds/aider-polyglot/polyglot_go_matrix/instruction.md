@@ -51,3 +51,9 @@ This means that first row will be row 0, the second row will be row 1, and so on
 Use the instructions above to modify the supplied files: matrix.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `New(s string) (Matrix, error)`; `Matrix` is `[][]int`. Rows are split on `\n`, each row split on whitespace (a leading space inside a row is tolerated).
+- `New` returns an error when the rows are not all the same length, a row is empty, a token is not an integer (or overflows int64), or the input is empty.
+- `Rows() [][]int`, `Cols() [][]int`, and `Set(row, col, val int) bool` (returns `false` when out of bounds).

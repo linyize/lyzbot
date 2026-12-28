@@ -43,3 +43,45 @@ You can read more about it on the [following page](https://doc.rust-lang.org/1.0
 Use the instructions above to modify the supplied files: lib.rs, Cargo.toml
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API the tests use
+
+```rust
+pub mod graph {
+    pub struct Graph {
+        pub nodes: Vec<Node>,
+        pub edges: Vec<Edge>,
+        pub attrs: std::collections::HashMap<String, String>,
+    }
+    impl Graph {
+        pub fn new() -> Self;
+        pub fn with_nodes(self, nodes: &[Node]) -> Self;
+        pub fn with_edges(self, edges: &[Edge]) -> Self;
+        pub fn with_attrs(self, attrs: &[(&str, &str)]) -> Self;
+        pub fn node(&self, name: &str) -> Option<&Node>;
+    }
+
+    pub mod graph_items {
+        pub mod node {
+            pub struct Node { pub name: String, /* plus private attrs */ }
+            impl Node {
+                pub fn new(name: &str) -> Self;
+                pub fn with_attrs(self, attrs: &[(&str, &str)]) -> Self;
+                pub fn attr(&self, name: &str) -> Option<&str>;
+            }
+        }
+        pub mod edge {
+            pub struct Edge { /* src, dst, private attrs */ }
+            impl Edge {
+                pub fn new(src: &str, dst: &str) -> Self;
+                pub fn with_attrs(self, attrs: &[(&str, &str)]) -> Self;
+                pub fn attr(&self, name: &str) -> Option<&str>;
+            }
+        }
+    }
+}
+```
+
+- The full module path matters: tests import `dot_dsl::graph::Graph`, `dot_dsl::graph::graph_items::node::Node`, `dot_dsl::graph::graph_items::edge::Edge`.
+- `Node` and `Edge` must implement `PartialEq` (tests compare `Vec<Node>` / `Vec<Edge>`) and `Debug`.
+- `with_attrs` receives a slice of `(&str, &str)` pairs; `attr(name)` returns the value as `Option<&str>`.

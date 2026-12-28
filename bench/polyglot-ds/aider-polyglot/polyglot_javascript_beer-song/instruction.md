@@ -310,3 +310,10 @@ Go to the store and buy some more, 99 bottles of beer on the wall.
 Use the instructions above to modify the supplied files: beer-song.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `recite(initialBottlesCount, takeDownCount)` returns an **array of lines** (strings), not one big string.
+- For example `recite(99, 1)` must return exactly:
+  `['99 bottles of beer on the wall, 99 bottles of beer.', 'Take one down and pass it around, 98 bottles of beer on the wall.']`
+- Two verses in a row are separated by an empty string `''` element.

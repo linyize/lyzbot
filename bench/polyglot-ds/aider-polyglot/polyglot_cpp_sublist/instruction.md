@@ -28,3 +28,16 @@ Examples:
 Use the instructions above to modify the supplied files: sublist.cpp, sublist.h
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API (what the tests call)
+
+```cpp
+namespace sublist {
+enum class List_comparison { equal, sublist, superlist, unequal };
+
+List_comparison sublist(const std::vector<int>& a, const std::vector<int>& b);
+}
+```
+
+- The function lives in namespace `sublist` and is also named `sublist` (it is called as `sublist::sublist(a, b)`).
+- The enum members are spelled exactly: `equal`, `sublist`, `superlist`, `unequal`.

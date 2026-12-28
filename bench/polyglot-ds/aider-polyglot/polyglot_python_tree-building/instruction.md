@@ -35,3 +35,10 @@ This particular exercise requires that you refactor how/where the [raise stateme
 Use the instructions above to modify the supplied files: tree_building.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `BuildTree(records)` takes `Record(record_id, parent_id)` objects and returns the root `Node` (`.node_id`, `.children`), with children sorted by `node_id`.
+- `records == []` returns `None`.
+- Only the root may have `parent_id == record_id == 0`; any other `parent_id >= record_id` (including `Record(0, 1)`) raises `"Node parent_id should be smaller than it's record_id."`
+- Invalid input raises `ValueError` with these exact messages: `"Record id is invalid or out of order."` (ids must be unique and exactly `0..n-1`), `"Only root should have equal record and parent id."`, `"Node parent_id should be smaller than it's record_id."`, `"Two nodes with the same parent should be sorted."`(only when applicable), and cycles must be rejected.

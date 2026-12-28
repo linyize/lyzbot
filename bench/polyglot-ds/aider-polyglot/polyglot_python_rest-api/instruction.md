@@ -51,3 +51,9 @@ Your task is to implement a simple [RESTful API][restful-wikipedia] that receive
 Use the instructions above to modify the supplied files: rest_api.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `RestAPI(database=None)`; `get(url, payload=None)` and `post(url, payload=None)` return a **JSON string** (the tests do `json.loads(response)`).
+- `payload` is a **JSON string** (the caller already ran `json.dumps`), and the return value is also a JSON string.
+- Users start with `owes: {}`, `owed_by: {}`, `balance: 0.0`; see the introduction for the `/users`, `/add`, `/iou` request/response shapes.

@@ -64,3 +64,8 @@ And $51.20 is the price with the biggest discount.
 Use the instructions above to modify the supplied files: book_store.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `total(basket)` takes a list of book numbers (`1..5`) and returns the price as an **int in cents** (one book costs 800).
+- The discount table is in the introduction; the returned number is always an integer (e.g. `total([1]) == 800`, `total([]) == 0`).

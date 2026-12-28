@@ -1,0 +1,57 @@
+schema_version: 1
+job_name: polyglot-nonjava38-r5
+jobs_dir: /home/lyz/lyzbot/bench/terminal-bench/polyglot-results
+n_concurrent_trials: 4
+agent_setup_timeout_multiplier: 2.0
+agent_timeout_multiplier: 1.0
+verifier_timeout_multiplier: 2.0
+environment:
+  env:
+    HTTP_PROXY: http://172.17.0.1:10810
+    HTTPS_PROXY: http://172.17.0.1:10810
+    http_proxy: http://172.17.0.1:10810
+    https_proxy: http://172.17.0.1:10810
+    NO_PROXY: localhost,127.0.0.1,api.deepseek.com
+    no_proxy: localhost,127.0.0.1,api.deepseek.com
+agents:
+  - import_path: lyzbot_agent:LyzbotAgent
+    model_name: deepseek/deepseek-flash
+tasks:
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_cpp_kindergarten-garden
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_cpp_parallel-letter-frequency
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_cpp_spiral-matrix
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_cpp_sublist
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_cpp_yacht
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_beer-song
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_kindergarten-garden
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_matrix
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_octal
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_paasio
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_palindrome-products
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_poker
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_react
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_tree-building
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_go_trinary
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_beer-song
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_food-chain
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_grep
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_house
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_resistor-color-trio
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_javascript_twelve-days
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_book-store
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_forth
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_go-counting
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_hangman
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_list-ops
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_phone-number
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_poker
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_rest-api
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_robot-name
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_simple-linked-list
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_transpose
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_python_tree-building
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_rust_accumulate
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_rust_dot-dsl
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_rust_fizzy
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_rust_react
+  - path: /home/lyz/lyzbot/bench/polyglot-ds/aider-polyglot/polyglot_rust_scale-generator

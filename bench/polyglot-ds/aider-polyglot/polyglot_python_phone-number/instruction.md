@@ -76,3 +76,8 @@ raise ValueError("letters not permitted")
 Use the instructions above to modify the supplied files: phone_number.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `PhoneNumber(number)`; `.number` is the cleaned number (10-11 digits, no punctuation/spaces); `.area_code` is a **property** (no parentheses) holding the 3-digit area code; `.pretty()` returns `"(223)-456-7890"` format.
+- Invalid input raises `ValueError` with these exact messages: `"letters not permitted"`, `"punctuations not permitted"`, `"must not be fewer than 10 digits"`, `"must not be greater than 11 digits"`, `"11 digits must start with 1"`, `"area code cannot start with zero"`, `"area code cannot start with one"`, `"exchange code cannot start with zero"`, `"exchange code cannot start with one"`.

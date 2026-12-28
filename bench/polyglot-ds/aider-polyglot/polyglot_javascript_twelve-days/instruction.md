@@ -39,3 +39,9 @@ On the twelfth day of Christmas my true love gave to me: twelve Drummers Drummin
 Use the instructions above to modify the supplied files: twelve-days.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `recite(startVerse)` returns a **string** for that single verse, ending with `\n`.
+- Example: `recite(1)` === `'On the first day of Christmas my true love gave to me: a Partridge in a Pear Tree.\n'`
+- `recite(start, end)` returns the verses `start..=end` joined together (each ending with `\n`, verses separated by a blank line).

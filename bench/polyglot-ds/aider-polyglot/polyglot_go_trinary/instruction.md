@@ -25,3 +25,9 @@ conversion, pretend it doesn't exist and implement it yourself.
 Use the instructions above to modify the supplied files: trinary.go
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- Signature (already in the stub): `func ParseTrinary(arg string) (int64, error)`.
+- Valid input is a non-empty string of the digits `0`, `1`, `2`; leading zeros are allowed (`"0201"` is 19).
+- If the value does not fit in `int64` (e.g. `"2021110011022210012102010021220101220222"`), return a non-nil error instead of wrapping around.

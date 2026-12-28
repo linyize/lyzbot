@@ -59,3 +59,9 @@ For example, an input of `"orange", "orange", "orange"` should return:
 Use the instructions above to modify the supplied files: resistor-color-trio.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `new ResistorColorTrio(colors)` takes an array of three colour names.
+- `.label` is a **property** (not a method) returning e.g. `"Resistor value: 33 ohms"`.
+- Colour values/units: the third band is the number of zeros; if the value is a multiple of 1000 use `kiloohms` (e.g. 2000 → `2 kiloohms`), else `ohms`.

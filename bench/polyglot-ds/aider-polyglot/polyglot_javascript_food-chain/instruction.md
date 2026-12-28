@@ -67,3 +67,11 @@ She's dead, of course!
 Use the instructions above to modify the supplied files: food-chain.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `Song` is a class; the callers do `new Song().verse(1)`.
+- `verse(n)` returns a **string ending with a newline** (`\n`).
+- Example: `new Song().verse(1)` must equal
+  `` "I know an old lady who swallowed a fly.\nI don't know why she swallowed the fly. Perhaps she'll die.\n" ``
+- `verses(start, end)` returns one string with the verses separated by a blank line.

@@ -37,3 +37,12 @@ raise ValueError("The game has already ended.")
 Use the instructions above to modify the supplied files: hangman.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- `Hangman(word)`; attributes/methods: `remaining_guesses` (starts at 9), `get_masked_word()`, `get_status()`, `guess(char)`.
+- Constants `STATUS_WIN = 'win'`, `STATUS_LOSE = 'lose'`, `STATUS_ONGOING = 'ongoing'` are already in the stub.
+- `get_masked_word()` returns the word with unguessed letters as `_` with **no spaces** (e.g. `'___b__'`).
+- Guessing the same letter twice counts as a failure. The player is allowed **10** wrong guesses: `remaining_guesses` starts at 9, decreases on each wrong guess, and the game becomes `STATUS_LOSE` only after the **10th** wrong guess (that 10th `guess()` call must not raise).
+- Calling `guess()` only raises `ValueError("The game has already ended.")` when the status is already `STATUS_LOSE`/`STATUS_WIN` on entry.
+- A correct guess that completes the word before the 10th failure is a `STATUS_WIN` (winning on the last allowed guess still counts as a win).

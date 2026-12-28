@@ -60,3 +60,14 @@ Microsoft's MSVC supports parallel algorithms at least since VS 2017 15.7 withou
 Use the instructions above to modify the supplied files: parallel_letter_frequency.cpp, parallel_letter_frequency.h
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API (what the tests call)
+
+```cpp
+namespace parallel_letter_frequency {
+std::unordered_map<char, std::size_t> frequency(const std::vector<std::string_view>& texts);
+}
+```
+
+- Counts ASCII letters across all `texts` (keys are lowercase `char`s, non-letters ignored).
+- The empty input gives an empty map; `freqs['a']` must work for any letter char.

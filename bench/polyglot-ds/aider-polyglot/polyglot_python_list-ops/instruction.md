@@ -22,3 +22,9 @@ Note, the ordering in which arguments are passed to the fold functions (`foldl`,
 Use the instructions above to modify the supplied files: list_ops.py
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## API notes
+
+- Function names and argument order are given in the stub: `append(list1, list2)`, `concat(lists)`, `filter(function, list)`, `length(list)`, `map(function, list)`, `foldl(function, list, initial)`, `foldr(function, list, initial)`, `reverse(list)`.
+- `foldl` / `foldr` call `function(accumulator, element)` — **accumulator first**. `foldl` folds left to right, `foldr` right to left.
+- All helpers are pure list operations; no mutation of inputs.

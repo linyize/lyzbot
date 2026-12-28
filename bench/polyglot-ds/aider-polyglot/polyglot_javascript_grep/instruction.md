@@ -74,3 +74,9 @@ The tests consider execution to be successful (resolved) if nothing is written t
 Use the instructions above to modify the supplied files: grep.js
 Don't change the names of existing functions or classes, as they may be referenced from other code like unit tests.
 Only use standard libraries; don't install additional packages.
+
+## CLI contract
+
+- `grep.js` is executed directly: `node grep.js [flags...] <pattern> <file...>` (files are relative paths such as `data/iliad.txt`, cwd is the directory containing `grep.js`).
+- Flags: `-n` prefix matching lines with `"<line number>:"` (1-based); `-l` print only the file name when it contains a match; `-i` case-insensitive; `-x` match whole lines. Flags can be combined (`-n -i -x`).
+- Matching lines are written to **stdout**, one per line, in file/line order. Nothing may be written to stderr on success — the tests treat any stderr output as a failure.
