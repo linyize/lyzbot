@@ -121,6 +121,12 @@ impl Store {
         )?;
         // 旧库迁移：cron 表补 last_run 列（已存在则忽略错误）
         let _ = conn.execute("ALTER TABLE cron ADD COLUMN last_run INTEGER NOT NULL DEFAULT 0", []);
+        // 旧库迁移：补跑机制上线（2026-12）——last_run 语义改为“上次触发分钟”，
+        // last_run=0 的行（含新建未跑的）回填为当前分钟，避免把历史命中当积压一次性补爆
+        let _ = conn.execute(
+            "UPDATE cron SET last_run=?1 WHERE last_run=0",
+            [crate::cron::minute_key()],
+        );
         // 旧库迁移：cron 表补 script 列（可选：定时先跑 <data_dir>/scripts/<name>，stdout 拼进 prompt）
         let _ = conn.execute("ALTER TABLE cron ADD COLUMN script TEXT NOT NULL DEFAULT ''", []);
         // 旧库迁移：memories 表补 store 列（memory=助手笔记 / user=用户画像；已存在则忽略错误）
@@ -578,9 +584,10 @@ impl Store {
 
     pub fn cron_add(&self, expr: &str, prompt: &str, target: &str, script: &str) -> Result<i64> {
         let c = self.conn.lock().unwrap();
+        // last_run 初始化为创建时刻：新任务只对“创建之后”的命中负责，不补跑创建前的历史命中
         c.execute(
-            "INSERT INTO cron(cron, prompt, target, enabled, last_run, script) VALUES (?1,?2,?3,1,0,?4)",
-            rusqlite::params![expr, prompt, target, script],
+            "INSERT INTO cron(cron, prompt, target, enabled, last_run, script) VALUES (?1,?2,?3,1,?4,?5)",
+            rusqlite::params![expr, prompt, target, crate::cron::minute_key(), script],
         )?;
         Ok(c.last_insert_rowid())
     }
@@ -618,21 +625,16 @@ impl Store {
         )? > 0)
     }
 
-    /// 取出该分钟到点、启用中、目标前缀匹配、且本分钟还没跑过的任务
-    pub fn cron_due(
-        &self,
-        minute_key: i64,
-        target_prefix: &str,
-        matcher: impl Fn(&str) -> bool,
-    ) -> Result<Vec<CronRow>> {
+    /// 取出到点或错过后该补跑的任务（latest-only catch-up）：
+    /// enabled && 目标前缀匹配 && 该任务在 (last_run, now_min] 内存在命中（取最近一次）。
+    /// 返回 (row, 应触发的那次命中分钟)。准点触发与补跑走同一条判定。
+    pub fn cron_due(&self, now_min: i64, target_prefix: &str) -> Result<Vec<(CronRow, i64)>> {
         Ok(self
             .cron_list()?
             .into_iter()
-            .filter(|r| {
-                r.enabled
-                    && r.target.starts_with(target_prefix)
-                    && r.last_run != minute_key
-                    && matcher(&r.cron)
+            .filter(|r| r.enabled && r.target.starts_with(target_prefix))
+            .filter_map(|r| {
+                crate::cron::prev_due_after(&r.cron, now_min, r.last_run).map(|due| (r, due))
             })
             .collect())
     }

@@ -1124,7 +1124,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     match row {
                         Some(r) => {
                             let cfg2 = Arc::new(config::Config::load()?);
-                            let (text, media) = exec_cron_job(&cfg2, &r).await;
+                            let (text, media) =
+                                exec_cron_job(&cfg2, &r, cron::minute_key()).await;
                             println!("{text}");
                             for m in media {
                                 println!("MEDIA: {m}");
@@ -3336,7 +3337,7 @@ async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
     }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
-    for row in store.cron_due(mk, "local", cron::is_due_now)? {
+    for (row, due) in store.cron_due(mk, "local")? {
         if row.target != "local" {
             continue;
         }
@@ -3344,11 +3345,11 @@ async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
         tracing::info!("cron [{}] 触发（local）", row.id);
         let cfg2 = cfg.clone();
         tokio::spawn(async move {
-            let mut result = exec_cron_job(&cfg2, &row).await;
+            let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                result = exec_cron_job(&cfg2, &row).await;
+                result = exec_cron_job(&cfg2, &row, due).await;
             }
             let (text, media) = result;
             let mut text = text;
@@ -3368,8 +3369,24 @@ async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
     Ok(())
 }
 
+/// 滞后时长的人类可读描述（用于补跑提示）
+fn fmt_lag(mins: i64) -> String {
+    if mins >= 1440 {
+        format!("{}天{}小时", mins / 1440, (mins % 1440) / 60)
+    } else if mins >= 60 {
+        format!("{}小时{}分", mins / 60, mins % 60)
+    } else {
+        format!("{mins}分钟")
+    }
+}
+
 /// 执行一条 cron 任务：跑 agent，返回（正文, 附件路径列表）
-async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (String, Vec<String>) {
+/// due_min = 触发的那次计划命中分钟（准点≈当前分钟；补跑时是过去某次命中）
+async fn exec_cron_job(
+    cfg: &Arc<config::Config>,
+    row: &store::CronRow,
+    due_min: i64,
+) -> (String, Vec<String>) {
     let session = format!("cron:{}", row.target);
     let store = match store::Store::open(&cfg.db_path()) {
         Ok(s) => s,
@@ -3421,11 +3438,23 @@ async fn exec_cron_job(cfg: &Arc<config::Config>, row: &store::CronRow) -> (Stri
             }
         }
     }
+    let now_min = cron::minute_key();
+    let late = now_min - due_min;
+    // 补跑（服务当时没在跑，错过原定时间）：加标记，让模型知道这是迟到的补发
+    let tag = if late > cron::CATCHUP_LATE_MIN {
+        format!(
+            "[定时任务补跑 原定 {}（滞后 {}，因服务未运行未准点执行）]",
+            cron::format_minute_local(due_min),
+            fmt_lag(late)
+        )
+    } else {
+        "[定时任务触发]".to_string()
+    };
     let prompt = match (row.prompt.trim().is_empty(), script_out.is_empty()) {
-        (true, true) => "[定时任务触发] （无 prompt 且脚本无输出）".to_string(),
-        (true, false) => format!("[定时任务触发] 下面是定时脚本的输出，请整理后回复用户：\n{script_out}"),
-        (false, true) => format!("[定时任务触发] {}", row.prompt),
-        (false, false) => format!("[定时任务触发] {}\n\n[脚本 {} 输出]\n{script_out}", row.prompt, row.script.trim()),
+        (true, true) => format!("{tag} （无 prompt 且脚本无输出）"),
+        (true, false) => format!("{tag} 下面是定时脚本的输出，请整理后回复用户：\n{script_out}"),
+        (false, true) => format!("{tag} {}", row.prompt),
+        (false, false) => format!("{tag} {}\n\n[脚本 {} 输出]\n{script_out}", row.prompt, row.script.trim()),
     };
     let reply = match agent.run(&session, &prompt).await {
         Ok(r) => r,
@@ -3443,7 +3472,7 @@ async fn run_cron_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClie
     }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
-    for row in store.cron_due(mk, "qq:", cron::is_due_now)? {
+    for (row, due) in store.cron_due(mk, "qq:")? {
         store.cron_mark_run(row.id, mk)?;
         let target = match channel::qq::Target::parse(&row.target) {
             Some(t) => t,
@@ -3457,11 +3486,11 @@ async fn run_cron_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClie
         let c = client.clone();
         tokio::spawn(async move {
             // 执行失败（agent/模型错误）→ 10s 后重试一次
-            let mut result = exec_cron_job(&cfg2, &row).await;
+            let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                result = exec_cron_job(&cfg2, &row).await;
+                result = exec_cron_job(&cfg2, &row, due).await;
             }
             let (mut text, media) = result;
             if text.starts_with("出错:") {
@@ -3505,7 +3534,7 @@ async fn run_cron_wecom(
     }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
-    for row in store.cron_due(mk, "wecom:", cron::is_due_now)? {
+    for (row, due) in store.cron_due(mk, "wecom:")? {
         store.cron_mark_run(row.id, mk)?;
         let target = match channel::wecom::Target::parse(&row.target) {
             Some(t) => t,
@@ -3519,11 +3548,11 @@ async fn run_cron_wecom(
         let c = client.clone();
         tokio::spawn(async move {
             // 执行失败（agent/模型错误）→ 10s 后重试一次
-            let mut result = exec_cron_job(&cfg2, &row).await;
+            let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                result = exec_cron_job(&cfg2, &row).await;
+                result = exec_cron_job(&cfg2, &row, due).await;
             }
             let (mut text, media) = result;
             if text.starts_with("出错:") {
@@ -3690,7 +3719,7 @@ async fn run_cron_weixin(
     }
     let store = store::Store::open(&cfg.db_path())?;
     let mk = cron::minute_key();
-    for row in store.cron_due(mk, "weixin:", cron::is_due_now)? {
+    for (row, due) in store.cron_due(mk, "weixin:")? {
         store.cron_mark_run(row.id, mk)?;
         let target = match channel::weixin::Target::parse(&row.target) {
             Some(t) => t,
@@ -3703,11 +3732,11 @@ async fn run_cron_weixin(
         let cfg2 = cfg.clone();
         let c = client.clone();
         tokio::spawn(async move {
-            let mut result = exec_cron_job(&cfg2, &row).await;
+            let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                result = exec_cron_job(&cfg2, &row).await;
+                result = exec_cron_job(&cfg2, &row, due).await;
             }
             let (mut text, media) = result;
             if text.starts_with("出错:") {
@@ -4444,6 +4473,57 @@ mod tests {
         let p2 = crate::append_cron_local_output(&dir, 8, "* * * * *", "x").unwrap();
         assert!(p2.is_file() && p2 != p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cron_catchup_latest_only_and_no_double() {
+        use crate::store::Store;
+        // 固定时间基准（本地 2026-12-28 14:35），避免依赖真实当前分钟
+        let now: i64 = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            tm.tm_year = 2026 - 1900;
+            tm.tm_mon = 12 - 1;
+            tm.tm_mday = 28;
+            tm.tm_hour = 14;
+            tm.tm_min = 35;
+            tm.tm_isdst = -1;
+            (libc::mktime(&mut tm) as i64) / 60
+        };
+        let p = std::env::temp_dir().join(format!("lyzbot_croncatchup_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let s = Store::open(&p).unwrap();
+        // 一条每日 09:30 的 local 任务（cron_add 会把 last_run 初始化为创建时刻）
+        let id = s.cron_add("30 9 * * *", "测试补跑", "local", "").unwrap();
+        // 新任务不补跑创建前的历史命中：last_run=now → 无 due
+        s.cron_mark_run(id, now).unwrap();
+        assert_eq!(s.cron_due(now, "local").unwrap().len(), 0);
+
+        // 模拟服务停了 3 天：上次在 12-25 09:30 触发过
+        let fake_last = now - 3 * 1440;
+        s.cron_mark_run(id, fake_last).unwrap();
+        // tick 1：只补最近一次命中（latest-only = 今天 09:30），不是 3 条积压
+        let due = s.cron_due(now, "local").unwrap();
+        assert_eq!(due.len(), 1, "停 3 天只应补 1 次");
+        let (row, hit) = &due[0];
+        assert_eq!(row.id, id);
+        assert_eq!(now - hit, 5 * 60 + 5, "应补今天 09:30 那次，滞后 5h05m");
+        // 别的通道前缀不拿 local 任务
+        assert_eq!(s.cron_due(now, "qq:").unwrap().len(), 0);
+
+        // 补跑后 last_run 推进到当前分钟 → 下一 tick（含同分钟再次 tick）不再触发
+        s.cron_mark_run(id, now).unwrap();
+        assert_eq!(s.cron_due(now, "local").unwrap().len(), 0);
+        assert_eq!(s.cron_due(now + 1, "local").unwrap().len(), 0);
+
+        // 准点场景：last_run 在命中前 1 分钟 → 命中恰好一次；跑完同分钟不双发
+        s.cron_mark_run(id, hit - 1).unwrap();
+        assert_eq!(s.cron_due(*hit, "local").unwrap().len(), 1);
+        s.cron_mark_run(id, *hit).unwrap();
+        assert_eq!(s.cron_due(*hit, "local").unwrap().len(), 0);
+
+        drop(s);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
