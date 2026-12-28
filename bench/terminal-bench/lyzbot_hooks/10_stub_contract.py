@@ -91,6 +91,9 @@ def norm(lang, line):
                 depth -= 1
                 if seen and depth == 0:
                     return l[: i + 1].strip()
+    # 其他语言：截到第一个 '{' 为止——声明行和同一行的实现体解耦，避免改写函数体误报
+    if "{" in l:
+        l = l[: l.index("{")]
     return l.strip()
 
 
