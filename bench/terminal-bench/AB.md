@@ -63,3 +63,4 @@ python3 bench/terminal-bench/analyze.py tb2-lyzbot-results/<job> [--compare <bas
 | 2026-12-25 | tb2-lyzbot-round4 | (v0.5.1 前后) | 0.720 (18/25) | **基线** |
 | 2026-12-26 | tb2-lyzbot-abhi3 | df28828 (0.5.3, **reasoning_effort=high**) | 3 题子集 0.667 (2/3) | 上轮 ↓3 题重测：polyglot-rust-c ✅、rstan-to-pystan ✅（low 档 665s 被超时杀 → high 779s/30 term 通过）、model-extraction-relu-logits ❌（20 行只对上 19 行，row 8 符号错） |
 | 2026-12-26 | tb2-lyzbot-ab-df28828 | df28828 (0.5.3) | 0.720 (18/25) | ↑caffe-cifar-10 / extract-moves-from-video / pytorch-model-recovery；↓model-extraction-relu-logits / polyglot-rust-c / rstan-to-pystan。cmp 全 0（基线 44/24/15 次），0 TIMEOUT，用时 72min |
+| 2026-12-28 | tb2-lyzbot-ab-sysrule1 | 9b64653 + 系统规则（用户点头当轮即执行，不重复确认） | 0.680 (17/25) | 对比 round4 -1 题（噪声内）：↑pytorch-model-recovery；↓db-wal-recovery / mteb-retrieve；1 TIMEOUT caffe-cifar-10（3137s 撞 2400s 限）。同期 τ-bench airline 40/43 vs 42/44 基线，user simulator 噪声大 |
