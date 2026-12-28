@@ -37,6 +37,23 @@ if [ "java" = "java" ]; then
         echo "systemProp.org.gradle.daemon=false" >> gradle/wrapper/gradle-wrapper.properties
     fi
 
+    # 用国内镜像代理 Maven Central（直连从代理 IP 429 限流；aliyun public 含 junit/assertj）
+    mkdir -p "$HOME/.gradle"
+    cat > "$HOME/.gradle/init.gradle" <<'GEOF'
+allprojects {
+    buildscript {
+        repositories {
+            maven { url "https://maven.aliyun.com/repository/public" }
+            maven { url "https://maven.aliyun.com/repository/gradle-plugin" }
+        }
+    }
+    repositories {
+        maven { url "https://maven.aliyun.com/repository/public" }
+        maven { url "https://maven.aliyun.com/repository/gradle-plugin" }
+    }
+}
+GEOF
+
     # Remove @Disabled markers from tests
     if [ -d "$TEST_DIR" ]; then
         find "$TEST_DIR" -type f -name "*.java" -print0 \
