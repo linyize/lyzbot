@@ -21,7 +21,11 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
 cp tools/*.py ~/.lyzbot/tools/
 PY="$(command -v python3)"
 for f in templates/tools/*.json; do
-  sed -e "s|{PYTHON}|$PY|g" -e "s|{LYZBOT_TOOLS}|$HOME/.lyzbot/tools|g" "$f" > ~/.lyzbot/tools/"$(basename "$f")"
+  sed -e "s|{PYTHON}|$PY|g" -e "s|{LYZBOT_TOOLS}|$HOME/.lyzbot/tools|g" "$f" > ~/.lyzbot/tools/$(basename "$f")
+done
+# macOS 原生工具（clipboard/notify/say/mdfind/open）只在 mac 上装
+for f in templates/tools-macos/*.json; do
+  sed -e "s|{PYTHON}|$PY|g" -e "s|{LYZBOT_TOOLS}|$HOME/.lyzbot/tools|g" "$f" > ~/.lyzbot/tools/$(basename "$f")
 done
 lyzbot init
 lyzbot doctor
