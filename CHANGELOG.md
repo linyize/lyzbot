@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`expand_tilde("~")` 越界 panic（0.5.12 回归）**：`src/native_tools.rs` 的 `expand_tilde` 用 `p[2..]` 取前缀，当路径恰好是 `"~"` 时（len=1）越界 panic（`start byte index 2 is out of bounds`），tokio worker 线程 panic 导致整个工具调用回合中断（audit 不落盘）。触发面：`search_files` 不传 `path`（默认就是 `"~"`，**最常见调用**）、`find_files` 的 `dirs` 含 `"~"`、`ssh_exec` 的 key/`macos` 的 only_in/open 目标是 `~`。修法：`p == "~"` 单独返回 home，`~/` 前缀走 `strip_prefix("~/")`。+2 单测（`expand_tilde_bare_and_prefix_no_panic`、`find_files_accepts_bare_tilde_dir`），233 单测全过
+
 ## [0.5.12] - 2026-12-30
 
 ### Added

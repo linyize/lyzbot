@@ -215,9 +215,12 @@ fn iarg(args: &Value, k: &str) -> Option<i64> {
 }
 
 fn expand_tilde(p: &str) -> PathBuf {
-    if p == "~" || p.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(home).join(p[2..].trim_start_matches('/'));
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if p == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = p.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(p)
@@ -1144,6 +1147,25 @@ mod tests {
             let e = macos(&json!({"action": "say", "text": "hi", "rate": "abc"})).await.unwrap_err();
             assert!(e.contains("rate 必须是整数"), "{e}");
         }
+    }
+
+    #[test]
+    fn expand_tilde_bare_and_prefix_no_panic() {
+        // 回归：旧写法 p[2..] 在 p == "~" 时越界 panic（0.5.12 实测 read_file/find_files path="~" 崩）
+        let home = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap());
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/"), home);
+        assert_eq!(expand_tilde("~/a/b"), home.join("a/b"));
+        assert_eq!(expand_tilde("~x"), PathBuf::from("~x"));
+        assert_eq!(expand_tilde(""), PathBuf::from(""));
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+    }
+
+    #[tokio::test]
+    async fn find_files_accepts_bare_tilde_dir() {
+        // dirs=["~"] 走 expand_tilde("~")，不应 panic（max=1 → 命中 60 即停，不扫全树）
+        let out = find_files(&json!({"dirs": ["~"], "max": 1}));
+        assert!(out.is_ok(), "find_files(dirs=[\"~\"]) 应正常返回: {out:?}");
     }
 
     #[test]
