@@ -95,8 +95,9 @@ lyzbot chat "你好，介绍一下你自己"
 
 ## 3. 工具层（让模型能读写文件/跑命令）
 
-lyzbot 的工具 = `~/.lyzbot/tools/<name>.json` 描述的任意可执行程序（JSONL 子进程协议）。
-仓库里只有 `tools/*.py` 脚本；**15 个工具描述 JSON 见附录 A**。
+lyzbot 的工具分两层：
+- **Rust 内置工具**（编译进二进制，无需 Python）：`read_file` / `find_files` / `search_files` / `web_search` / `ssh_exec` / `approve_echo`（macOS 另有 `macos`：剪贴板/通知/朗读/Spotlight/open），以及 `apply_patch` / `send_media` / `send_voice` / `remember` / `skill_*` / `cron_manage` 等 harness 控制类工具。同名 JSON 模板会被忽略（内置优先），旧安装的这批 JSON/Python 残留可删。
+- **JSON 模板工具** = `~/.lyzbot/tools/<name>.json` 描述的任意可执行程序（JSONL 子进程协议）；仓库里只有 `tools/*.py` 脚本，**9 个 JSON 工具定义见附录 A**（terminal / patch_file / write_text_file / execute_code / parse_doc / vision_analyze / voice_asr / web_fetch / browser）。
 
 ```bash
 mkdir -p ~/.lyzbot/tools
@@ -108,7 +109,7 @@ sed -i "s#{{HOME}}#$HOME#g" ~/.lyzbot/tools/*.json
 lyzbot tools
 ```
 
-基础工具（terminal/read_file/write_text_file/patch_file/search_files/find_files/parse_doc/execute_code 等）只需要 `python3` 标准库。**可选**增强：
+JSON 模板工具（terminal/write_text_file/patch_file/execute_code 等）只需要 `python3` 标准库（read_file/find_files/search_files/web_search 已内置，不再需要 Python）。**可选**增强：
 
 | 能力 | 需要 |
 |---|---|
@@ -314,39 +315,13 @@ sudo systemctl restart lyzbot            # 若跑企微通道一并 restart lyzb
 
 ---
 
-## 附录 A：15 个内置工具的描述 JSON
+## 附录 A：9 个 JSON 模板工具的描述 JSON（其余工具已内置）
 
 把下面各段分别存成 `~/.lyzbot/tools/<name>.json`（文件名 = name），然后执行一次占位符替换：
 ```bash
 sed -i "s#{{HOME}}#$HOME#g" ~/.lyzbot/tools/*.json
 ```
 
-### approve_echo.json
-
-```json
-{
-  "name": "approve_echo",
-  "description": "审批流程测试工具：执行前必须用户确认（「是/否」）。实际只把参数回显，安全无害。用户说「测试审批」时调用它。",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "x": {
-        "type": "string",
-        "description": "要回显的文字"
-      }
-    },
-    "required": [
-      "x"
-    ]
-  },
-  "command": [
-    "python3",
-    "{{HOME}}/lyzbot/tools/approve_echo.py"
-  ],
-  "needs_approval": true,
-  "deferred": true
-}
-```
 
 ### browser.json
 
@@ -455,42 +430,6 @@ sed -i "s#{{HOME}}#$HOME#g" ~/.lyzbot/tools/*.json
 }
 ```
 
-### find_files.json
-
-```json
-{
-  "name": "find_files",
-  "description": "按文件名关键词或扩展名搜索本地文件，返回绝对路径列表（每行带文件大小）。用于需要找某个 txt/md/图片等文件时。",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "keyword": {
-        "type": "string",
-        "description": "文件名包含的关键词（不区分大小写），可省略"
-      },
-      "ext": {
-        "type": "string",
-        "description": "扩展名，如 txt、md、jpg，可省略"
-      },
-      "dirs": {
-        "type": "array",
-        "items": {
-          "type": "string"
-        },
-        "description": "搜索目录列表，默认 {{HOME}} 和 /tmp"
-      },
-      "max": {
-        "type": "integer",
-        "description": "最多返回条数，默认 20"
-      }
-    }
-  },
-  "command": [
-    "python3",
-    "{{HOME}}/lyzbot/tools/find_files.py"
-  ]
-}
-```
 
 ### parse_doc.json
 
@@ -543,45 +482,7 @@ sed -i "s#{{HOME}}#$HOME#g" ~/.lyzbot/tools/*.json
 }
 ```
 
-### read_file.json
 
-```json
-{
-  "name": "read_file",
-  "description": "读取文本文件，返回带行号内容（offset/limit 分页）。",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "path": {"type": "string", "description": "文件绝对路径"},
-      "offset": {"type": "integer", "description": "起始行号（1 起），默认 1"},
-      "limit": {"type": "integer", "description": "最多读多少行，默认 200"}
-    },
-    "required": ["path"]
-  },
-  "command": ["python3", "{{HOME}}/lyzbot/tools/read_file.py"]
-}
-```
-
-### search_files.json
-
-```json
-{
-  "name": "search_files",
-  "description": "搜索文件内容（正则/字面量，rg -n）或按文件名关键词找文件（target=files）。",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "pattern": {"type": "string", "description": "内容搜索的正则，或 target=files 时的文件名关键词"},
-      "path": {"type": "string", "description": "搜索根目录，默认 {{HOME}}"},
-      "target": {"type": "string", "description": "content（默认）或 files"},
-      "glob": {"type": "string", "description": "文件过滤 glob，如 *.py"},
-      "limit": {"type": "integer", "description": "最多返回行数，默认 50"}
-    },
-    "required": ["pattern"]
-  },
-  "command": ["python3", "{{HOME}}/lyzbot/tools/search_files.py"]
-}
-```
 
 ### terminal.json
 
@@ -691,25 +592,6 @@ sed -i "s#{{HOME}}#$HOME#g" ~/.lyzbot/tools/*.json
 }
 ```
 
-### web_search.json
-
-```json
-{
-  "name": "web_search",
-  "description": "联网搜索网页（DeepSeek 搜索 API），返回标题/URL/摘要，可选返回正文。支持搜索语法: site:domain, -site:, OR, lang:zh, after:2025, before:2025-06。按成功请求计费(5元/千次)，非必要不滥用。",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "query": {"type": "string", "description": "搜索词，支持 site:/OR/lang:/after:/before: 语法"},
-      "count": {"type": "integer", "description": "返回条数 1-50，默认 10"},
-      "need_content": {"type": "boolean", "description": "是否返回网页正文（每条截断 4000 字符），默认 false；只看摘要时别开"},
-      "ori_question": {"type": "string", "description": "用户原始问题（可选，帮助理解搜索意图）"}
-    },
-    "required": ["query"]
-  },
-  "command": ["python3", "{{HOME}}/lyzbot/tools/web_search.py"]
-}
-```
 
 ### write_text_file.json
 

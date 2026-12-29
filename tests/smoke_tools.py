@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""独立冒烟测试新加的 4 个工具（terminal/read_file/patch_file/search_files）"""
+"""独立冒烟测试 Python 工具（terminal/patch_file/write_text_file）；
+read_file/find_files/search_files/web_search/ssh_exec/approve_echo/macos 已内置为 Rust（见 src/native_tools.rs 单测）"""
 import json, subprocess, os, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,15 +22,9 @@ check("terminal 输出+stderr+退出码", r["ok"] and "hello" in r["text"] and "
 r = call("terminal", {"command": "true && sleep 5", "timeout": 1})
 check("terminal 超时", not r["ok"] and "超时" in r["text"], r)
 
-# read_file
+# patch_file（write_text_file 也会用到 _syntax）
 tf = "/tmp/lyzbot_tooltest.txt"
 open(tf, "w").write("line1\nline2\nline3\nline4\n")
-r = call("read_file", {"path": tf, "offset": 2, "limit": 2})
-check("read_file 行号+分页", "2|line2" in r["text"] and "3|line3" in r["text"] and "4|" not in r["text"], r)
-r = call("read_file", {"path": "/nope/none"})
-check("read_file 不存在报错", not r["ok"], r)
-
-# patch_file
 r = call("patch_file", {"path": tf, "old_string": "line3", "new_string": "LINE-3"})
 check("patch_file 替换", r["ok"] and "LINE-3" in open(tf).read(), r)
 r = call("patch_file", {"path": tf, "old_string": "lineNOPE", "new_string": "x"})
@@ -40,13 +35,6 @@ check("patch_file 不唯一拒绝", not r["ok"] and "不唯一" in r["text"], r)
 r = call("patch_file", {"path": tf, "old_string": "dup", "new_string": "D", "replace_all": True})
 check("patch_file replace_all", r["ok"] and open(tf).read() == "D D D\n", r)
 
-# search_files
-open("/tmp/lyzbot_s1.py", "w").write("# needle_xyz marker\nprint(1)\n")
-r = call("search_files", {"pattern": "needle_xyz", "path": "/tmp", "glob": "*.py"})
-check("search_files 内容搜索", "needle_xyz" in r["text"], r)
-r = call("search_files", {"pattern": "lyzbot_s1", "path": "/tmp", "target": "files"})
-check("search_files 文件名搜索", "lyzbot_s1.py" in r["text"], r)
-
-os.remove(tf); os.remove("/tmp/lyzbot_s1.py")
+os.remove(tf)
 print("=== 工具冒烟 " + ("全部通过 ===" if ok else "有失败 ==="))
 exit(0 if ok else 1)

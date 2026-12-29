@@ -507,7 +507,7 @@ impl<'a> Agent<'a> {
         }
         let mut schemas = self.tools.schemas();
         // 服务端已下发 deepseek_web_search / deepseek_read_url 时，本地 web_search 与其同源
-        // （web_search.py 调的也是 DeepSeek /v1/tools/search），不再重复下发，避免模型面对两套搜索工具混淆；
+        // （内置 web_search 调的也是 DeepSeek /v1/tools/search），不再重复下发，避免模型面对两套搜索工具混淆；
         // web_fetch 保留（多了直连 HTTP / Playwright 渲染降级，服务端 read_url 做不到）
         dedupe_web_tools(&mut schemas, self.cfg.model.web_tools);
         schemas.push(builtin_apply_patch_schema());

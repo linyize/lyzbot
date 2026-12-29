@@ -35,6 +35,8 @@ pub struct ToolDef {
     pub mcp: Option<(String, String)>,
     /// 工具协议版本（JSON 的 "protocol" 字段，缺省 1；≠ TOOL_PROTOCOL 的在 discover 时跳过）
     pub protocol: u32,
+    /// true = 内置（Rust 原生实现，见 native_tools.rs）：不经子进程协议，command 为空
+    pub native: bool,
 }
 
 pub struct ToolRegistry {
@@ -44,7 +46,8 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn discover(dir: &Path) -> Result<Self> {
-        let mut defs = Vec::new();
+        // 内置（native）工具优先注册；同名 JSON 模板被忽略（旧安装的 Python 残留可删）
+        let mut defs = crate::native_tools::defs();
         let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
         if let Some(parent) = dir.parent() {
             dirs.extend(crate::plugins::plugin_subdirs(parent, "tools"));
@@ -74,8 +77,15 @@ impl ToolRegistry {
                             );
                             continue;
                         }
-                        if defs.iter().any(|x: &ToolDef| x.name == name) {
-                            tracing::warn!("跳过重名工具 {name}（{}）", p.display());
+                        if let Some(ex) = defs.iter().find(|x| x.name == name) {
+                            if ex.native {
+                                tracing::info!(
+                                    "工具 {name} 已内置，忽略 {}（内置优先）",
+                                    p.display()
+                                );
+                            } else {
+                                tracing::warn!("跳过重名工具 {name}（{}）", p.display());
+                            }
                             continue;
                         }
                         let command: Vec<String> = v["command"]
@@ -94,6 +104,7 @@ impl ToolRegistry {
                             deferred: v["deferred"].as_bool().unwrap_or(false),
                             mcp: None,
                             protocol: proto,
+                            native: false,
                         });
                     }
                     Err(e) => {
@@ -120,6 +131,7 @@ impl ToolRegistry {
                                 deferred: false,
                                 mcp: Some((sc.name.clone(), t.name)),
                                 protocol: TOOL_PROTOCOL,
+                                native: false,
                             });
                         }
                     }
@@ -179,6 +191,16 @@ impl ToolRegistry {
             if let Some(msg) = sleep_guard(command, bg) {
                 return Err(anyhow!(msg));
             }
+        }
+        // 内置（native）工具：进程内直接执行（不 spawn 子进程，不走 JSONL 协议）
+        if def.native {
+            let t = effective_timeout(self.timeout, &args);
+            return match tokio::time::timeout(t, crate::native_tools::call(name, &args)).await {
+                Ok(r) => r.map_err(|m| anyhow!("工具 {name} 返回失败: {m}")),
+                Err(_) => Err(anyhow!(
+                    "工具 {name} 超时（已强制终止）。该调用是否已经产生副作用未知：重试前先用只读方式确认状态（ls/cat/查进程等），不要原样再跑一遍"
+                )),
+            };
         }
         // 文件写前快照（write_text_file / patch_file）：改之前备份旧内容，可 /rollback 恢复
         crate::snapshot::backup_for_tool(name, arguments);

@@ -20,6 +20,7 @@ mod gate;
 mod mcp;
 mod ctrlframe;
 mod memory;
+mod native_tools;
 mod model;
 mod plugins;
 mod qqbind;

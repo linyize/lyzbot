@@ -23,10 +23,6 @@ PY="$(command -v python3)"
 for f in templates/tools/*.json; do
   sed -e "s|{PYTHON}|$PY|g" -e "s|{LYZBOT_TOOLS}|$HOME/.lyzbot/tools|g" "$f" > ~/.lyzbot/tools/$(basename "$f")
 done
-# macOS 原生工具（clipboard/notify/say/mdfind/open）只在 mac 上装
-for f in templates/tools-macos/*.json; do
-  sed -e "s|{PYTHON}|$PY|g" -e "s|{LYZBOT_TOOLS}|$HOME/.lyzbot/tools|g" "$f" > ~/.lyzbot/tools/$(basename "$f")
-done
 lyzbot init
 lyzbot doctor
 ```
@@ -123,11 +119,13 @@ bash scripts/upgrade-macos.sh --service com.lyzbot.weixin
 | 默认 shell | `terminal` 默认登录 shell `$SHELL -lc`（白名单 bash/zsh/sh/dash/ksh）；`login_shell=false` 退化 `-c` 提速 |
 | 环境持久化 | 工具状态用 `sys.executable -c` 写 JSON，**不用 GNU `env -0`**（BSD env 没有 `-0`） |
 
-工具本体都是纯 Python 的 JSONL 子进程（`tools/*.py`），只要机器有 `python3` 就能跑；外部依赖都先 `shutil.which` 探测、缺了报错不崩：
+read_file / find_files / search_files / web_search / ssh_exec / approve_echo 和 macOS 原生 `macos`（clipboard/notify/say/mdfind/open）已内置进二进制，无需 Python。（本版起 macOS 上自动注册 `macos` 工具，旧 `templates/tools-macos/` 安装步骤已删。）
+
+其余工具本体是纯 Python 的 JSONL 子进程（`tools/*.py`），只要机器有 `python3` 就能跑；外部依赖都先 `shutil.which` 探测、缺了报错不崩：
 
 | 工具 | 外部依赖 | 安装 |
 |---|---|---|
-| `search_files.py` | 优先 `rg`；没有回退 `grep -rn` / `find -name`（BSD 都有） | `brew install ripgrep`（可选） |
+| `search_files`（内置） | 优先 `rg`；没有回退 `grep -rn` / `find -name`（BSD 都有） | `brew install ripgrep`（可选） |
 | `parse_doc.py` | `pdftotext` | `brew install poppler` |
 | `browser.py` | playwright + Chrome | `pip install playwright` |
 | `tts.py` / `voice_asr.py` | `ffmpeg` | `brew install ffmpeg` |
