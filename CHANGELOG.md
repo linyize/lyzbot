@@ -8,6 +8,7 @@
 - **INSTALL-macos.md §7「工具层环境适配」**：工具进程环境链（plist PATH / shell_env 快照 / `{PYTHON}` 占位符 / 登录 shell / 不用 `env -0`）、外部依赖表（rg/pdftotext/playwright/ffmpeg）、BSD vs GNU 命令对照（`sed -i ''`、无 `timeout`/`date -d`/`stat -c`/`xargs -r` 等）、新工具自检清单；顺带修正 §6「睡眠期间 cron 不补跑」的过期表述（0.5.9+ 已有 latest-only 补跑）
 
 ### Added
+- **Homebrew tap**：`linyize/homebrew-lyzbot`（`Formula/lyzbot.rb`，0.5.11：macOS universal + Linux x64；`brew tap linyize/lyzbot && brew install lyzbot`，caveats 给工具模板初始化命令；linux-arm64 待 0.5.12 补 on_arm）
 - **macOS 原生工具 `macos`**：`tools/macos_native.py` + `templates/tools-macos/macos.json`（模板单独放 tools-macos 目录，只有 INSTALL-macos.md 的安装循环会装，Linux/Windows 不装）。actions：`clipboard_get`/`clipboard_set`（pbpaste/pbcopy）、`notify`（osascript display notification，可选 subtitle/sound）、`say`（离线 TTS → `~/.lyzbot/media/say/*.aiff`）、`mdfind`（Spotlight，可选 only_in/limit）、`open`（可指定 app）。非 macOS 统一返回「仅支持 macOS」；外部命令全部 `shutil.which` 检查、超时用 Python 参不用 `timeout` 命令。`tests/verify_macos_native_tool.py` 20 项（mock subprocess 验 argv 拼装 + 门禁 + 参数校验，Linux CI 可跑）
 - **自升级按 CPU 架构选资产**：`asset_name_for(os, arch, ver)` + `arch_here()`（`cfg!(target_arch)`，x86_64→x64 / aarch64→arm64；macOS 恒 universal）。发布资产新增 `lyzbot-linux-arm64-<ver>.tar.gz`（CI 用 GitHub 托管 arm64 runner `ubuntu-22.04-arm`，校验 `uname -m == aarch64`）与 `lyzbot-windows-arm64-<ver>.zip`（windows-latest 交叉编 `aarch64-pc-windows-msvc`）；单测补 arm64 命名断言；e2e `verify_update.sh` 按 `uname -m` 造对应资产；README 平台表补两行 arm64
 

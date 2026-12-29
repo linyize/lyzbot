@@ -57,6 +57,12 @@
 
 `lyzbot update` 自动按当前系统+CPU 架构挑对应资产（macOS 恒 universal）。
 
+macOS / Linux 也可用 Homebrew：
+
+```bash
+brew tap linyize/lyzbot && brew install lyzbot
+```
+
 安装/配置详细步骤见平台文档：
 [INSTALL.md（Linux）](INSTALL.md) · [INSTALL-windows.md](INSTALL-windows.md) · [INSTALL-macos.md](INSTALL-macos.md) · [UPGRADE-windows.md](UPGRADE-windows.md)
 
