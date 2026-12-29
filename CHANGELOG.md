@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Docs
+- **INSTALL-macos.md §7「工具层环境适配」**：工具进程环境链（plist PATH / shell_env 快照 / `{PYTHON}` 占位符 / 登录 shell / 不用 `env -0`）、外部依赖表（rg/pdftotext/playwright/ffmpeg）、BSD vs GNU 命令对照（`sed -i ''`、无 `timeout`/`date -d`/`stat -c`/`xargs -r` 等）、新工具自检清单；顺带修正 §6「睡眠期间 cron 不补跑」的过期表述（0.5.9+ 已有 latest-only 补跑）
+
 ### Added
 - **自升级按 CPU 架构选资产**：`asset_name_for(os, arch, ver)` + `arch_here()`（`cfg!(target_arch)`，x86_64→x64 / aarch64→arm64；macOS 恒 universal）。发布资产新增 `lyzbot-linux-arm64-<ver>.tar.gz`（CI 用 GitHub 托管 arm64 runner `ubuntu-22.04-arm`，校验 `uname -m == aarch64`）与 `lyzbot-windows-arm64-<ver>.zip`（windows-latest 交叉编 `aarch64-pc-windows-msvc`）；单测补 arm64 命名断言；e2e `verify_update.sh` 按 `uname -m` 造对应资产；README 平台表补两行 arm64
 

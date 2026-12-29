@@ -102,7 +102,44 @@ bash scripts/upgrade-macos.sh --service com.lyzbot.weixin
 
 ## 6. 已知限制
 
-- **睡眠/合盖期间 cron 不执行**，唤醒后不会自动补跑（当前无补偿机制；重要定时任务建议配合 `caffeinate` 或改到服务器跑）
+- **睡眠/合盖期间 cron 不执行**；唤醒后会按「latest-only 补跑」把停机期间错过的**最近一次**补发一次（0.5.9+，回看窗口 7 天，更早的不补）
 - 定时用本地时区（不硬编码 UTC），符合预期
 - Apple Silicon 与 Intel 用同一个 universal 二进制；不要混用 `x86_64` 专版
 - 崩溃报告在 `~/Library/Logs/DiagnosticReports/`
+
+## 7. 工具层环境适配（写/改工具与脚本前先看）
+
+**① 工具进程的环境从哪来**（launchd 不读 `~/.zshrc`，环境要自己搭）
+
+| 环节 | 机制 |
+|---|---|
+| 服务进程 PATH | `lyzbot service install` 生成的 plist 内置 `PATH`（含 `/opt/homebrew/bin`、`/usr/local/bin`）和 `LANG=en_US.UTF-8`；改 PATH 要重装/改 plist 后 `launchctl kickstart -k` |
+| 交互终端的环境 | `terminal.py` 首次调用跑一次 `$SHELL -lic` 抓登录环境，缓存到 `~/.lyzbot/shell_env.json`（7 天过期）——解决「服务里 python3 是系统 3.9 不是 conda」；命令自身的 env 优先级最后覆盖快照 |
+| 解释器 / 工具目录 | 工具 JSON 模板里的 `{PYTHON}`、`{LYZBOT_TOOLS}` 占位符安装时替换成**绝对路径**（`command -v python3`）；不靠 shebang、不靠 PATH |
+| 默认 shell | `terminal` 默认登录 shell `$SHELL -lc`（白名单 bash/zsh/sh/dash/ksh）；`login_shell=false` 退化 `-c` 提速 |
+| 环境持久化 | 工具状态用 `sys.executable -c` 写 JSON，**不用 GNU `env -0`**（BSD env 没有 `-0`） |
+
+工具本体都是纯 Python 的 JSONL 子进程（`tools/*.py`），只要机器有 `python3` 就能跑；外部依赖都先 `shutil.which` 探测、缺了报错不崩：
+
+| 工具 | 外部依赖 | 安装 |
+|---|---|---|
+| `search_files.py` | 优先 `rg`；没有回退 `grep -rn` / `find -name`（BSD 都有） | `brew install ripgrep`（可选） |
+| `parse_doc.py` | `pdftotext` | `brew install poppler` |
+| `browser.py` | playwright + Chrome | `pip install playwright` |
+| `tts.py` / `voice_asr.py` | `ffmpeg` | `brew install ffmpeg` |
+| `vision_analyze.py` / `web_fetch.py` | 无（纯 Python + HTTP） | — |
+
+**② 系统命令差异（BSD coreutils）——GNU 写法在 mac 上会挂**
+
+| 别写（GNU） | 改法 |
+|---|---|
+| `sed -i 's/a/b/' f` | `sed -i '' 's/a/b/' f`（或 Python 改文件） |
+| `timeout 10 cmd` | Python `subprocess.run(..., timeout=10)` 或 `gtimeout`（coreutils） |
+| `date -d '…'` | Python `datetime` / BSD `date -v` |
+| `stat -c '%s'` | `stat -f '%z'` / Python `os.stat` |
+| `grep -P` | 普通 grep / `rg` / Python `re` |
+| `find -printf` / `xargs -r` | `-exec` / 去掉 `-r`（BSD xargs 没这选项） |
+| `sort -V` / `tac` / `env -0` | Python 排序 / 反转 / `env` 逐行解析 |
+| `readlink -f` / `realpath` | 新系统才有；用 Python `os.path.realpath` |
+
+**新工具自检清单**：路径用 `pathlib`/`os.path.expanduser`；命令超时用 Python 参数不用 `timeout` 命令；shell 片段只用 POSIX 公共集；外部命令先 `which` 并给 `brew install xxx` 提示；不依赖 GNU 专属 flag。
