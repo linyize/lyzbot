@@ -14,11 +14,15 @@ ck(){ if eval "$2"; then echo "✅ $1"; pass=$((pass+1)); else echo "❌ $1"; fa
 
 $B init >/dev/null 2>&1
 
-# 按平台造「新版 9.9.9」假二进制 + 对应资产（linux tar.gz / macos zip）
+# 按平台+架构造「新版 9.9.9」假二进制 + 对应资产
 if [ "$(uname -s)" = Darwin ]; then
   ASSET="lyzbot-macos-universal-9.9.9.zip"; DIRN="lyzbot-macos-universal"
 else
-  ASSET="lyzbot-linux-x64-9.9.9.tar.gz"; DIRN="lyzbot-linux-x64"
+  case "$(uname -m)" in
+    aarch64|arm64) ARCH=arm64 ;;
+    *) ARCH=x64 ;;
+  esac
+  ASSET="lyzbot-linux-$ARCH-9.9.9.tar.gz"; DIRN="lyzbot-linux-$ARCH"
 fi
 mkdir -p "$T/new/$DIRN"
 cat > "$T/new/$DIRN/lyzbot" <<'EOF'

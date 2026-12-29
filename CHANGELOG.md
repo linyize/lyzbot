@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **自升级按 CPU 架构选资产**：`asset_name_for(os, arch, ver)` + `arch_here()`（`cfg!(target_arch)`，x86_64→x64 / aarch64→arm64；macOS 恒 universal）。发布资产新增 `lyzbot-linux-arm64-<ver>.tar.gz`（CI 用 GitHub 托管 arm64 runner `ubuntu-22.04-arm`，校验 `uname -m == aarch64`）与 `lyzbot-windows-arm64-<ver>.zip`（windows-latest 交叉编 `aarch64-pc-windows-msvc`）；单测补 arm64 命名断言；e2e `verify_update.sh` 按 `uname -m` 造对应资产；README 平台表补两行 arm64
+
 ## [0.5.11] - 2026-12-29
 
 ### Added

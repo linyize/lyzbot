@@ -61,14 +61,33 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 // ───────────────────────── asset 命名 ─────────────────────────
 
-/// 平台 → release 资产名（CI：lyzbot-linux-x64 / lyzbot-macos-universal / lyzbot-windows-x64）
-pub fn asset_name_for(os: &str, version: &str) -> String {
+/// 平台 → release 资产名。os: linux|macos|windows；arch: x64|arm64（macOS 恒 universal）
+pub fn asset_name_for(os: &str, arch: &str, version: &str) -> String {
     let v = version.trim_start_matches('v');
     match os {
-        "linux" => format!("lyzbot-linux-x64-{v}.tar.gz"),
+        "linux" => format!("lyzbot-linux-{arch}-{v}.tar.gz"),
         "macos" => format!("lyzbot-macos-universal-{v}.zip"),
-        "windows" => format!("lyzbot-windows-x64-{v}.zip"),
-        _ => format!("lyzbot-{os}-{v}.tar.gz"),
+        "windows" => format!("lyzbot-windows-{arch}-{v}.zip"),
+        _ => format!("lyzbot-{os}-{arch}-{v}.tar.gz"),
+    }
+}
+
+/// 编译期 CPU 架构名（x64 / arm64；其它原样小写）
+pub fn arch_here() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else if cfg!(target_arch = "riscv64") {
+        "riscv64"
+    } else if cfg!(target_arch = "loongarch64") {
+        "loongarch64"
+    } else {
+        "unknown"
     }
 }
 
@@ -80,7 +99,7 @@ pub fn asset_name_here(version: &str) -> String {
     } else {
         "linux"
     };
-    asset_name_for(os, version)
+    asset_name_for(os, arch_here(), version)
 }
 
 /// 可执行文件名（解包后找它）
@@ -929,10 +948,15 @@ mod tests {
 
     #[test]
     fn asset_names_per_platform() {
-        assert_eq!(asset_name_for("linux", "0.5.11"), "lyzbot-linux-x64-0.5.11.tar.gz");
-        assert_eq!(asset_name_for("linux", "v0.5.11"), "lyzbot-linux-x64-0.5.11.tar.gz");
-        assert_eq!(asset_name_for("macos", "0.5.11"), "lyzbot-macos-universal-0.5.11.zip");
-        assert_eq!(asset_name_for("windows", "0.5.11"), "lyzbot-windows-x64-0.5.11.zip");
+        assert_eq!(asset_name_for("linux", "x64", "0.5.11"), "lyzbot-linux-x64-0.5.11.tar.gz");
+        assert_eq!(asset_name_for("linux", "arm64", "0.5.11"), "lyzbot-linux-arm64-0.5.11.tar.gz");
+        assert_eq!(asset_name_for("linux", "x64", "v0.5.11"), "lyzbot-linux-x64-0.5.11.tar.gz");
+        assert_eq!(asset_name_for("macos", "x64", "0.5.11"), "lyzbot-macos-universal-0.5.11.zip");
+        assert_eq!(asset_name_for("macos", "arm64", "0.5.11"), "lyzbot-macos-universal-0.5.11.zip");
+        assert_eq!(asset_name_for("windows", "x64", "0.5.11"), "lyzbot-windows-x64-0.5.11.zip");
+        assert_eq!(asset_name_for("windows", "arm64", "0.5.11"), "lyzbot-windows-arm64-0.5.11.zip");
+        // 当前编译目标必须是 x64 或 arm64（CI 只出这两种）
+        assert!(matches!(arch_here(), "x64" | "arm64"));
     }
 
     #[test]

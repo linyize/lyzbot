@@ -50,8 +50,12 @@
 | 平台 | 资产 |
 |---|---|
 | Linux x86_64（glibc 2.35+，Ubuntu 22.04+ / Debian 12+） | `lyzbot-linux-x64-<ver>.tar.gz` |
+| Linux arm64（glibc 2.35+，树莓派 4/5 64 位、鲲鹏/飞腾等国产 ARM 服务器） | `lyzbot-linux-arm64-<ver>.tar.gz` |
 | Windows x64 | `lyzbot-windows-x64-<ver>.zip` |
+| Windows arm64 | `lyzbot-windows-arm64-<ver>.zip` |
 | macOS universal2（x86_64 + arm64） | `lyzbot-macos-universal-<ver>.zip` |
+
+`lyzbot update` 自动按当前系统+CPU 架构挑对应资产（macOS 恒 universal）。
 
 安装/配置详细步骤见平台文档：
 [INSTALL.md（Linux）](INSTALL.md) · [INSTALL-windows.md](INSTALL-windows.md) · [INSTALL-macos.md](INSTALL-macos.md) · [UPGRADE-windows.md](UPGRADE-windows.md)
