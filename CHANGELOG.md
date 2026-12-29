@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-12-29
+
 ### Added
 - **版本自检 + 自升级（`lyzbot update`）**：消费 GitHub Release（`linyize/lyzbot`，不碰版本号/tag/发版）。
   - CLI：`lyzbot update --check`（有新版退出码 3）/ `lyzbot update [--yes]` / `--version X.Y.Z`（可降级）/ `--rollback`（换回 `<exe>.prev`）；
@@ -385,7 +387,12 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.11...HEAD
+[0.5.11]: https://github.com/linyize/lyzbot/compare/v0.5.10...v0.5.11
+[0.5.10]: https://github.com/linyize/lyzbot/compare/v0.5.9...v0.5.10
+[0.5.9]: https://github.com/linyize/lyzbot/compare/v0.5.8...v0.5.9
+[0.5.8]: https://github.com/linyize/lyzbot/compare/v0.5.7...v0.5.8
+[0.5.7]: https://github.com/linyize/lyzbot/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/linyize/lyzbot/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/linyize/lyzbot/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/linyize/lyzbot/compare/v0.5.3...v0.5.4
