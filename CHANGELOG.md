@@ -4,14 +4,16 @@
 
 ## [Unreleased]
 
-### Docs
-- **INSTALL-macos.md §7「工具层环境适配」**：工具进程环境链（plist PATH / shell_env 快照 / `{PYTHON}` 占位符 / 登录 shell / 不用 `env -0`）、外部依赖表（rg/pdftotext/playwright/ffmpeg）、BSD vs GNU 命令对照（`sed -i ''`、无 `timeout`/`date -d`/`stat -c`/`xargs -r` 等）、新工具自检清单；顺带修正 §6「睡眠期间 cron 不补跑」的过期表述（0.5.9+ 已有 latest-only 补跑）
+## [0.5.12] - 2026-12-30
 
 ### Added
 - **7 个工具改为 Rust 内置（`src/native_tools.rs`，进程内直调，不再起 Python 子进程）**：`read_file` / `find_files` / `search_files` / `web_search` / `ssh_exec` / `approve_echo` / `macos`(仅 macOS 注册)。实现方式：`ToolDef` 新增 `native: bool`，`ToolRegistry::discover` 先注册内置 defs，同名 JSON 模板被忽略（info 日志「已内置」）；`ToolRegistry::call` 对 native 直接 `tokio::time::timeout` 包住进程内调用。审批语义不变（`ssh_exec`/`approve_echo` 仍 `needs_approval=true`，`approve_echo` 仍 `deferred=true`；审批/并行/子代理逻辑都按 def 字段走，自动生效）。行为对齐旧 Python：read_file 行号/60000 字截断/「[共 N 行]」、find_files 跳过目录+4 层深+60 上限+「路径\tN 字节」、search_files rg/grep/find 回退与输出尾标、web_search 输出格式逐字一致 + `api_base` 去尾 `/v1` + 每行渲染与 30000 字头尾截断、ssh_exec machines.json 门控/错误文案/sh 引号/55000 字裁剪（GBK 回退改为 UTF-8 lossy；超时不再带部分输出）、macos 六个 action 的 argv 与报错文案。web_search 的 key/base 走 `Config::load()`（支持 profile；旧 Python 是硬编码 `~/.lyzbot/config.toml`）。删除对应 `tools/*.py` 7 个、`templates/tools/*.json` 6 个、`templates/tools-macos/`、`tests/verify_macos_native_tool.py`（换 Rust 单测 12 个）；`tests/smoke_tools.py` 只测剩余 Python 工具；INSTALL/README/INSTALL-macos 附录与说明同步（附录 A 从 15 个降为 9 个）。`browser` 仍 Python（依赖 playwright，不迁）
-- **Homebrew tap**：`linyize/homebrew-lyzbot`（`Formula/lyzbot.rb`，0.5.11：macOS universal + Linux x64；`brew tap linyize/lyzbot && brew install lyzbot`，caveats 给工具模板初始化命令；linux-arm64 待 0.5.12 补 on_arm）
-- **macOS 原生工具 `macos`**：`tools/macos_native.py` + `templates/tools-macos/macos.json`（模板单独放 tools-macos 目录，只有 INSTALL-macos.md 的安装循环会装，Linux/Windows 不装）。actions：`clipboard_get`/`clipboard_set`（pbpaste/pbcopy）、`notify`（osascript display notification，可选 subtitle/sound）、`say`（离线 TTS → `~/.lyzbot/media/say/*.aiff`）、`mdfind`（Spotlight，可选 only_in/limit）、`open`（可指定 app）。非 macOS 统一返回「仅支持 macOS」；外部命令全部 `shutil.which` 检查、超时用 Python 参不用 `timeout` 命令。`tests/verify_macos_native_tool.py` 20 项（mock subprocess 验 argv 拼装 + 门禁 + 参数校验，Linux CI 可跑）
+- **Homebrew tap**：`linyize/homebrew-lyzbot`（`Formula/lyzbot.rb`：macOS universal + Linux x64/arm64；`brew tap linyize/lyzbot && brew install lyzbot`，caveats 给工具模板初始化命令；`brew upgrade lyzbot` 或用 `lyzbot update` 自升级）
+- **macOS 原生工具 `macos`**（Rust 内置，见上条）：`clipboard_get`/`clipboard_set`（pbpaste/pbcopy）、`notify`（osascript display notification，可选 subtitle/sound）、`say`（离线 TTS → `~/.lyzbot/media/say/*.aiff`）、`mdfind`（Spotlight，可选 only_in/limit）、`open`（可指定 app）。仅 macOS 目标注册（Linux/Windows 不出现在工具列表）；`say` 输出走 `<data_dir>/media/say`；单测在 `native_tools::tests`（非 mac 平台验门禁，mac 平台验参数校验）
 - **自升级按 CPU 架构选资产**：`asset_name_for(os, arch, ver)` + `arch_here()`（`cfg!(target_arch)`，x86_64→x64 / aarch64→arm64；macOS 恒 universal）。发布资产新增 `lyzbot-linux-arm64-<ver>.tar.gz`（CI 用 GitHub 托管 arm64 runner `ubuntu-22.04-arm`，校验 `uname -m == aarch64`）与 `lyzbot-windows-arm64-<ver>.zip`（windows-latest 交叉编 `aarch64-pc-windows-msvc`）；单测补 arm64 命名断言；e2e `verify_update.sh` 按 `uname -m` 造对应资产；README 平台表补两行 arm64
+
+### Docs
+- **INSTALL-macos.md §7「工具层环境适配」**：工具进程环境链（plist PATH / shell_env 快照 / `{PYTHON}` 占位符 / 登录 shell / 不用 `env -0`）、外部依赖表（rg/pdftotext/playwright/ffmpeg）、BSD vs GNU 命令对照（`sed -i ''`、无 `timeout`/`date -d`/`stat -c`/`xargs -r` 等）、新工具自检清单；顺带修正 §6「睡眠期间 cron 不补跑」的过期表述（0.5.9+ 已有 latest-only 补跑）
 
 ## [0.5.11] - 2026-12-29
 
@@ -396,7 +398,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.11...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.12...HEAD
+[0.5.12]: https://github.com/linyize/lyzbot/compare/v0.5.11...v0.5.12
 [0.5.11]: https://github.com/linyize/lyzbot/compare/v0.5.10...v0.5.11
 [0.5.10]: https://github.com/linyize/lyzbot/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/linyize/lyzbot/compare/v0.5.8...v0.5.9
