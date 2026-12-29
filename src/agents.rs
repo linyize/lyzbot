@@ -5422,6 +5422,7 @@ mod tests {
             max_verify_nudges: None,
             goal_max_rounds: None,
             curator: None,
+            update: None,
             mcp_servers: vec![],
             sandbox: None,
             approvals_mode: None,

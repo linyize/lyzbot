@@ -33,6 +33,7 @@ mod progress;
 mod steer;
 mod store;
 mod subagents;
+mod update;
 mod tools;
 
 #[derive(Subcommand)]
@@ -312,6 +313,21 @@ enum Cmd {
     Resume,
     /// 状态一览：配置 / 模型 / 通道 / 会话与 cron 计数 / 工具技能 / 常驻服务 / 是否暂停
     Status,
+    /// 自检版本 + 自升级（消费 GitHub Release；默认只查不装）
+    Update {
+        /// 只检查有没有新版（有新版退出码 3；适合脚本）
+        #[arg(long)]
+        check: bool,
+        /// 不交互确认，直接安装
+        #[arg(long)]
+        yes: bool,
+        /// 安装指定版本（如 0.5.10，可降级）
+        #[arg(long)]
+        version: Option<String>,
+        /// 回滚到上一个版本（<exe>.prev）
+        #[arg(long)]
+        rollback: bool,
+    },
     /// 技能生命周期维护（curator）：status | run [--apply] | archive <名> | restore <名> | pin/unpin <名> | adopt <名|--all> | ledger | backup | rollback <ts>
     Curator {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1204,6 +1220,12 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 println!("（当前未处于暂停状态）");
             }
         }
+        Cmd::Update { check, yes, version, rollback } => {
+            let code = update::cli_update(check, yes, version.as_deref(), rollback).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Cmd::Status => {
             let prof = if config::profile().is_empty() { "default".to_string() } else { config::profile() };
             let dir = config::data_dir();
@@ -1402,6 +1424,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                 });
             }
+            // /update 版本检查 ticker：间隔到了查 GitHub；有新版通知最近会话（auto_apply 则装完重启）
+            let last_target_u: Arc<std::sync::Mutex<Option<channel::qq::Target>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            {
+                let cfg_u = cfg.clone();
+                let c_u = client.clone();
+                let t_u = last_target_u.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_UPDATE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(600u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        let (text, restart) = match update::tick(&cfg_u, &config::home_dir_default()).await {
+                            update::TickAction::None => continue,
+                            update::TickAction::Notify(t) => (t, false),
+                            update::TickAction::AppliedRestart(t) => (t, true),
+                        };
+                        let tgt = t_u.lock().unwrap().clone();
+                        if let Some(t) = tgt {
+                            if let Err(e) = c_u.send(&t, "", &text).await {
+                                tracing::warn!("版本通知发送失败: {e}");
+                            }
+                        } else {
+                            tracing::info!("有新版本但还没有会话目标可通知");
+                        }
+                        if restart {
+                            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                            match update::trigger_restart_all() {
+                                Ok(u) => tracing::info!("自动升级后重启服务: {}", u.join(" ")),
+                                Err(e) => tracing::warn!("自动升级后重启失败: {e}"),
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1427,6 +1484,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                     };
                     let sess0 = inb.target.session_key();
+                    *last_target_u.lock().unwrap() = Some(inb.target.clone());
                     // 内联按钮点击（INTERACTION_CREATE）→ 直接答复审批 / 选择题
                     if let Some(click) = inb.click {
                         if let Some(pend) = pend2.lock().await.remove(&sess0) {
@@ -1470,6 +1528,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             }
                         }
                         continue;
+                    }
+                    // /update 自升级（三通道共用 helper）：装完发回复再延迟重启
+                    match maybe_handle_update_cmd(&cfg2, &inb.content).await {
+                        UpdateCmdReply::NotCmd => {}
+                        UpdateCmdReply::Text(r) => {
+                            let _ = c2.send(&inb.target, &inb.msg_id, &r).await;
+                            continue;
+                        }
+                        UpdateCmdReply::TextThenRestart(r) => {
+                            let _ = c2.send(&inb.target, &inb.msg_id, &r).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            if let Err(e) = trigger_self_restart(&inb.target.session_key()) {
+                                tracing::warn!(%sess0, "升级后触发重启失败: {e}");
+                            }
+                            continue;
+                        }
                     }
                     // /stop 停止指令：中断本会话在跑的任务
                     if exec::is_stop_command(&inb.content) {
@@ -1846,6 +1920,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                 });
             }
+            // /update 版本检查 ticker（企微）
+            let last_target_u: Arc<std::sync::Mutex<Option<channel::wecom::Target>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            {
+                let cfg_u = cfg.clone();
+                let c_u = client.clone();
+                let t_u = last_target_u.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_UPDATE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(600u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        let (text, restart) = match update::tick(&cfg_u, &config::home_dir_default()).await {
+                            update::TickAction::None => continue,
+                            update::TickAction::Notify(t) => (t, false),
+                            update::TickAction::AppliedRestart(t) => (t, true),
+                        };
+                        let tgt = t_u.lock().unwrap().clone();
+                        if let Some(t) = tgt {
+                            if let Err(e) = c_u.send_proactive(&t, &text).await {
+                                tracing::warn!("版本通知发送失败(企微): {e}");
+                            }
+                        } else {
+                            tracing::info!("有新版本但还没有会话目标可通知");
+                        }
+                        if restart {
+                            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                            match update::trigger_restart_all() {
+                                Ok(u) => tracing::info!("自动升级后重启服务: {}", u.join(" ")),
+                                Err(e) => tracing::warn!("自动升级后重启失败: {e}"),
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -1871,6 +1980,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                     };
                     let sess0 = inb.target.session_key();
+                    *last_target_u.lock().unwrap() = Some(inb.target.clone());
                     // 模板卡片按钮点击（template_card_event）→ 直接答复审批 / 选择题（卡片已由通道层更新）
                     if let Some(click) = inb.click {
                         if let Some(pend) = pend2.lock().await.remove(&sess0) {
@@ -1909,6 +2019,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             }
                         }
                         continue;
+                    }
+                    // /update 自升级（同 QQ，企微）
+                    match maybe_handle_update_cmd(&cfg2, &inb.content).await {
+                        UpdateCmdReply::NotCmd => {}
+                        UpdateCmdReply::Text(r) => {
+                            let _ = c2.respond(&inb.req_id, &r).await;
+                            continue;
+                        }
+                        UpdateCmdReply::TextThenRestart(r) => {
+                            let _ = c2.respond(&inb.req_id, &r).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            if let Err(e) = trigger_self_restart(&inb.target.session_key()) {
+                                tracing::warn!(%sess0, "升级后触发重启失败(企微): {e}");
+                            }
+                            continue;
+                        }
                     }
                     // /stop 停止指令：中断本会话在跑的任务
                     if exec::is_stop_command(&inb.content) {
@@ -2284,6 +2410,41 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                 });
             }
+            // /update 版本检查 ticker（微信）
+            let last_target_u: Arc<std::sync::Mutex<Option<channel::weixin::Target>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            {
+                let cfg_u = cfg.clone();
+                let c_u = client.clone();
+                let t_u = last_target_u.clone();
+                tokio::spawn(async move {
+                    let tick = std::env::var("LYZBOT_UPDATE_TICK_SECS")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(600u64).max(1);
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
+                        let (text, restart) = match update::tick(&cfg_u, &config::home_dir_default()).await {
+                            update::TickAction::None => continue,
+                            update::TickAction::Notify(t) => (t, false),
+                            update::TickAction::AppliedRestart(t) => (t, true),
+                        };
+                        let tgt = t_u.lock().unwrap().clone();
+                        if let Some(t) = tgt {
+                            if let Err(e) = c_u.send_proactive(&t, &text).await {
+                                tracing::warn!("版本通知发送失败(微信): {e}");
+                            }
+                        } else {
+                            tracing::info!("有新版本但还没有会话目标可通知");
+                        }
+                        if restart {
+                            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                            match update::trigger_restart_all() {
+                                Ok(u) => tracing::info!("自动升级后重启服务: {}", u.join(" ")),
+                                Err(e) => tracing::warn!("自动升级后重启失败: {e}"),
+                            }
+                        }
+                    }
+                });
+            }
             let cfg2 = cfg.clone();
             let c2 = client.clone();
             let pend2 = pending.clone();
@@ -2309,6 +2470,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                     };
                     let sess0 = inb.target.session_key();
+                    *last_target_u.lock().unwrap() = Some(inb.target.clone());
                     // 主人白名单（config.owners 非空时生效）
                     if !cfg2.owners.is_empty() && !cfg2.owners.iter().any(|o| o == &inb.sender) {
                         tracing::warn!(%sess0, "非主人消息已忽略(微信): sender={}", inb.sender);
@@ -2327,6 +2489,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             }
                         }
                         continue;
+                    }
+                    // /update 自升级（同 QQ，微信）
+                    match maybe_handle_update_cmd(&cfg2, &inb.content).await {
+                        UpdateCmdReply::NotCmd => {}
+                        UpdateCmdReply::Text(r) => {
+                            let _ = c2.respond(&inb.target, &inb.context_token, &r).await;
+                            continue;
+                        }
+                        UpdateCmdReply::TextThenRestart(r) => {
+                            let _ = c2.respond(&inb.target, &inb.context_token, &r).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            if let Err(e) = trigger_self_restart(&inb.target.session_key()) {
+                                tracing::warn!(%sess0, "升级后触发重启失败(微信): {e}");
+                            }
+                            continue;
+                        }
                     }
                     // /stop 停止指令：中断本会话在跑的任务
                     if exec::is_stop_command(&inb.content) {
@@ -3298,6 +3476,56 @@ fn trigger_self_restart(target: &str) -> Result<()> {
     }
 }
 
+/// /update 命令处理结果（三通道共用）
+enum UpdateCmdReply {
+    NotCmd,
+    Text(String),
+    TextThenRestart(String),
+}
+
+/// 处理 `/update`（=立即升级）/ `/update check`（只查）/ `/升级` / `/更新检查`；非 update 命令返回 NotCmd。
+/// 异步：下载/校验都在这里做；成功安装后由调用方发回复再 trigger_self_restart。
+async fn maybe_handle_update_cmd(cfg: &config::Config, text: &str) -> UpdateCmdReply {
+    let t = text.trim();
+    let low = t.to_ascii_lowercase();
+    let is_check = low == "/update check" || t == "/更新检查";
+    let is_cmd = is_check || low == "/update" || t == "/升级" || t == "/更新";
+    if !is_cmd {
+        return UpdateCmdReply::NotCmd;
+    }
+    let base = config::home_dir_default();
+    if is_check {
+        return match update::run_check(&base, true).await {
+            Ok(o) => UpdateCmdReply::Text(format!(
+                "当前 {} → 最新 {}{}",
+                o.current,
+                o.latest,
+                if o.newer { "，回复 /update 升级" } else { "（已是最新）" }
+            )),
+            Err(e) => UpdateCmdReply::Text(format!("检查失败: {e}")),
+        };
+    }
+    let rel = match update::fetch_latest().await {
+        Ok(r) => r,
+        Err(e) => return UpdateCmdReply::Text(format!("升级失败（查最新版本失败）: {e}")),
+    };
+    if !update::is_newer(&rel.version, update::current_version()) {
+        return UpdateCmdReply::Text(format!(
+            "已是最新 {}（GitHub 最新 {}）",
+            update::current_version(),
+            rel.version
+        ));
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return UpdateCmdReply::Text(format!("升级失败（取当前路径失败）: {e}")),
+    };
+    match update::apply_release(cfg, &rel, &exe, &base).await {
+        Ok(msg) => UpdateCmdReply::TextThenRestart(format!("✅ {msg}\n♻️ 约 2 秒后重启服务生效。")),
+        Err(e) => UpdateCmdReply::Text(format!("升级失败: {e}")),
+    }
+}
+
 /// 取走重启通知文件（只取自己通道前缀的；别的通道的不动）
 fn take_restart_notify(prefix: &str) -> Option<String> {
     let p = config::data_dir().join("restart_notify.json");
@@ -4128,6 +4356,7 @@ mod tests {
             max_verify_nudges: None,
             goal_max_rounds: None,
             curator: None,
+            update: None,
             mcp_servers: vec![],
             sandbox: None,
             approvals_mode: None,

@@ -65,6 +65,9 @@ pub struct Config {
     /// 技能生命周期维护（curator）
     #[serde(default)]
     pub curator: Option<CuratorCfg>,
+    /// 版本自检 / 自升级（见 src/update.rs）
+    #[serde(default)]
+    pub update: Option<UpdateCfg>,
     /// 沙箱语义档（学 Codex SandboxPolicy）：read-only / workspace-write（默认）/ danger-full-access
     #[serde(default)]
     pub sandbox: Option<String>,
@@ -138,6 +141,20 @@ pub struct CuratorCfg {
     pub archive_after_days: Option<u64>,
     #[serde(default)]
     pub interval_hours: Option<u64>,
+}
+
+/// 版本自检/自升级配置（都可省；默认：间隔 24h、自动安装关、镜像=内置公共 gh 代理）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct UpdateCfg {
+    /// 自动检查间隔小时数（默认 24；0 = 关自动检查，仅手动 `lyzbot update`）
+    #[serde(default)]
+    pub check_interval_hours: Option<u64>,
+    /// 检查到新版后是否自动安装并重启（默认 false：只通知，等用户 /update）
+    #[serde(default)]
+    pub auto_apply: Option<bool>,
+    /// 下载镜像模板列表（`{url}` 或 `{filename}` 占位）；空/不设 = 内置默认
+    #[serde(default)]
+    pub mirrors: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

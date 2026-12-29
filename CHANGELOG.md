@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### Added
+- **版本自检 + 自升级（`lyzbot update`）**：消费 GitHub Release（`linyize/lyzbot`，不碰版本号/tag/发版）。
+  - CLI：`lyzbot update --check`（有新版退出码 3）/ `lyzbot update [--yes]` / `--version X.Y.Z`（可降级）/ `--rollback`（换回 `<exe>.prev`）；
+  - 通道内：`/update`（=立即升级，装完发回复后延迟重启）/ `/update check`（只查不装），**QQ/企微/微信三通道共用**（`maybe_handle_update_cmd` + `/help` 已列）；
+  - 查新走 `api.github.com`（直连优先，reqwest 有 env 代理自动用；env `LYZBOT_UPDATE_API_BASE` 可覆盖，测试用）；
+  - 下载：直连（连接 5s 超时）→ `mirrors` 列表逐个回退（`{url}`/`{filename}` 模板；env `LYZBOT_UPDATE_MIRRORS` > `[update] mirrors` > 内置 gh 代理默认）；
+  - 校验：sha256 取自 API JSON 的 **asset `digest`**（不经过镜像，镜像投毒/传坏即拒装）；解包后新二进制干跑 `--version` 确认版本；坏包不动现网二进制；
+  - 替换：备份 `<exe>.prev` → 写同目录 `.new` → rename（换 inode，运行中进程无感，绕开 ETXTBSY）；`update_state.json` 记录 from/to/ts；
+  - 每天检查：三通道进程内 ticker（`LYZBOT_UPDATE_TICK_SECS` 默认 600）+ `<base>/.update_check.json` 的 `checked_at`（间隔制，默认 24h，`[update] check_interval_hours` 可改/0 关）+ O_EXCL 锁（4 个 unit 共享 base 目录，一天合计最多 1 次 API 请求）；有新版通知最近会话一次（`notified_version` 去重）；`[update] auto_apply=true` 时空闲直接装+重启（有在途回合则跳过本轮）；
+  - 重启：`update::trigger_restart_all`（Linux `systemd-run --user --no-block` 临时 unit `try-restart` 全部在跑的已装 unit；macOS `launchctl kickstart -k`）；
+  - 单测 7 个（semver/资产名/镜像模板/release JSON/sha256 校验/替换+回滚/due+锁+状态/找二进制）；e2e `tests/verify_update.sh` 17 项（mock GitHub API + mock 镜像/直连，假 9.9.9 二进制，含坏 sha 拒装与 rollback）；219 单测全过。
+
 ## [0.5.10] - 2026-12-29
 
 ### Added
