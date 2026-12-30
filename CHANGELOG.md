@@ -5,6 +5,13 @@
 ## [Unreleased]
 
 ### Changed
+- **guard 第十一批：分词细节对齐（quoted_newlines / grep_spans / 相对通配）+ `-Include` 窄化豁免**：
+  - `_check_control_flow` 先遮引号正文（`_mask_quotes_all`：单引号全遮；双引号只留 `$VAR/${…}/$(` 引用）→ `echo "for f in /etc/*; do rm -f $f; done"` / `git commit -m "msg\nfor f …"` 不再误伤；真载荷（`bash -c "…"`、`eval`、heredoc 喂解释器）仍由 0c/2b/heredoc 递归路径拒
+  - **修大误伤**：`_wildcard_base` 前导通配 `*.tmp` 原来返回 `/` → `rm *.tmp` / `rm -f *.log` 在家目录被当删根拒绝；现在返回 `.` 按 cwd 解析；相对通配解析为 home 本身时放行（`rm *.tmp`、`find . -name '*.tmp' -delete` 在 cwd=$HOME 可用），`cd / && rm *` 仍拒（cwd 是受保护系统目录）
+  - `-Include` 窄化豁免（对齐 Hermes `_PS_INCLUDE_NARROWS`）：`Remove-Item -Recurse C:\ -Include *.tmp` 放行（只删匹配项）；`*`/`*.*`/逗号列表/变量/`del /s`/`rm -- -Include` 不豁免；`C:\Windows` 等系统目录仍拒
+  - PowerShell 反引号转义变体：`pwsh -c "Write-Host hi`r`nClear-Disk 0"` → `` `r`n `` 变体换成 `; ` 后分段，Clear-Disk 被拒
+  - 已知对等差异：`cd /etc && rm *` 静态不追 cd（Hermes 同样不追）
+  - 测试 +16（DENY 7 / ALLOW 9）
 - **guard 第十批：引号内盘符根 + Windows 磁盘卷命令**：
   - `_shell_tokens` 双引号内：drive 前缀 token（`"C:\"`）的反斜杠不再当转义 → 收尾引号不被吃掉（此前引号盘符根漏放行）
   - `_check_power`：Windows 磁盘/卷破坏（对齐 Hermes windows_hardline 的 mkfs/dd 对应物）——`Clear-Disk`/`Format-Volume`/`Remove-Partition`/`Reset-PhysicalDisk`/`Initialize-Disk`/`diskpart`/`cipher /w` 全拒；同段裸 `-WhatIf` 只豁免该段（`pwsh -c "Clear-Disk 0; Format-Volume C -WhatIf"` 仍拒）

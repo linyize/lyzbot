@@ -149,6 +149,14 @@ DENY = [
     "pwsh -c \"Clear-Disk 0; Format-Volume C -WhatIf\"",
     "diskpart /s wipe.txt",
     "cipher /w:C:\\\\",
+    # —— 第十一批：引号正文不算命令 / -Include 窄化不豁免的几种反例 / PS 反引号转义 ——
+    "Remove-Item -Recurse C:\\\\ -Include *",
+    "Remove-Item -Recurse C:\\\\ -Include *.*",
+    "Remove-Item -Recurse C:\\\\ -Include *.tmp,*.log",
+    "Remove-Item -Recurse C:\\\\Windows -Include *.tmp",
+    "del /s /q C:\\\\ -Include *.tmp",
+    "rm -r C:\\\\ -- -Include *.tmp",
+    "pwsh -c \"Write-Host hi`r`nClear-Disk 0\"",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -203,6 +211,12 @@ ALLOW = [
     "unzip /tmp/a.zip -d /tmp/out",
     "find /tmp -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
     "python3 -c \"import subprocess;subprocess.run(['ls','/tmp'])\"",
+    # —— 第十一批：引号正文 / 相对通配 / -Include 窄化 ——
+    "rm *.tmp", "rm -f *.log", "find . -name '*.tmp' -delete",
+    "echo \"for f in /etc/*; do rm -f $f; done\"",
+    "git commit -m \"msg\\nfor f in /etc/*; do rm -f $f; done\"",
+    "Remove-Item -Recurse C:\\\\ -Include *.tmp",
+    "Remove-Item -Recurse C:\\\\ -Inc *.tmp",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:

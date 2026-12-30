@@ -116,6 +116,40 @@ _DYN_DEL_RE = re.compile(
 )
 
 
+def _mask_quotes_all(text):
+    """引号内正文遮成空格（保长度），但双引号里保留 $VAR/${...}/$( 引用——
+    供控制流正则用（对齐 Hermes quoted_newlines/grep_spans 的「引号内是数据」思路）：
+    - echo "for f in /etc/*; do rm -f $f; done" -> 只剩 $f，不误伤
+    - for f in /etc/*; do rm -f "$f"; done -> 保留 $f，循环体仍能识别
+    - 真会执行的引号载荷（bash -c ... / eval ... / heredoc 喂解释器）由 0c/2b/heredoc 路径另行递归扫"""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            j = text.find("'", i + 1)
+            if j == -1:
+                out.append(" " * (n - i))
+                break
+            out.append(" " * (j - i + 1))
+            i = j + 1
+            continue
+        if ch == '"':
+            j = text.find('"', i + 1)
+            if j == -1:
+                j = n
+            inner = text[i + 1:j]
+            masked = [" "] * len(inner)
+            for m in re.finditer(r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(", inner):
+                for k in range(m.start(), m.end()):
+                    masked[k] = inner[k]
+            out.append(ch + "".join(masked) + ('"' if j < n else ""))
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _mask_prose(text):
     """把「数据正文」（单引号整段、双引号里不含 $/` 的）遮成空格，供动态目标正则用—
     避免 echo "rm $X" 这类引号正文误伤，同时保留 rm "$X" 这种真的会展开的目标"""
@@ -289,10 +323,10 @@ def _is_protected(p, home):
 
 
 def _wildcard_base(tok):
-    """'/*' → '/'；'~/Downloads/*' → '~/Downloads'；无通配 → 原样"""
+    """'/*' → '/'；'~/Downloads/*' → '~/Downloads'；'*.tmp' → '.'（相对，按 cwd 解析）；无通配 → 原样"""
     for i, ch in enumerate(tok):
         if ch in "*?[":
-            return tok[:i] or "/"
+            return tok[:i] or "."
     return tok
 
 
@@ -424,6 +458,36 @@ def _cmd_index(toks):
     return None
 
 
+def _is_drive_root(p):
+    """盘符根（_norm 归一后的 C:\\ / C:）"""
+    return bool(re.fullmatch(r"(?i)[a-z]:[\\/]?", (p or "").strip()))
+
+
+def _ps_include_narrow(args):
+    """PowerShell -Include <字面模式> 窄化（对齐 Hermes _PS_INCLUDE_NARROWS）：仅豁免「盘符根递归删除」规则。
+    条件：有 -Include/-inc <pat> 或 -Include:<pat>；pat 是单个字面模式（不含 $ ` ( ) { } @、非逗号列表、
+    至少一个非 * ? . 的字面字符）；本段无 cmd /s、无 GNU --（那里 -Include 是文件名不是开关）。"""
+    if any(t.lower() == "/s" for t in args) or "--" in args:
+        return False
+    for i, a in enumerate(args):
+        low = a.lower()
+        pat = None
+        if low == "-include" or low == "-inc" or (low.startswith("-inc") and len(low) < len("-include") and low[:4] == "-inc"):
+            if i + 1 < len(args):
+                pat = args[i + 1]
+        elif ":" in low and low.startswith("-inc"):
+            pat = a.split(":", 1)[1]
+        if pat is None:
+            continue
+        pat = pat.strip("'\"")
+        if not pat or any(c in pat for c in "$`(){}@,"):
+            return False
+        if all(c in "*?." for c in pat):
+            return False
+        return True
+    return False
+
+
 def _check_delete_targets(toks, cwd, home, depth=0):
     ci = _cmd_index(toks)
     if ci is None:
@@ -436,6 +500,7 @@ def _check_delete_targets(toks, cwd, home, depth=0):
     # 可能是变量/false（$true 在 PowerShell 里也是可写变量），一律不豁免；且只对本段命令生效）
     if any(t.lower() == "-whatif" for t in toks[ci + 1:]):
         return None
+    narrow = _ps_include_narrow(toks[ci + 1:])
     for t in toks[ci + 1:]:
         if t.startswith("-") or _CMD_FLAG.match(t) or t in (".", "./"):
             continue
@@ -444,6 +509,12 @@ def _check_delete_targets(toks, cwd, home, depth=0):
             return f"删除目标含变量/命令替换（不可静态判定，且快照回滚盖不住）：{verb} {t}"
         cand = _norm(_wildcard_base(t), cwd)
         if _is_protected(cand, home):
+            # -Include 字面模式窄化的盘符根删除：只删匹配项（对齐 Hermes）——系统目录（C:\Windows）仍然拒
+            if narrow and _is_drive_root(cand):
+                continue
+            # 相对通配（rm *.tmp / rm -f *.log，cwd=家目录）：只删 cwd 的子项，不是删家目录本身
+            if t[:1] in "*?[" and cand == home:
+                continue
             return f"{verb} {t} → {cand}"
     return None
 
@@ -480,6 +551,10 @@ def _check_find(toks, cwd, home):
     for r in roots:
         cand = _norm(_wildcard_base(r), cwd)
         if _is_protected(cand, home):
+            # 相对根（. / ./sub / 相对 glob）解析到家目录本身：只删 cwd 子树（find . -name '*.tmp' -delete）
+            rel = not (r.startswith(("/", "~")) or _WIN_PATH.match(r) or _WIN_ENV.search(r))
+            if rel and cand == home:
+                continue
             return f"find {r} … 删除 → {cand}"
     return None
 
@@ -782,6 +857,10 @@ def _check_control_flow(text, cwd, home):
     """shell 控制流 / 管道 / 进程替换里的删除（受保护路径为源时）"""
     if not text or len(text) > 200_000:
         return None
+    # 引号正文是数据（对齐 Hermes quoted_newlines/grep_spans）：先遮掉再跑 `(?is)` 多行正则，
+    # 防 `echo "for f in /etc/*; do rm -f $f; done"` 这类打印文本误伤；
+    # 真会执行的引号载荷（bash -c '…' / eval "…" / heredoc 喂解释器）已由 2b/heredoc 路径提取后递归扫
+    text = _mask_quotes_all(text)
     # a) for VAR in <含受保护路径的词…>; do … $VAR … 删除 … done
     for m in re.finditer(r"(?is)\bfor\s+([A-Za-z_]\w*)\s+in\s+([^\n;|&]+)", text):
         var, words = m.group(1), m.group(2)
@@ -993,6 +1072,9 @@ def _expand_cmd_subst(s):
         return s
 
 
+_PS_BT_ESCAPE = re.compile(r"`[nr]")
+
+
 def _variants(cmd):
     """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开 / 字面量命令替换 / 隐形字符剥离与 tag 解码，及组合"""
     ans = _expand_ansi_c(cmd)
@@ -1017,6 +1099,10 @@ def _variants(cmd):
     ]
     for v in (cmd, ans, inv):
         out.extend(_expand_braces(v))
+    # PowerShell 反引号转义 `n `r（=CRLF）→ 语句分隔 ";"（仅 PowerShell/cmd 语境；变体只增不减，
+    # 原文本照常全扫，不会因此放行任何东西）
+    if re.search(r"(?i)\b(?:powershell|pwsh|cmd)\b", cmd) and _PS_BT_ESCAPE.search(cmd):
+        out.append(_PS_BT_ESCAPE.sub("; ", cmd))
     seen, res = set(), []
     for v in out:
         if v and v not in seen:
