@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 验证第 6 批：doctor/status 沙箱+execpolicy、export、apply_patch、快照回滚、较早工具输出压缩不影响短会话
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -17,7 +18,7 @@ run_chat() { # run_chat <scenario.json> <workdir>
   MPID=$!
   rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
   printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-  [ "${SANDBOX:-}" != "" ] && sed -i "1i sandbox = \"$SANDBOX\"" $T/.lyzbot/config.toml
+  [ "${SANDBOX:-}" != "" ] && prepend_line "sandbox = \"$SANDBOX\"" "$T/.lyzbot/config.toml"
   : > $T/req.jsonl
   (cd "$2" && $B chat "hi" >/dev/null 2>&1)
   kill $MPID 2>/dev/null; MPID=
@@ -56,7 +57,7 @@ cat > $T/.lyzbot/execpolicy.rules <<'EOF'
 allow echo
 forbidden rm | 删除禁止
 EOF
-sed -i '1i sandbox = "read-only"' $T/.lyzbot/config.toml
+prepend_line 'sandbox = "read-only"' "$T/.lyzbot/config.toml"
 ST=$($B status 2>&1)
 case "$ST" in *"沙箱: read-only"*"execpolicy: 2 条规则"*) echo "✅ B1 status 显示沙箱档与规则数";; *) echo "❌ B1 status 缺字段: $ST"; FAIL=1;; esac
 DOC=$($B doctor 2>&1)

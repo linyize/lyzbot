@@ -3,6 +3,7 @@
 #   A. 本机端点 → 自动 weak：探测 n_ctx 落缓存、run 日志标 weak、status 显示 weak（本机端点）
 #   B. 显式 tier="standard" 覆盖自动判定：status 显示 standard（config 指定）、run 不再标 weak
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE LYZBOT_HOME

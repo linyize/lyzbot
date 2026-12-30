@@ -3,6 +3,7 @@
 #   --check 退出码 3 / 直连失败→镜像1 升级成功 / 备份 .prev + update_state.json /
 #   --rollback / 坏 sha256 拒装 / 直连可用时不走镜像 / 无新版退出码 0
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 B=$R/target/release/lyzbot
 T=$(mktemp -d); export HOME=$T
 unset LYZBOT_PROFILE LYZBOT_UPDATE_API_BASE LYZBOT_UPDATE_MIRRORS LYZBOT_UPDATE_CHECK_HOURS
@@ -30,10 +31,13 @@ cat > "$T/new/$DIRN/lyzbot" <<'EOF'
 if [ "$1" = "--version" ]; then echo "lyzbot 9.9.9 (git deadbeef)"; else echo fake; fi
 EOF
 chmod +x "$T/new/$DIRN/lyzbot"
+ASSETFILE="$T/asset"
 if [ "$(uname -s)" = Darwin ]; then
-  (cd "$T/new" && zip -qr "$T/asset" "$DIRN")
+  # macOS 的 Info-ZIP 会给无扩展名输出自动追加 .zip，所以显式带后缀
+  ASSETFILE="$T/asset.zip"
+  (cd "$T/new" && zip -qr "$ASSETFILE" "$DIRN")
 else
-  tar -czf "$T/asset" -C "$T/new" "$DIRN"
+  tar -czf "$ASSETFILE" -C "$T/new" "$DIRN"
 fi
 
 mkdir -p "$T/.local/bin"
@@ -43,7 +47,7 @@ EXE="$T/.local/bin/lyzbot"
 
 start_mock(){ # $1=portfile 其余 env 已设
   rm -f "$1"
-  MOCK_ASSET="$ASSET" python3 "$R/tests/mock_update_server.py" "$T/asset" "$1" >/dev/null 2>&1 &
+  MOCK_ASSET="$ASSET" python3 "$R/tests/mock_update_server.py" "$ASSETFILE" "$1" >/dev/null 2>&1 &
   MPID=$!
   for i in $(seq 1 50); do [ -s "$1" ] && break; sleep 0.1; done
   PORT=$(cat "$1")

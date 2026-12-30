@@ -99,7 +99,7 @@ for i in $(seq 1 150); do grep -q '"/v2/users/u1/messages"' $T/qqlog.jsonl 2>/de
 sleep 0.5
 
 NREQ=$(grep -c . $T/qqreq.jsonl || true)
-if [ "$NREQ" = "1" ]; then echo "✅ B1 重推的同 msg_id 被去重 + 两条连发合并：3 条入站只触发 1 个模型回合"; else echo "❌ B1 模型请求数=$NREQ（应为 1）"; FAIL=1; fi
+if [ "$NREQ" = "1" ]; then echo "✅ B1 重推的同 msg_id 被去重 + 两条连发合并：3 条入站只触发 1 个模型回合"; else echo "❌ B1 模型请求数=${NREQ}（应为 1）"; FAIL=1; fi
 python3 - "$T/qqreq.jsonl" "$T/qqlog.jsonl" <<'PY' || FAIL=1
 import json, sys
 reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

@@ -45,7 +45,9 @@ except ImportError:  # Windows：msvcrt.locking 阻塞锁
         except Exception:
             pass
 
-PROFILE_DIR = os.path.expanduser("~/.lyzbot/browser_profile")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _paths
+PROFILE_DIR = os.path.join(_paths.data_dir(), "browser_profile")
 LOCK_FILE = os.path.join(tempfile.gettempdir(), "lyzbot_browser.lock")
 
 
@@ -58,7 +60,7 @@ def session_paths(name):
     if not _re.fullmatch(r"[A-Za-z0-9_-]{1,32}", n):
         raise ValueError("session 名只能 [A-Za-z0-9_-]，≤32 字符")
     return (
-        os.path.expanduser(f"~/.lyzbot/browser_profile_{n}"),
+        os.path.join(_paths.data_dir(), f"browser_profile_{n}"),
         os.path.join(tempfile.gettempdir(), f"lyzbot_browser_{n}.lock"),
     )
 

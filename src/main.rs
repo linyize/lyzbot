@@ -4642,9 +4642,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("tools")).unwrap();
         let cfg = test_cfg(&dir, 1);
         let store = crate::store::Store::open(&cfg.db_path()).unwrap();
-        // 起一个 setsid 的长任务（模拟 terminal background）
-        let child = std::process::Command::new("setsid")
-            .args(["sleep", "30077"])
+        // 起一个长任务（模拟 terminal background）。不依赖 setsid（macOS 默认没有）
+        let child = std::process::Command::new("sleep")
+            .args(["30077"])
             .spawn()
             .unwrap();
         let pid = child.id() as i64;

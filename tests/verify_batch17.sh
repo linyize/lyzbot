@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 验证子代理两项补齐：① 子代理内多个工具调用并行执行 ② 子代理步数上限跟 cfg.max_steps（不再硬编码 6）
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -88,6 +89,6 @@ if echo "$OUT" | grep -q "七步子代理结论" && ! echo "$OUT" | grep -q "步
 else
   echo "❌ B1 子代理 7 步失败"; echo "$OUT" | tail -3; FAIL=1
 fi
-NR=$(wc -l < $T/req.jsonl)
+NR=$(wc -l < $T/req.jsonl | tr -d ' ')
 if [ "$NR" = "10" ]; then echo "✅ B2 请求数=10（父1 + 子7轮工具+终答 + 父终答）"; else echo "❌ B2 请求数 $NR != 10"; FAIL=1; fi
 exit $FAIL

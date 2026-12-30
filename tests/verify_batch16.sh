@@ -2,6 +2,7 @@
 # 验证提速两项（学 Codex 共享 HTTP client + dsh Retry-After）：
 #   429 + Retry-After: 2 → 重试等待 ~2s（而不是默认 1s），最终成功
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -31,10 +32,10 @@ OUT=$(cd $W && timeout 30 $B chat "hi" 2>&1)
 RC=$?
 T1=$(date +%s%N)
 MS=$(( (T1 - T0) / 1000000 ))
-NREQ=$(wc -l < $T/req.jsonl)
+NREQ=$(wc -l < $T/req.jsonl | tr -d ' ')
 
 if [ $RC -eq 0 ] && echo "$OUT" | grep -q "好的"; then
-  echo "✅ B1 429 后重试成功，最终回复正常（requests=$NREQ）"
+  echo "✅ B1 429 后重试成功，最终回复正常（requests=${NREQ}）"
 else
   echo "❌ B1 重试后失败 rc=$RC out=$OUT"; echo "$OUT" | tail -3; exit 1
 fi

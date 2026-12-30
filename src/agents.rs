@@ -5195,37 +5195,69 @@ pub fn builtin_cron_manage_schema() -> serde_json::Value {
 
 /// 找出消息文本里引用的本地图片（来自 handle 层「已保存到: /path」标记），转成 data URL
 pub fn extract_image_data_urls(text: &str) -> Vec<String> {
-    use base64::Engine as _;
     let prefix = crate::config::data_dir().join("media");
-    let prefix_s = prefix.to_string_lossy().to_string();
+    extract_image_data_urls_in(&prefix, text)
+}
+
+/// 从文本里解析 `<media_dir>/...` 开头的图片路径并转成 data URL。
+/// 路径可能含空格（如 HOME=/Users/x y），所以不能只在第一个空格截断：
+/// 依次尝试在所有可能的结束符处切出的候选前缀（从长到短），
+/// 取第一个「以图片扩展名结尾且磁盘上可读」的。
+pub fn extract_image_data_urls_in(media_dir: &std::path::Path, text: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let prefix_s = media_dir.to_string_lossy().to_string();
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(pos) = rest.find(&prefix_s) {
         let tail = &rest[pos..];
-        let end = tail
-            .find(|c: char| c == ']' || c == ')' || c == '\n' || c == ' ' || c == '，' || c == '。')
-            .unwrap_or(tail.len());
-        let path = &tail[..end];
-        rest = &tail[end..];
-        let lower = path.to_ascii_lowercase();
-        let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-            "image/jpeg"
-        } else if lower.ends_with(".png") {
-            "image/png"
-        } else if lower.ends_with(".gif") {
-            "image/gif"
-        } else if lower.ends_with(".webp") {
-            "image/webp"
-        } else {
+        // 候选结束位置：每个分隔符之后 + 整段结尾
+        let mut cands: Vec<usize> = tail
+            .char_indices()
+            .filter(|(_, c)| matches!(c, ']' | ')' | '）' | '\n' | ' ' | '，' | '。'))
+            .map(|(i, _)| i)
+            .collect();
+        cands.push(tail.len());
+        // 长 → 短，跳过比最短分隔符还短的候选没必要
+        cands.sort_unstable_by(|a, b| b.cmp(a));
+        let mut hit: Option<(usize, &str, &str)> = None;
+        for end in cands {
+            let path = &tail[..end];
+            let lower = path.to_ascii_lowercase();
+            let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                "image/jpeg"
+            } else if lower.ends_with(".png") {
+                "image/png"
+            } else if lower.ends_with(".gif") {
+                "image/gif"
+            } else if lower.ends_with(".webp") {
+                "image/webp"
+            } else {
+                continue;
+            };
+            if let Ok(bytes) = std::fs::read(path) {
+                if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+                    continue;
+                }
+                hit = Some((end, mime, path));
+                break;
+            }
+        }
+        let Some((end, mime, path)) = hit else {
+            // 本段没有可用图片；越过紧跟的一个分隔符避免死循环
+            let adv = tail
+                .char_indices()
+                .skip(1)
+                .find(|(_, c)| matches!(c, ']' | ')' | '）' | '\n' | ' ' | '，' | '。'))
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or_else(|| tail.chars().next().map(|c| c.len_utf8()).unwrap_or(1));
+            rest = &tail[adv.max(1)..];
             continue;
         };
         if let Ok(bytes) = std::fs::read(path) {
-            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-                continue;
-            }
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             out.push(format!("data:{mime};base64,{b64}"));
         }
+        rest = &tail[end..];
     }
     out
 }
@@ -5421,6 +5453,33 @@ mod tests {
         std::fs::write(&p2, b"hi").unwrap();
         let text2 = format!("[用户发送了文件（b.txt），已保存到: {}]", p2.display());
         assert!(extract_image_data_urls(&text2).is_empty());
+    }
+
+    #[test]
+    fn extracts_image_with_spaces_in_path() {
+        // 回归：HOME / 数据目录含空格（如 macOS 的 "/Users/yz 1"）时图片仍要能被解析出来
+        let base = std::env::temp_dir().join(format!("lyzbot img sp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let media = base.join("my media");
+        let sub = media.join("sub dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let p = sub.join("a b.png");
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\nxx").unwrap();
+        let text = format!(
+            "文字说明 [用户发送了图片（a b.png），已保存到: {}] 后续文字",
+            p.display()
+        );
+        let urls = extract_image_data_urls_in(&media, &text);
+        assert_eq!(urls.len(), 1, "含空格路径应解析出 1 张图: {urls:?}");
+        assert!(urls[0].starts_with("data:image/png;base64,"));
+        // 文本末尾无分隔符也要能取到
+        let text_end = format!("图片: {}", p.display());
+        assert_eq!(extract_image_data_urls_in(&media, &text_end).len(), 1);
+        // 不存在的图片仍返回空（且不串到后面的路径）
+        let text_missing = format!("{} 不存在 {}", media.join("nope.png").display(), p.display());
+        let urls2 = extract_image_data_urls_in(&media, &text_missing);
+        assert_eq!(urls2.len(), 1, "应只命中真实存在的那张: {urls2:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
     #[tokio::test]
     async fn force_compact_noop_on_small_history() {

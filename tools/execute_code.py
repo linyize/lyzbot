@@ -17,7 +17,9 @@ import subprocess
 import sys
 from contextlib import redirect_stdout
 
-TOOLS_DIR = os.path.expanduser("~/.lyzbot/tools")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _paths
+TOOLS_DIR = os.path.join(_paths.data_dir(), "tools")
 
 
 def main():

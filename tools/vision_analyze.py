@@ -38,7 +38,9 @@ def main():
         b64 = base64.b64encode(open(img, "rb").read()).decode()
         url = f"data:{mime};base64,{b64}"
     try:
-        cfg = tomllib.load(open(os.path.expanduser("~/.lyzbot/config.toml"), "rb"))["model"]
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import _paths
+        cfg = tomllib.load(open(_paths.config_path(), "rb"))["model"]
         body = {
             "model": cfg["model"],
             "messages": [{"role": "user", "content": [

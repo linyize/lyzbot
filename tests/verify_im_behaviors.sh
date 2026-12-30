@@ -5,6 +5,7 @@
 #   C. 暂停态（lyzbot pause 挡 cron dispatch，resume 后补跑一次）
 # 全程 mock（mock_qq_gateway + mock_openai_full），隔离 HOME，不碰真实数据
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -93,7 +94,7 @@ if [ $? = 0 ]; then echo "✅ A QQ 长消息分片（多片、带 (i/n) 编号�
 # cron 表达式 = 5 分钟前的那个时刻（每日），last_run 拨回 3 天前 → 启动后 tick 应立即补跑一次并标 [定时任务补跑]
 make_missed_task() { # make_missed_task <home>
   local h=$1 hm_min hm_hour
-  read hm_min hm_hour <<< "$(date -d '-5 minutes' '+%M %H')"
+  read hm_min hm_hour <<< "$(mins_ago_hm 5)"
   HOME=$h $B cron add "$hm_min $hm_hour * * *" "补跑回归：直接原样回复：收到" "qq:c2c:u1" >/dev/null 2>&1
   python3 - "$h" <<'PY'
 import sqlite3, sys, time

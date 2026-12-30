@@ -2,6 +2,7 @@
 # 验证三件套：execpolicy 规则（allow/forbidden/拼接不放行）、read-only 沙箱语义、AGENTS.md 层级注入
 # 前置：临时 HOME 里放一个「terminal 永远 ask」的 hooks/approve 脚本，模拟真实 profile 的 smart approval
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -27,7 +28,7 @@ run_chat() { # run_chat <scenario.json> <workdir>
   MPID=$!
   rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
   printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-  [ "${SANDBOX:-}" != "" ] && sed -i "1i sandbox = \"$SANDBOX\"" $T/.lyzbot/config.toml
+  [ "${SANDBOX:-}" != "" ] && prepend_line "sandbox = \"$SANDBOX\"" "$T/.lyzbot/config.toml"
   : > $T/req.jsonl
   (cd "$2" && $B chat "hi" >/dev/null 2>&1)
   kill $MPID 2>/dev/null; MPID=

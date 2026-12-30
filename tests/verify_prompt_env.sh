@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 验证系统提示词新增段：环境块（时间/目录/系统/git）+ 并行调用 + 语言跟随 + 规则12-16
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
@@ -25,7 +26,8 @@ python3 - "$T/req.jsonl" "$REPO" <<'PY'
 import json, sys, re
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 s = recs[0]["messages"][0]["content"]
-repo = sys.argv[2]
+import os
+repo = os.path.realpath(sys.argv[2])  # macOS /tmp -> /private/tmp
 checks = [
     ("环境块", "[环境]" in s and "当前时间：" in s and "当前目录：" in s and "系统：" in s),
     ("时间像日期", bool(re.search(r"当前时间：20\d\d-\d\d-\d\d \d\d:\d\d", s))),

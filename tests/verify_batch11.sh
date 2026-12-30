@@ -70,7 +70,7 @@ c=sqlite3.connect(sys.argv[1])
 print(c.execute("SELECT COUNT(*) FROM messages WHERE session='local'").fetchone()[0])
 PY
 )
-if [ "$NC" = "2" ]; then echo "✅ A7 对话历史未变（/btw 不写入 messages 表）"; else echo "❌ A7 历史被写入（条数=$NC）"; FAIL=1; fi
+if [ "$NC" = "2" ]; then echo "✅ A7 对话历史未变（/btw 不写入 messages 表）"; else echo "❌ A7 历史被写入（条数=${NC}）"; FAIL=1; fi
 
 # ---------- B: QQ 通道 —— 主任务在跑时旁路提问立即回答、不打断、不进历史 ----------
 H=$T/hb; init_home $H

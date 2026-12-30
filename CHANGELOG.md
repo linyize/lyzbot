@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Fixed
+- **macOS 环境测试报告修复**（0.5.14 在 macOS 实测）：
+  - 图片附件路径解析（`extract_image_data_urls`）：此前在第一个空格处截断，`HOME`/数据目录含空格（如 `/Users/yz 1`）时图片不进模型上下文。改为按分隔符枚举候选、取第一个「图片扩展名 + 磁盘可读」的前缀；抽出 `extract_image_data_urls_in(media_dir, text)`，+1 含空格路径回归单测（237）
+  - `scripts/upgrade-macos.sh`：`$BAK（`/`$SRC（` 后紧跟中文导致 bash 把全角括号并进变量名（macOS bash 3.2 下 `set -u` 报未绑定变量）；全部改 `${VAR}`；并把「校验/去隔离/签名」移到 `bootout` 之前、用 `.new` + `mv` 原子替换，任一步失败都不再留下已停服务
+  - 测试跨平台：`bg_manage_list_and_kill` 不再依赖 `setsid`；新增 `tests/_compat.sh`（`timeout`→`gtimeout`/perl alarm、`prepend_line` 替代 GNU `sed -i '1i'`、`mins_ago_hm` 替代 GNU `date -d`），`verify_batch16/17/18/19/6/sandbox_execpolicy/im_behaviors/update/prompt_env/compact_plugin` 接入；`wc -l` 输出 trim（macOS 带前导空格）；`verify_update.sh` 的 `zip` 显式 `.zip`；`verify_prompt_env.sh` 按 `realpath` 比较 cwd（`/tmp`→`/private/tmp`）；`$VAR` 后紧跟全角标点处补花括号
+  - Python 工具尊重 `LYZBOT_PROFILE` / `LYZBOT_HOME`：新增 `tools/_paths.py`（`data_dir()`/`config_path()`，与 Rust 侧一致），接入 `vision_analyze` / `web_fetch` / `execute_code` / `tts` / `browser`
+  - `web_fetch` 渲染降级解释器探测：`.venv-browser`（bin/python 或 Windows Scripts/python.exe）→ 当前 `sys.executable`；`INSTALL-macos.md` 同步为 `.venv-browser` 推荐做法
+
 ## [0.5.14] - 2026-12-30
 
 ### Fixed

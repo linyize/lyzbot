@@ -12,13 +12,27 @@ from html.parser import HTMLParser
 
 MAX_CHARS = 30000
 BROWSER_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser.py")
-VENV_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".venv-browser", "bin", "python")
+def _pick_venv_py():
+    """渲染降级用的解释器：优先仓库 .venv-browser，其次当前解释器（已装 playwright 时也能用）"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for cand in (
+        os.path.join(root, ".venv-browser", "bin", "python"),
+        os.path.join(root, ".venv-browser", "Scripts", "python.exe"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return sys.executable
+
+
+VENV_PY = _pick_venv_py()
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/126.0.0.0 Safari/537.36")
 
 
 def load_cfg():
-    p = os.path.expanduser("~/.lyzbot/config.toml")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _paths
+    p = _paths.config_path()
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import _toml as tomllib  # 3.11+ 走标准库，老版本走内置迷你解析器

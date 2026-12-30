@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 常驻压缩插件（hooks/compact/*）：替代内置摘要 / 常驻复用 / 失败回退内置
 set -u
@@ -51,7 +52,7 @@ recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 bad = [r for r in recs if any("把下面这段对话压缩成要点摘要" in str(m.get("content")) for m in r.get("messages", []))]
 sys.exit(1 if bad else 0)
 PY
-N1=$(wc -l < $COUNTER)
+N1=$(wc -l < $COUNTER | tr -d ' ')
 [ "$N1" = "1" ] && echo "✅ 常驻：只启动 1 次进程" || echo "❌ 进程启动了 $N1 次"
 
 # 2) 压缩 2：chat3 再次触发 → 复用同一常驻进程（spawn 计数仍为 1）
@@ -59,11 +60,11 @@ run_with $T/s2.json "context_budget = 5
 keep_recent = 1"
 $B chat "第三条消息" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
-N2=$(wc -l < $COUNTER)
+N2=$(wc -l < $COUNTER | tr -d ' ')
 S2=$(summ)
 # 注：chat 是一次性进程，每进程起 1 次（常驻复用由单测 resident_once_and_respawn 验：两次调用只 spawn 1 次）
 [ "$N2" = "2" ] && echo "$S2" | grep -q "PLUGIN_SUMMARY" \
-  && echo "✅ 第二次压缩摘要已更新（每进程仅 spawn 1 次，共 $N2）: $S2" \
+  && echo "✅ 第二次压缩摘要已更新（每进程仅 spawn 1 次，共 ${N2}）: $S2" \
   || echo "❌ 复用失败 spawn=$N2 摘要=[$S2]"
 
 # 3) 回退：插件返回 ok:false → 回退内置 LLM 摘要（mock 非流式返回「摘要：…」）

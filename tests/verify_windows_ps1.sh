@@ -28,7 +28,7 @@ grep -qE '\$cmd\.(Source|Path)' scripts/install-windows.ps1 || fail "install-win
 
 # 模板占位符仍在，且 install 脚本负责替换
 n=$(grep -l '{PYTHON}' templates/tools/*.json | wc -l)
-[ "$n" -ge 10 ] || fail "templates/tools/*.json 占位符数量异常（$n）"
+[ "$n" -ge 10 ] || fail "templates/tools/*.json 占位符数量异常（${n}）"
 grep -q "{PYTHON}" scripts/install-windows.ps1 || fail "install-windows.ps1 未替换 {PYTHON}"
 
 # 5.1 下写文件用 .NET 无 BOM UTF-8

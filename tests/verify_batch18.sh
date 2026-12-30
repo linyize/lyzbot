@@ -2,6 +2,7 @@
 # 验证多供应商配置 + /model 热切换（外部 API / 本机模型服务皆可）：
 #   /model 列出供应商 → /model mockb 整端点切换(model_override.json) → 后续对话走 mockb 的端点
 R="$(cd "$(dirname "$0")/.." && pwd)"
+. "$R/tests/_compat.sh"
 RH="$HOME"
 B=$R/target/release/lyzbot
 MOCK=$R/tests/mock_openai_full.py
@@ -87,6 +88,6 @@ o=json.load(open(sys.argv[1]))
 ok = o["api_base"]=="http://127.0.0.1:%s/v1"%sys.argv[2] and o["model"]=="model-b" and o["api_key"]==""
 sys.exit(0 if ok else 1)
 PY
-NA=$(wc -l < $T/reqa.jsonl); NB=$(wc -l < $T/reqb.jsonl)
+NA=$(wc -l < $T/reqa.jsonl | tr -d ' '); NB=$(wc -l < $T/reqb.jsonl | tr -d ' ')
 if [ "$NB" = "1" ] && [ "$NA" = "0" ]; then echo "✅ A3 请求路由正确：mockb 收到 1 次、主端点 0 次"; else echo "❌ A3 路由不对 $NB/$NA"; FAIL=1; fi
 exit $FAIL

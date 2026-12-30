@@ -11,7 +11,9 @@ import sys
 import tempfile
 import time
 
-OUTDIR = os.path.expanduser("~/.lyzbot/media/tts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _paths
+OUTDIR = os.path.join(_paths.data_dir(), "media", "tts")
 
 
 def main():

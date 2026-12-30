@@ -36,7 +36,7 @@ cargo build --release    # 单架构；universal: 两个 target 各编一次再 
 install -m755 target/release/lyzbot ~/.local/bin/lyzbot
 ```
 
-依赖：**Python 3**（工具层是 Python 脚本；macOS 自带 `/usr/bin/python3` 通常可用，conda 环境更好）。浏览器工具需 `pip install playwright` + Chrome；语音需 `ffmpeg`。
+依赖：**Python 3**（工具层是 Python 脚本；macOS 自带 `/usr/bin/python3` 通常可用，conda 环境更好）。浏览器工具推荐建专用 venv：`python3 -m venv ~/lyzbot/.venv-browser && ~/lyzbot/.venv-browser/bin/pip install playwright`（`web_fetch` 的渲染降级默认用这个 venv；装在当前 Python 里也能被探测到）+ Chrome；语音需 `ffmpeg`。
 
 ## 2. 常驻服务（LaunchAgent）
 
@@ -127,7 +127,7 @@ read_file / find_files / search_files / web_search / ssh_exec / approve_echo 和
 |---|---|---|
 | `search_files`（内置） | 优先 `rg`；没有回退 `grep -rn` / `find -name`（BSD 都有） | `brew install ripgrep`（可选） |
 | `parse_doc.py` | `pdftotext` | `brew install poppler` |
-| `browser.py` | playwright + Chrome | `pip install playwright` |
+| `browser.py` | playwright + Chrome | `python3 -m venv ~/lyzbot/.venv-browser && ~/lyzbot/.venv-browser/bin/pip install playwright`（或 `pip install playwright`，web_fetch 会回退到当前解释器） |
 | `tts.py` / `voice_asr.py` | `ffmpeg` | `brew install ffmpeg` |
 | `vision_analyze.py` / `web_fetch.py` | 无（纯 Python + HTTP） | — |
 
