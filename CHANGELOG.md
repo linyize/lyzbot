@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **JSON 工具模板占位符自动展开**：模板 `command` 里的 `{PYTHON}` / `{LYZBOT_TOOLS}` 此前只由安装脚本替换，Linux 手动安装漏掉就报 `os error 2`。现在 `ToolRegistry::discover` 加载时统一展开：`{PYTHON}` → 探测到的 python 解释器（Windows `py -3` 会展开成两个数组元素）、`{LYZBOT_TOOLS}` → 该 JSON 所在目录；模板可原样复制进 tools/ 直接可用。+1 单测（245）
+- **`lyzbot status` 通道显示漏个人微信**：微信 ClawBot 凭据在 `<data_dir>/weixin_session.json` 而非 config.toml，status 此前显示「未配置任何通道」。现在凭据文件存在时显示 `weixin（登录凭据）`
+
 ## [0.5.15] - 2026-12-30
 
 ### Fixed

@@ -44,6 +44,34 @@ pub struct ToolRegistry {
     pub timeout: Duration,
 }
 
+/// JSON 工具模板占位符展开：`{PYTHON}` → python 解释器（探测到前缀参数如 Windows `py -3` 时
+/// 展开成多个数组元素）；`{LYZBOT_TOOLS}` → 该 JSON 所在目录（工具脚本与 JSON 同目录）。
+/// 让模板可以原样复制进 tools/ 目录直接可用（安装脚本没替换占位符也不报 os error 2）。
+fn expand_tool_placeholders(v: &mut Value, tools_dir: &Path) {
+    let Some(rest) = v.get_mut("command") else {
+        return;
+    };
+    let Some(arr) = rest.as_array_mut() else {
+        return;
+    };
+    let dir = tools_dir.to_string_lossy().to_string();
+    let (prog, prefix) = crate::agents::python_prog();
+    let mut out: Vec<Value> = Vec::with_capacity(arr.len() + prefix.len());
+    for it in std::mem::take(arr) {
+        match it.as_str() {
+            Some("{PYTHON}") => {
+                out.push(Value::String(prog.clone()));
+                for a in &prefix {
+                    out.push(Value::String(a.clone()));
+                }
+            }
+            Some(s) => out.push(Value::String(s.replace("{LYZBOT_TOOLS}", &dir))),
+            None => out.push(it),
+        }
+    }
+    *arr = out;
+}
+
 impl ToolRegistry {
     pub fn discover(dir: &Path) -> Result<Self> {
         // 内置（native）工具优先注册；同名 JSON 模板被忽略（旧安装的 Python 残留可删）
@@ -63,7 +91,8 @@ impl ToolRegistry {
                 }
                 let txt = std::fs::read_to_string(&p)?;
                 match serde_json::from_str::<Value>(&txt) {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        expand_tool_placeholders(&mut v, &d);
                         let name = v["name"].as_str().unwrap_or_default().to_string();
                         if name.is_empty() {
                             continue;
@@ -530,6 +559,24 @@ mod tests {
         assert_eq!(effective_timeout(base, &serde_json::json!({"timeout": 600})), Duration::from_secs(615));
         // 上限封顶 600 + 15 宽限，再大也不放
         assert_eq!(effective_timeout(base, &serde_json::json!({"timeout": 9999})), Duration::from_secs(615));
+    }
+
+    #[test]
+    fn expands_tool_template_placeholders_on_load() {
+        let mut v = serde_json::json!({
+            "name": "terminal",
+            "command": ["{PYTHON}", "{LYZBOT_TOOLS}/terminal.py"]
+        });
+        expand_tool_placeholders(&mut v, Path::new("/opt/lyzbot/tools"));
+        let cmd = v["command"].as_array().unwrap();
+        let (prog, prefix) = crate::agents::python_prog();
+        assert_eq!(cmd[0], serde_json::Value::String(prog));
+        assert_eq!(cmd.len(), 1 + prefix.len() + 1);
+        assert_eq!(cmd.last().unwrap(), "/opt/lyzbot/tools/terminal.py");
+        // 无占位符的 command 原样保留
+        let mut v2 = serde_json::json!({"command": ["helper", "a"]});
+        expand_tool_placeholders(&mut v2, Path::new("/x"));
+        assert_eq!(v2["command"], serde_json::json!(["helper", "a"]));
     }
 
     #[test]

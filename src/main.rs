@@ -1263,6 +1263,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     if c.weixin.is_some() {
                         ch.push("weixin");
                     }
+                    // 个人微信 ClawBot 的登录凭据在 <data_dir>/weixin_session.json，不在 config.toml 里
+                    if !ch.contains(&"weixin") && dir.join("weixin_session.json").exists() {
+                        ch.push("weixin（登录凭据）");
+                    }
                     println!("通道: {}", if ch.is_empty() { "（未配置任何通道）".to_string() } else { ch.join(" ") });
                     let sb = sandbox::SandboxMode::parse(c.sandbox.as_deref().unwrap_or(""))
                         .unwrap_or(sandbox::SandboxMode::WorkspaceWrite);
