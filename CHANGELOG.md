@@ -22,6 +22,11 @@
     - 惰性 heredoc 正文剥离（`cat > notes.md <<EOF … rm -rf /etc … EOF` 不再误拒；喂给 python/bash 等的 heredoc 是代码，照原样扫描）
     - 关机/重启/杀所有进程硬拒（`shutdown/reboot/halt/poweroff/init 0|6/killall5/kill -9 -1`；`kill -1 <pid>` 单进程放行）
     - fail-closed：命令 >100k 字符直接拒；守卫内部异常也拒（`tools/terminal.py` 不再 `except Exception: pass`）
+  - **第三批对齐（Windows/AppleScript 专项 + deny 投影 + 绕过矩阵）**：
+    - `takeown`/`icacls`/`cacls` 进删除动词；`wmic`/`vssadmin`/`bcdedit` 带 `delete` 硬拒；`robocopy … /MIR|/purge` 目标为受保护路径硬拒；`cmd`/`powershell`/`pwsh` 作包装器解开（`cmd /c rd /s /q C:\Windows` 命中）、`/c` `/k` 跳过；PowerShell `-WhatIf` 预览放行（`-WhatIf:$false` 仍拒）；`osascript` 字符串里的 `do shell script` 代码递归扫描 + 绝对路径字面量判受保护
+    - `execpolicy.rs` evaluate 增加抗混淆变体投影（`$'…'` ANSI-C 展开 / 行继续折叠 / 组合）：`forbidden rm -rf /` 现在也能被 `r$'m' -rf /`、`$'\x72\x6d' -rf /` 触发（对齐 Hermes deny projection）；+1 单测
+    - `rules.py` 增 wmic/vssadmin/bcdedit delete、robocopy /MIR、osascript delete、`git -c`
+    - verify_terminal_guard.sh 加自动**绕过探测矩阵**（7 条基础危险命令 × 6 种混淆变换 = 40 变体全须拒），断言 → 137
 
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：

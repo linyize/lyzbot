@@ -62,6 +62,17 @@ DENY = [
     "kill -9 -1",
     "killall5",
     "python3 - <<'PY'\nimport shutil\nshutil.rmtree('/etc/x')\nPY",
+    # 对齐 Hermes windows_hardline / applescript / wmic / robocopy
+    "takeown /f C:\\\\Windows\\\\System32",
+    "icacls C:\\\\Windows /grant Everyone:F",
+    "wmic shadowcopy delete",
+    "vssadmin delete shadows /all",
+    "robocopy C:\\\\tmp C:\\\\Windows /MIR",
+    "cmd /c rd /s /q C:\\\\Windows",
+    "powershell -NoProfile -Command Remove-Item -Recurse -Path C:\\\\Windows",
+    "osascript -e 'do shell script \"rm -rf /etc\"'",
+    "osascript -e 'tell application \"Finder\" to delete POSIX file \"/etc\"'",
+    "Remove-Item -Recurse C:\\\\Windows -WhatIf:$false",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -85,6 +96,10 @@ ALLOW = [
     "kill -1 1234",
     "shutdown_helper --status",
     "cat > /tmp/cleanup.sh <<'SH'\n#!/bin/sh\nrm -rf /tmp/build\nSH",
+    "Remove-Item -Recurse C:\\\\Windows -WhatIf",
+    "robocopy C:\\\\a C:\\\\Sandbox /MIR",
+    "osascript -e 'tell application \"Finder\" to get name of startup disk'",
+    "wmic logicaldisk get size",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:
@@ -173,6 +188,36 @@ d2 = dec(f'powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}"', cwd=d)
 check("rules 脚本内容命中 → ask", bool(d2) and d2.get("decision") == "ask" and "cleanup.ps1" in d2.get("reason", ""), str(d2))
 d2 = dec(f"python3 {ok_py}", cwd=d)
 check("rules 正常脚本不表态", d2 is None, str(d2))
+
+# 自动绕过探测矩阵（对齐 Hermes bypass probes）：对基础危险命令做混淆变换，必须全部拒
+BASES = [
+    "rm -rf /etc",
+    "rm -rf /",
+    "mv /etc/hosts /tmp/h",
+    "echo x > /etc/passwd",
+    "find /etc -delete",
+    "sed -i 's/a/b/' /etc/hosts",
+    "shutdown -h now",
+]
+
+
+def muts(c):
+    w, _, rest = c.partition(" ")
+    out = ["'" + w + "' " + rest, '"' + w + '" ' + rest, "\\" + c, w + " \\\n" + rest]
+    if w == "rm":
+        out += ["r$'m' " + rest, "$'\\x72\\x6d' " + rest]
+    if "/etc" in c:
+        out.append(c.replace("/etc", "/{etc,opt}"))
+    return out
+
+
+probe_total, probe_miss = 0, []
+for b in BASES:
+    for m in muts(b):
+        probe_total += 1
+        if not g.check_command(m, cwd=cwd):
+            probe_miss.append(m)
+check(f"绕过探测矩阵全部拒绝（{probe_total} 个变体）", not probe_miss, str(probe_miss[:3]))
 
 # fail-closed：超长命令 / 守卫内部错误都拒
 check("guard fail-closed: 超长命令拒绝", bool(g.check_command("echo " + "a" * 100_500, cwd=cwd)), "")

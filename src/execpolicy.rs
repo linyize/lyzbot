@@ -165,7 +165,105 @@ fn rule_matches(rule: &Rule, seg: &[String]) -> bool {
 }
 
 /// 对一条命令求策略。None = 没有规则覆盖（不表态）。
+/// 对齐 Hermes denies 投影：先做抗混淆变体（$'…' ANSI-C 展开 / 行继续折叠 / 组合），
+/// 任一变体命中 forbidden/prompt 即取最严；没有被严格命中时用原文结果。
 pub fn evaluate(rules: &[Rule], command: &str) -> Option<PolicyDecision> {
+    if rules.is_empty() {
+        return None;
+    }
+    let raw = evaluate_single(rules, command);
+    let vs = variants(command);
+    if vs.len() <= 1 {
+        return raw;
+    }
+    let mut best: Option<PolicyDecision> = None;
+    for v in vs.iter().skip(1) {
+        if let Some(d) = evaluate_single(rules, v) {
+            if matches!(d.verdict, Verdict::Forbidden | Verdict::Prompt)
+                && best.as_ref().map(|b| d.verdict > b.verdict).unwrap_or(true)
+            {
+                best = Some(d);
+            }
+        }
+    }
+    best.or(raw)
+}
+
+/// ANSI-C `$'…'` 引号展开（\xNN、\n、\t 等常见转义）
+pub fn expand_ansi_c(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '$' && i + 1 < b.len() && b[i + 1] == '\'' {
+            let mut j = i + 2;
+            let mut buf = String::new();
+            let mut closed = false;
+            while j < b.len() {
+                if b[j] == '\\' && j + 1 < b.len() {
+                    let c = b[j + 1];
+                    match c {
+                        'n' => { buf.push('\n'); j += 2; }
+                        't' => { buf.push('\t'); j += 2; }
+                        'r' => { buf.push('\r'); j += 2; }
+                        '\\' => { buf.push('\\'); j += 2; }
+                        '\'' => { buf.push('\''); j += 2; }
+                        '"' => { buf.push('"'); j += 2; }
+                        'x' if j + 3 < b.len() => {
+                            let hex: String = b[j + 2..j + 4].iter().collect();
+                            if let Ok(v) = u8::from_str_radix(&hex, 16) {
+                                if v.is_ascii() {
+                                    buf.push(v as char);
+                                    j += 4;
+                                } else {
+                                    buf.push(c);
+                                    j += 2;
+                                }
+                            } else {
+                                buf.push(c);
+                                j += 2;
+                            }
+                        }
+                        other => { buf.push(other); j += 2; }
+                    }
+                } else if b[j] == '\'' {
+                    closed = true;
+                    j += 1;
+                    break;
+                } else {
+                    buf.push(b[j]);
+                    j += 1;
+                }
+            }
+            if closed {
+                out.push_str(&buf);
+                i = j;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 组合
+pub fn variants(cmd: &str) -> Vec<String> {
+    let lc = cmd.replace("\\\r\n", "").replace("\\\n", "");
+    let ans = expand_ansi_c(cmd);
+    let mut v = vec![cmd.to_string()];
+    for x in [ans, lc.clone(), expand_ansi_c(&lc)] {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+    v
+}
+
+fn evaluate_single(rules: &[Rule], command: &str) -> Option<PolicyDecision> {
     if rules.is_empty() {
         return None;
     }
@@ -381,5 +479,27 @@ mod tests {
         // 空命令/纯注释 → None
         assert!(evaluate(&r, "").is_none());
         assert!(evaluate(&r, "  # just comment").is_none());
+    }
+
+    #[test]
+    fn deny_projection_catches_obfuscated_variants() {
+        let r = rules("allow echo\nforbidden rm -rf /\n");
+        // 引号/ANSI-C/行继续混淆的 rm -rf / 仍命中 forbidden
+        assert_eq!(evaluate(&r, "r$'m' -rf /").unwrap().verdict, Verdict::Forbidden);
+        assert_eq!(evaluate(&r, "$'\\x72\\x6d' -rf /").unwrap().verdict, Verdict::Forbidden);
+        assert_eq!(evaluate(&r, "rm -rf /\\\n").unwrap().verdict, Verdict::Forbidden);
+        assert_eq!(evaluate(&r, "rm -rf /\\\r\n").unwrap().verdict, Verdict::Forbidden);
+        // 普通命令行为不变
+        assert_eq!(evaluate(&r, "echo hi").unwrap().verdict, Verdict::Allow);
+        assert!(evaluate(&r, "curl x").is_none());
+        // 原文 Allow 但变体 Prompt → 取更严的 Prompt
+        let r2 = rules("allow git status\nprompt rm\n");
+        assert_eq!(evaluate(&r2, "git status").unwrap().verdict, Verdict::Allow);
+        let d = evaluate(&r2, "echo ok; r$'m' x").unwrap();
+        assert_eq!(d.verdict, Verdict::Prompt);
+        // expand_ansi_c 基本转义
+        assert_eq!(expand_ansi_c("$'\\x72\\x6d' -rf"), "rm -rf");
+        assert_eq!(expand_ansi_c("a$'\\x41'b"), "aAb");
+        assert_eq!(expand_ansi_c("no-$'unterminated"), "no-$'unterminated");
     }
 }

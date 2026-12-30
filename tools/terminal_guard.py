@@ -22,7 +22,7 @@ import os
 import re
 
 _DELETE_VERBS = {"rm", "rmdir", "unlink", "shred", "del", "erase", "rd", "remove-item", "ri", "deltree", "srm",
-                 "mv", "truncate", "chmod", "chown"}
+                 "mv", "truncate", "chmod", "chown", "takeown", "icacls", "cacls"}
 
 # 注意：不含 /home（用户工作区都在 /home 下）；用户家目录本身由 home 精确相等判定
 _POSIX_PROTECTED = (
@@ -37,7 +37,8 @@ _CMD_FLAG = re.compile(r"(?i)^/(?:[sfqiy])$|^/(?:a[rhs]*)$")
 _WIN_PATH = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\)")
 _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)|%(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)%")
 _WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout",
-             "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen", "eval"}
+             "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen", "eval",
+             "cmd", "powershell", "pwsh"}
 _INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
 _DEL_INLINE = re.compile(
     r"(?i)(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
@@ -234,7 +235,7 @@ def _cmd_index(toks):
     i = 0
     while i < len(toks):
         t = toks[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t.startswith("-"):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t.startswith("-") or re.match(r"(?i)^/(?:c|k)$", t):
             i += 1
             continue
         base = _base_name(t)
@@ -252,6 +253,9 @@ def _check_delete_targets(toks, cwd, home):
     verb = toks[ci]
     base = _base_name(verb)
     if base not in _DELETE_VERBS and verb.lower() not in ("remove-item", "ri"):
+        return None
+    # PowerShell -WhatIf 预览不实际执行（-WhatIf:$false 是真的会删，不豁免）
+    if any(t.lower() in ("-whatif", "-whatif:true", "-whatif:$true") for t in toks[ci + 1:]):
         return None
     for t in toks[ci + 1:]:
         if t.startswith("-") or _CMD_FLAG.match(t) or t in (".", "./"):
@@ -368,6 +372,15 @@ def _check_inplace_writes(toks, cwd, home):
             if _is_protected(cand, home):
                 return f"tee {t} → {cand}"
         return None
+    if base == "robocopy":
+        # robocopy <src> <dst> /MIR：镜像会删 dst 里的多余文件
+        if any(t.lower() in ("/mir", "/purge") for t in args):
+            pos = [t for t in args if not t.startswith("/")]
+            if len(pos) >= 2:
+                cand = _norm(_wildcard_base(pos[1]), cwd)
+                if _is_protected(cand, home):
+                    return f"robocopy /MIR → {cand}"
+        return None
     if base in ("sed", "gsed", "perl", "ruby"):
         inline = any(re.match(r"(?i)^(?:-[A-Za-z]*i|--in-place)", t) for t in args)
         if inline:
@@ -400,6 +413,8 @@ def _check_power(toks):
         return "init 0/6 关机/重启"
     if base == "killall5":
         return "killall5 杀所有进程"
+    if base in ("wmic", "vssadmin", "bcdedit") and any(t.lower() in ("delete", "delete shadows") for t in args):
+        return f"{base} delete（删系统对象/卷影副本/启动项）"
     if base == "kill" and args:
         # `kill -9 -1`（信号 + pid -1 = 所有进程）；`kill -1 1234` 是给单个 pid 发 SIGHUP，放行
         if args[0].startswith("-") and any(t == "-1" for t in args[1:]):
@@ -456,13 +471,20 @@ def _danger_in_text(text, cwd, depth=0):
                 cand = _norm(_wildcard_base(lit), cwd)
                 if _is_protected(cand, home):
                     return f"内嵌删除 {lit} → {cand}"
-    # 2b) shell 载荷：eval "…" / source "…"（引号内是代码不是数据）
-    if depth < 2 and re.search(r"(?i)\b(?:eval|source)\b|(?:^|\s)\.\s+\S", text):
-        for m in re.finditer(r'"([^"\n]{1,400})"|\'([^\'\n]{1,400})\'', text):
-            lit = m.group(1) or m.group(2)
-            h = _danger_in_text(lit, cwd, depth + 1)
-            if h:
-                return f"内嵌删除 {h}"
+    # 2b) 脚本载荷：eval/source/. 的字符串是代码；osascript 字符串里可能带文件操作路径
+    if depth < 2:
+        is_shell = re.search(r"(?i)\b(?:eval|source)\b|(?:^|\s)\.\s+\S", text)
+        is_osa = re.search(r"(?i)\bosascript\b", text)
+        if is_shell or is_osa:
+            lits = re.findall(r'"([^"\n]{1,400})"', text) + re.findall(r"'([^'\n]{1,400})'", text)
+            for lit in lits:
+                h = _danger_in_text(lit, cwd, depth + 1)
+                if h:
+                    return f"内嵌删除 {h}"
+                if is_osa and re.match(r"(?i)(?:/|~|[a-z]:[\\/])", lit):
+                    cand = _norm(_wildcard_base(lit), cwd)
+                    if _is_protected(cand, home):
+                        return f"osascript 文件操作 {lit} → {cand}"
     return None
 
 

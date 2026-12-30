@@ -95,6 +95,10 @@ RULES = [
     (r"(?i)\b(?:Stop-Process|taskkill)\b[^|;]*\s(?:-Force|/f)\b", "强制杀进程（Stop-Process/taskkill）"),
     (r"(?i)\b(?:Format-Volume|Clear-Disk|Initialize-Disk|diskpart)\b", "磁盘格式化/分区（Windows）"),
     (r"(?i)\breg\s+delete\b|\bsc(?:\.exe)?\s+delete\b|\bRemove-Service\b", "删除注册表项/系统服务"),
+    (r"(?i)\b(?:wmic|vssadmin|bcdedit)\b[^\n]*\bdelete\b", "删系统对象/卷影副本/启动配置（wmic/vssadmin/bcdedit）"),
+    (r"(?i)\brobocopy\b[^\n]*\s/(?:mir|purge)\b", "robocopy 镜像删除（/MIR）"),
+    (r"(?i)\bosascript\b[^\n]*\b(?:delete|do shell script)\b", "AppleScript 删除/执行命令（osascript）"),
+    (r"\bgit\b[^\n;|&]*\s-c\b", "git -c 内联配置"),
     (r"(?i)\bInvoke-Expression\b|\biex\b\s|-EncodedCommand\b", "动态执行/编码命令（Invoke-Expression/-EncodedCommand）"),
     (r"(?i)\b(?:Stop-Computer|Restart-Computer)\b|\bshutdown\s+/[rs]\b", "关机/重启（Windows）"),
 ]
