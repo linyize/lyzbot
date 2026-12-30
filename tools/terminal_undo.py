@@ -25,6 +25,27 @@ KEEP = 20
 
 _DEL_VERBS = {"rm", "rmdir", "unlink", "shred", "del", "erase", "rd", "remove-item", "ri", "deltree", "srm"}
 _REDIR_RE = re.compile(r">{1,2}\s*(?:\"([^\"\n]+)\"|'([^'\n]+)'|([^\s;&|<>()]+))")
+# 内联代码/脚本正文里的删除语境（出现才去抽取路径字面量）
+_INLINE_DEL_WORDS = re.compile(
+    r"(?i)(?:rmtree|os\.remove|os\.unlink|os\.rmdir|\.unlink\(|rmSync|unlinkSync|Remove-Item|Directory\.Delete"
+    r"|\brm\s+-[a-z]*[rf]|\brd\s+/s|\bdel\s+/[sq]|\brmdir\s+/s)"
+)
+_PATH_LIT_RE = re.compile(r"'([^'\n]{1,300})'|\"([^\"\n]{1,300})\"")
+_PATH_SHAPE_RE = re.compile(r"(?i)^(?:~?/|\.{1,2}/|[a-z]:[\\/])")
+
+
+def _inline_literal_paths(text):
+    """从内联代码/脚本正文里抽「删除语境下的路径字面量」（只取看起来像路径的；不存在/不在范围会被后续过滤）"""
+    if not _INLINE_DEL_WORDS.search(text):
+        return []
+    out = []
+    for m in g._API_CALL.finditer(text):
+        out.append(m.group(1))
+    for m in _PATH_LIT_RE.finditer(text):
+        lit = (m.group(1) or m.group(2) or "").strip()
+        if lit and _PATH_SHAPE_RE.match(lit) and " " not in lit and len(lit) <= 200:
+            out.append(lit)
+    return out
 
 
 def _snap_root():
@@ -69,6 +90,52 @@ def _collect_targets(cmd, cwd):
             if p:
                 redirects.append(p)
     return paths, redirects
+
+
+def _inline_and_script_paths(cmd, cwd):
+    """内联解释器代码（python -c / node -e / bash -c / powershell -Command…）与命令引用的脚本文件
+    内容里的删除目标 —— 让「脚本内删除」也能用 /rollback 恢复（相对路径按脚本所在目录解析）。"""
+    out = []
+    for seg in g._split_segments(cmd):
+        seg = seg.strip()
+        if seg:
+            out += _inline_literal_paths(seg)
+            # bash -c '…' / powershell -Command '…' / eval '…' 的载荷：当命令再解析一遍
+            toks = g._shell_tokens(seg)
+            ci = g._cmd_index(toks) if toks else None
+            if ci is not None:
+                base = g._base_name(toks[ci])
+                args = toks[ci + 1:]
+                payload = None
+                if base == "eval" and args:
+                    payload = args[0]
+                elif base in ("bash", "sh", "zsh", "dash", "ksh", "powershell", "pwsh", "cmd"):
+                    for i2, t in enumerate(args):
+                        if t in ("-c", "-Command", "--command") and i2 + 1 < len(args):
+                            payload = args[i2 + 1]
+                            break
+                if payload:
+                    p2, _ = _collect_targets(payload, cwd)
+                    out += p2 + _inline_literal_paths(payload)
+    for sp in g._script_paths(cmd)[:8]:
+        if sp.startswith("~"):
+            cands = [os.path.expanduser(sp)]
+        elif os.path.isabs(sp) or re.match(r"^[A-Za-z]:[\\/]", sp):
+            cands = [sp]
+        else:
+            cands = [os.path.join(cwd, sp)]
+        for cand in cands:
+            try:
+                if os.path.isfile(cand) and os.path.getsize(cand) <= 1024 * 1024:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                        body = f.read(200000)
+                    base_dir = os.path.dirname(os.path.abspath(cand)) or cwd
+                    sub_paths, _ = _collect_targets(body, base_dir)
+                    out += sub_paths + _inline_literal_paths(body)
+                    break
+            except OSError:
+                continue
+    return out
 
 
 def _usable(p, root):
@@ -140,6 +207,8 @@ def snapshot_command(cmd, cwd=""):
     try:
         cwd = cwd or os.getcwd()
         paths, redirects = _collect_targets(cmd, cwd)
+        # 内联解释器代码 / 引用脚本文件内容里的删除目标（脚本内删除快照）
+        paths += _inline_and_script_paths(cmd, cwd)
         if not paths and not redirects:
             return 0
         root = _snap_root()

@@ -174,10 +174,12 @@ fn install_shutdown_signal() {
 
 #[derive(Subcommand)]
 enum ApproveCmd {
-    /// 列出「始终允许」白名单工具
+    /// 列出「始终允许」白名单（工具级 + 规则级）
     List,
     /// 从白名单移除（之后该工具会重新弹审批）
     Rm { tool: String },
+    /// 移除规则白名单条目（按 key 精确或子串匹配）
+    RuleRm { key: String },
 }
 
 #[derive(Subcommand)]
@@ -1164,15 +1166,33 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             match sub {
                 ApproveCmd::List => {
                     let tools = store.approve_allow_list()?;
-                    if tools.is_empty() {
+                    let rules = store.approve_rule_list()?;
+                    if tools.is_empty() && rules.is_empty() {
                         println!("（白名单为空）");
                     }
                     for t in tools {
-                        println!("{t}");
+                        println!("工具\t{t}");
+                    }
+                    for (k, reason, _ts) in rules {
+                        println!("规则\t{k}\t（{reason}）");
                     }
                 }
                 ApproveCmd::Rm { tool } => {
                     println!("{}", if store.approve_allow_remove(&tool)? { "已移除（下次会重新弹审批）" } else { "白名单里没有该工具" });
+                }
+                ApproveCmd::RuleRm { key } => {
+                    let hits: Vec<String> = store
+                        .approve_rule_list()?
+                        .into_iter()
+                        .map(|(k, _, _)| k)
+                        .filter(|k| k == &key || k.contains(&key))
+                        .collect();
+                    if hits.is_empty() {
+                        println!("规则白名单里没有匹配「{key}」的条目（lyzbot approve list 看全部）");
+                    }
+                    for k in hits {
+                        println!("{} {k}", if store.approve_rule_remove(&k)? { "已移除" } else { "未找到" });
+                    }
                 }
             }
         }

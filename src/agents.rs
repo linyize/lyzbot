@@ -1480,6 +1480,16 @@ impl<'a> Agent<'a> {
                                         SmartDecision::Ask(r) => hook_ask = Some(r),
                                     }
                                 }
+                                // 「始终允许」的规则白名单（持久化在 db）：同一规则原因（归一化后）直接放行
+                                let mut rule_hit = false;
+                                if let Some(r) = hook_ask.clone() {
+                                    let k = crate::approve::rule_key(&name, &r);
+                                    if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                                        tracing::info!("规则白名单放行 {name}：{k}");
+                                        hook_ask = None;
+                                        rule_hit = true;
+                                    }
+                                }
                                 let need_ask = replay_unknown
                                     || hook_ask.is_some()
                                     || (!hook_allow
@@ -1527,6 +1537,11 @@ impl<'a> Agent<'a> {
                                         }
                                         crate::approve::AskOutcome::AllowAlways => {
                                             let _ = self.store.approve_allow_add(&name);
+                                            if let Some(r) = &hook_ask {
+                                                let k = crate::approve::rule_key(&name, r);
+                                                let _ = self.store.approve_rule_add(&k, r);
+                                                tracing::info!("审批规则写入白名单: {k}");
+                                            }
                                             approval_tag = "ask_always";
                                             true
                                         }
@@ -1538,6 +1553,8 @@ impl<'a> Agent<'a> {
                                 } else {
                                     if hook_allow {
                                         approval_tag = "hook_allow";
+                                    } else if rule_hit {
+                                        approval_tag = "allowlist";
                                     } else if d.needs_approval
                                         && self.store.approve_is_allowed(&name).unwrap_or(false)
                                     {
@@ -1924,6 +1941,16 @@ impl<'a> Agent<'a> {
                         }
                     }
                 }
+                // 「始终允许」的规则白名单（db 持久化）：同一规则原因（归一化后）直接放行
+                let mut rule_hit = false;
+                if let Some(r) = hook_ask_reason.clone() {
+                    let k = crate::approve::rule_key(&tc.name, &r);
+                    if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                        tracing::info!("规则白名单放行 {}：{}", tc.name, k);
+                        hook_ask_reason = None;
+                        rule_hit = true;
+                    }
+                }
                 let _ = &hook_allow_reason;
                 // 危险工具审批：needs_approval 的工具先问用户（始终允许过的跳过）
                 let needs_approval = self
@@ -1969,6 +1996,11 @@ impl<'a> Agent<'a> {
                         crate::approve::AskOutcome::AllowAlways => {
                             tracing::info!("审批通过(始终允许): {} → 写入白名单", tc.name);
                             let _ = self.store.approve_allow_add(&tc.name);
+                            if let Some(r) = &hook_ask_reason {
+                                let k = crate::approve::rule_key(&tc.name, r);
+                                let _ = self.store.approve_rule_add(&k, r);
+                                tracing::info!("审批规则写入白名单: {k}");
+                            }
                             approval_tag = "ask_always";
                             crate::audit::approval(session, &tc.name, &tc.arguments, "allow_always", "");
                         }
@@ -2002,6 +2034,8 @@ impl<'a> Agent<'a> {
                 if approval_tag == "none" {
                     if hook_allow_reason.is_some() {
                         approval_tag = "hook_allow";
+                    } else if rule_hit {
+                        approval_tag = "allowlist";
                     } else if needs_approval && allowed_always {
                         approval_tag = "allowlist";
                     }
@@ -2825,6 +2859,18 @@ impl<'a> Agent<'a> {
                                     hook_allow = true;
                                 }
                                 SmartDecision::Ask(_) => {}
+                            }
+                        }
+                        // 子代理无审批通道：规则白名单（始终允许过的规则）里命中的放行
+                        if !hook_allow {
+                            if let Some(SmartDecision::Ask(r)) =
+                                smart_approve(self.cfg, &tc.name, &tc.arguments)
+                            {
+                                let k = crate::approve::rule_key(&tc.name, &r);
+                                if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                                    tracing::info!("规则白名单放行(子代理) {}：{}", tc.name, k);
+                                    hook_allow = true;
+                                }
                             }
                         }
                         if !hook_allow
@@ -3817,7 +3863,7 @@ async fn policy_recheck(cfg: &crate::config::Config, tool: &str, args_json: &str
     match smart_approve_async(cfg, tool, args_json).await {
         Some(SmartDecision::Deny(r)) => Err(format!("审批二次校验：策略已变为拒绝（{r}）")),
         Some(SmartDecision::Ask(r))
-            if prev_tag != "ask_once" && prev_tag != "ask_always" =>
+            if prev_tag != "ask_once" && prev_tag != "ask_always" && prev_tag != "allowlist" =>
         {
             Err(format!("审批二次校验：策略在审批期间收紧（{r}）"))
         }

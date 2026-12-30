@@ -5,6 +5,8 @@
 ## [Unreleased]
 
 ### Changed
+- **永久白名单持久化（规则级）**：审批里选「始终允许」时，除原有工具级白名单外，还把**归一化的规则原因**存入 `approve_rule_allow` 表（key=`tool|原因`，剥离 rules.py 的「（命中行：…）」等逐命令变化段——对齐 Hermes permanent_allowlist 的 pattern_key）。同一规则再命中（hook ask / strictInlineEval / execpolicy prompt）直接放行并记审计 `allowlist`；重放守卫（replay_unknown）不受影响；`policy_recheck` 认 `allowlist`；子代理路径也认规则白名单。CLI：`lyzbot approve list` 同时列「工具/规则」两段，新增 `lyzbot approve rule-rm <key 或子串>`
+- **脚本内删除快照**：`terminal_undo.py` 增加内联解释器代码（`python3 -c "shutil.rmtree('x')"`、`node -e fs.rmSync`、`powershell -Command Remove-Item`）与命令引用脚本文件内容的删除目标抽取（`bash -c 'rm -rf x'`/eval 载荷当命令再解析；脚本内相对路径按脚本所在目录解析）；`/rollback` 现在也能恢复脚本删的文件。tests/verify_terminal_undo.sh 20 → 26 项
 - **提问/审批统一改成 ❓ 文字选择题（不再用 QQ/企微原生按钮卡片）**：
   - 审批（工具确认）与 ask_user（单选/多选）在 QQ、企业微信、微信三端统一发 ❓ 文本：题目 + ` 1. / 2. / 3.` 编号选项 + 「回复编号、选项文字，或你自己的答案。」
   - 审批三选项：`1. 允许一次 (Recommended)` / `2. 始终允许（记入白名单…）` / `3. 拒绝`；答复 `approve::approval_answer` 认编号 1/2/3 也认文字（允许/允许一次/始终/拒绝/是/否…）

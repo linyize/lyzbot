@@ -217,6 +217,19 @@ pub fn ask_prompt_text(question: &str, options: &[String]) -> String {
     s
 }
 
+/// 审批「始终允许」的**规则键**：把原因文本里随命令变化的部分归一掉（rules.py 的
+/// 「（命中行：…）」等），使同一审批规则下次命中能直接命中白名单（对齐 Hermes permanent_allowlist 的 pattern_key）
+pub fn rule_key(tool: &str, reason: &str) -> String {
+    let mut r = reason.trim();
+    for marker in ["（命中行", "(命中行"] {
+        if let Some(i) = r.find(marker) {
+            r = &r[..i];
+        }
+    }
+    let head: String = r.chars().take(120).collect();
+    format!("{tool}|{}", head.trim())
+}
+
 /// 审批文字提示（通道层发送）：❓ 问题 + 三个编号选项（允许一次/始终允许/拒绝）
 /// prompt 正文由 agents.rs 生成（含命令摘要/告警行）；超时秒数在此统一附上。
 pub fn approval_prompt_text(text: &str) -> String {
@@ -438,5 +451,24 @@ mod tests {
         assert_eq!(choice_index(" 乙方案 ", &opts), Some(1));
         assert_eq!(choice_index("1 2", &opts), None);
         assert_eq!(choice_index("都行", &opts), None);
+    }
+
+    #[test]
+    fn rule_key_normalizes_hit_line() {
+        let a = rule_key("terminal", "rules.py: 命中危险规则：sudo 提权（命中行：echo hi | sudo tee /x）");
+        let b = rule_key("terminal", "rules.py: 命中危险规则：sudo 提权（命中行：other cmd）");
+        assert_eq!(a, b);
+        assert!(a.starts_with("terminal|rules.py: 命中危险规则：sudo 提权"));
+        let c = rule_key("terminal", "rules.py: 命中危险规则：递归删除（rm -rf）（命中行：rm -rf x）");
+        assert_ne!(a, c);
+        assert_eq!(
+            rule_key("terminal", "strictInlineEval：内联代码（python -c）需要单独确认"),
+            "terminal|strictInlineEval：内联代码（python -c）需要单独确认"
+        );
+        // 换工具 → 不同键
+        assert_ne!(rule_key("ssh_exec", "x"), rule_key("terminal", "x"));
+        // 超长原因截 120 字
+        let long = "a".repeat(500);
+        assert_eq!(rule_key("terminal", &long).chars().count(), "terminal|".chars().count() + 120);
     }
 }

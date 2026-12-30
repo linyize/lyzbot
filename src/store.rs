@@ -55,6 +55,12 @@ impl Store {
                 ts      INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS approve_rule_allow (
+                key     TEXT PRIMARY KEY,
+                reason  TEXT NOT NULL,
+                ts      INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS session_ctx (
                 session TEXT PRIMARY KEY,
                 prompt_tokens INTEGER NOT NULL,
@@ -578,6 +584,44 @@ impl Store {
             )
             .unwrap_or(0);
         Ok(n > 0)
+    }
+
+    // ---------- 审批「始终允许」规则白名单（key = tool|归一化原因；对齐 Hermes permanent_allowlist） ----------
+
+    pub fn approve_rule_add(&self, key: &str, reason: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO approve_rule_allow(key, reason, ts) VALUES (?1, ?2, ?3)",
+            rusqlite::params![key, reason, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn approve_rule_is_allowed(&self, key: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM approve_rule_allow WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(n > 0)
+    }
+
+    pub fn approve_rule_remove(&self, key: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM approve_rule_allow WHERE key=?1", [key])? > 0)
+    }
+
+    /// 列出规则白名单：(key, reason, ts)
+    pub fn approve_rule_list(&self) -> Result<Vec<(String, String, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT key, reason, ts FROM approve_rule_allow ORDER BY key")?;
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     // ---------- 定时任务（cron） ----------
@@ -1195,6 +1239,24 @@ mod tests {
         let p = std::env::temp_dir().join(format!("lyzbot_store_test_{tag}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         (Store::open(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn approve_rule_allowlist_roundtrip() {
+        let (st, p) = tmp_store("ruleallow");
+        let k = crate::approve::rule_key("terminal", "rules.py: 命中危险规则：sudo 提权（命中行：sudo x）");
+        assert!(!st.approve_rule_is_allowed(&k).unwrap());
+        st.approve_rule_add(&k, "rules.py: 命中危险规则：sudo 提权（命中行：sudo x）").unwrap();
+        assert!(st.approve_rule_is_allowed(&k).unwrap());
+        // 同规则、不同命中行 → 同一 key，仍命中
+        let k2 = crate::approve::rule_key("terminal", "rules.py: 命中危险规则：sudo 提权（命中行：sudo y）");
+        assert_eq!(k, k2);
+        let list = st.approve_rule_list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, k);
+        assert!(st.approve_rule_remove(&k).unwrap());
+        assert!(!st.approve_rule_is_allowed(&k).unwrap());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
