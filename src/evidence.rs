@@ -49,6 +49,18 @@ pub struct Outcome {
 /// 优先取**收尾在整条文本末尾**的那个（提示词要求证据块放在最终答复末尾），
 /// 没有贴末尾的块时退回取最后一个配对块。
 pub fn extract_block(text: &str) -> Option<(String, String)> {
+    let pairs = block_pairs(text);
+    let (s, e) = pairs
+        .iter()
+        .rev()
+        .find(|(_, e)| text[*e..].trim().is_empty())
+        .copied()
+        .or_else(|| pairs.last().copied())?;
+    Some(strip_pair(text, s, e))
+}
+
+/// 收集所有 <evidence>…</evidence> 配对（按出现顺序）
+fn block_pairs(text: &str) -> Vec<(usize, usize)> {
     const OPEN: &str = "<evidence>";
     const CLOSE: &str = "</evidence>";
     let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -65,17 +77,27 @@ pub fn extract_block(text: &str) -> Option<(String, String)> {
             None => break,
         }
     }
-    let (s, e) = pairs
-        .iter()
-        .rev()
-        .find(|(_, e)| text[*e..].trim().is_empty())
-        .copied()
-        .or_else(|| pairs.last().copied())?;
-    let inner = text[s + OPEN.len()..e - CLOSE.len()].to_string();
+    pairs
+}
+
+fn strip_pair(text: &str, s: usize, e: usize) -> (String, String) {
+    const CLOSE_LEN: usize = "</evidence>".len();
+    let inner = text[s + "<evidence>".len()..e - CLOSE_LEN].to_string();
     let mut stripped = String::new();
     stripped.push_str(&text[..s]);
     stripped.push_str(&text[e..]);
-    Some((stripped.trim().to_string(), inner))
+    (stripped.trim().to_string(), inner)
+}
+
+/// 兜底剥离（给用户输出前的最后一道网）：仅当 `<evidence>` 块**收尾在整条文本末尾**
+/// （允许尾随空白）时剥掉并返回正文；正文中间引用的块（如讲解格式/代码示例）不动。
+/// 用于「模型在非主校验路径（如步数/时间预算总结收尾）也按系统提示附了证据块」的漏网场景。
+pub fn strip_trailing_block(text: &str) -> Option<String> {
+    let (s, e) = block_pairs(text)
+        .into_iter()
+        .rev()
+        .find(|(_, e)| text[*e..].trim().is_empty())?;
+    Some(strip_pair(text, s, e).0)
 }
 
 /// 看起来像「宣称完成」的文本（配合「本轮有工具调用」才触发缺块打回）
@@ -629,5 +651,22 @@ mod tests {
         let t3 = "前 <evidence>甲</evidence> 中 <evidence>乙</evidence> 后";
         let (_, inner3) = extract_block(t3).unwrap();
         assert_eq!(inner3, "乙");
+    }
+
+    #[test]
+    fn strip_trailing_block_only_when_at_end() {
+        // 末尾块（含尾随空白）→ 剥掉
+        let t = "总结正文。\n\n<evidence>\n- 需求：x | 证据：tool:terminal\n</evidence>\n";
+        assert_eq!(strip_trailing_block(t).unwrap(), "总结正文。");
+        // 块在正文中间（讲解格式/代码示例）→ 不动
+        let mid = "格式是：\n<evidence>\n- 需求：x | 证据：tool:y\n</evidence>\n然后继续写正文。";
+        assert!(strip_trailing_block(mid).is_none());
+        // 无块 → None
+        assert!(strip_trailing_block("普通文本").is_none());
+        // 多个块：后面的在末尾 → 剥掉末尾那块，中间那块保留
+        let two = "开头 <evidence>甲</evidence> 中间\n<evidence>乙</evidence>  ";
+        let s = strip_trailing_block(two).unwrap();
+        assert!(s.contains("<evidence>甲</evidence>"), "{s}");
+        assert!(!s.contains("乙"), "{s}");
     }
 }

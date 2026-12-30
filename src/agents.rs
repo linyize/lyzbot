@@ -691,7 +691,7 @@ impl<'a> Agent<'a> {
                         continue;
                     } else if o.found && !o.ok {
                         tracing::warn!(%session, errs = ?o.errors, "证据校验重试用尽，照发并标注");
-                        format!("{}\n\n（⚠️ 证据校验未通过：{}）", o.stripped, o.errors.join("；"))
+                        format!("{}{}", o.stripped, evidence_warn_md(&o.errors))
                     } else if !o.found
                         && evidence_retries < 1
                         && ((used_tools && crate::evidence::looks_like_done_claim(&text))
@@ -2182,7 +2182,29 @@ impl<'a> Agent<'a> {
             final_text = if got.trim().is_empty() {
                 "⚠️ 本轮预算（步数/时间）已用尽，且模型未能给出总结，请回复「继续」让我接着做。".to_string()
             } else {
-                got
+                // 总结收尾同样是「最终答复」：系统提示要求模型附 <evidence> 块，
+                // 这里此前没校验/剥离 → 原始证据块直接漏给用户（QQ 里显示成一堆「- 需求：… | 证据：…」）
+                let results: Vec<String> = msgs
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .filter_map(|m| m.content.as_ref().map(|c| c.as_str().map(String::from).unwrap_or_else(|| c.to_string())))
+                    .collect();
+                let ev_ctx = crate::evidence::Context {
+                    tool_results: &results,
+                    tools_ok: &tools_ok,
+                };
+                let o = crate::evidence::check(&got, &ev_ctx);
+                if o.found {
+                    if o.ok {
+                        tracing::info!(count = o.count, "总结收尾：证据校验通过，已剥离");
+                        o.stripped
+                    } else {
+                        tracing::warn!(%session, errs = ?o.errors, "总结收尾：证据校验未通过，剥离并标注");
+                        format!("{}{}", o.stripped, evidence_warn_md(&o.errors))
+                    }
+                } else {
+                    got
+                }
             };
         }
 
@@ -2209,6 +2231,12 @@ impl<'a> Agent<'a> {
         if final_text.trim().is_empty() {
             // 防御：绝不把空字符串当 assistant 消息落库（曾因重启/中断留下空消息）
             final_text = "（本轮没有生成回复——可能刚才被重启或中断了，请重发一次。）".to_string();
+        }
+        // 输出前兜底：任何路径漏网的末尾 <evidence> 块都剥掉（用户不该看到 harness 内部证据格式；
+        // 正文中间引用的块——如讲解格式的示例——不动）
+        if let Some(stripped) = crate::evidence::strip_trailing_block(&final_text) {
+            tracing::warn!(%session, "兜底剥离末尾 <evidence> 块（未走主校验路径的漏网）");
+            final_text = stripped;
         }
         self.store.add_message(session, "assistant", &final_text)?;
         // 上下文预算自适应回落：本轮回调正常（没触发压缩/重复/预算耗尽）→ 连续无信号计数，5 轮后 ×0.85
@@ -4383,6 +4411,15 @@ fn run_hooks_in_ctx_secs(
 
 /// 服务端联网工具（deepseek_web_search/deepseek_read_url）开启时，从 schema 列表移除本地 web_search
 /// （同源工具重复下发会让模型混淆工具清单）；web_fetch 保留。
+/// 证据校验未通过时给用户看的标注（markdown：粗体标题 + 逐条列表；QQ/企微/微信均渲染 markdown）
+fn evidence_warn_md(errors: &[String]) -> String {
+    let mut s = String::from("\n\n**⚠️ 证据校验未通过**");
+    for e in errors {
+        s.push_str(&format!("\n- {}", e.trim()));
+    }
+    s
+}
+
 fn dedupe_web_tools(schemas: &mut Vec<serde_json::Value>, web_tools: bool) {
     if web_tools {
         schemas.retain(|s| {
@@ -5976,6 +6013,13 @@ elif "ALLOWME" in cmd:
         assert_eq!(est_tokens("你好"), 2); // 2*0.75=1.5 → ceil 2
         assert_eq!(est_tokens("hello world 你好"), 5); // 12/4=3 + 1.5 = 4.5 → ceil 5
         assert_eq!(est_tokens(" "), 1); // 非空至少 1
+    }
+
+    #[test]
+    #[test]
+    fn evidence_warn_md_is_markdown_list() {
+        let s = evidence_warn_md(&["第1行证据不成立".to_string(), "第2行缺证据".to_string()]);
+        assert_eq!(s, "\n\n**⚠️ 证据校验未通过**\n- 第1行证据不成立\n- 第2行缺证据");
     }
 
     #[test]

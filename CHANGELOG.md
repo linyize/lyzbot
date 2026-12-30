@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **证据块漏给用户 + 未通过提示改 markdown**：步数/时间预算耗尽后的「总结收尾」路径此前没跑证据校验 → 模型按系统提示附的原始 `<evidence>…- 需求：… | 证据：…</evidence>` 直接发给用户，QQ 里显示成一堆原始文本。修：总结路径同样 `evidence::check` 校验并剥离（通过剥掉、不通过剥掉+标注）；输出前再兜底 `evidence::strip_trailing_block`（只剥收尾在末尾的块，正文中间引用的示例不动）；「⚠️ 证据校验未通过」改为 markdown 粗体标题 + `- 逐条` 列表（`evidence_warn_md`）。+3 单测（234），verify_evidence_claim.sh 全过；mock 复现总结收尾路径：输出无 `<evidence>`/`需求：`、正文保留
+
 ## [0.5.13] - 2026-12-30
 
 ### Fixed
