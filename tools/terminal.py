@@ -204,6 +204,17 @@ def main():
     except Exception as _e:  # fail-closed：守卫自身出错也不放行（对齐 Hermes：无法审查就拒绝）
         return {"type": "result", "ok": False, "text": (
             f"⛔ terminal 已拒绝：安全守卫内部错误，无法完成审查（fail-closed）：{_e}")}
+    # 删除/改写前快照（P1）：rm/mv/truncate/sed -i/重定向 的目标先备份，/rollback 可恢复（尽力而为，失败不阻断）
+    _snap_n = 0
+    try:
+        _d = os.path.dirname(os.path.abspath(__file__))
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        import terminal_undo
+        _snap_n = terminal_undo.snapshot_command(cmd, cwd)
+    except Exception:
+        _snap_n = 0
+    _snap_note = f"\n[已快照 {_snap_n} 个路径 → /rollback 可恢复]" if _snap_n else ""
     snap = {} if WIN else load_snapshot()
     env = dict(os.environ)
     if snap.get("PATH"):
@@ -244,7 +255,7 @@ def main():
             f"日志文件: {log}\n"
             f"退出码文件: {rc}（进程结束才出现）\n"
             f"{hint}"
-            "任务跑完不会自动通知——需要结果时主动来查。")}
+            "任务跑完不会自动通知——需要结果时主动来查。") + _snap_note}
 
     if WIN:
         # Windows：powershell 执行，不持久化 cwd/env 状态
@@ -301,6 +312,7 @@ def main():
         out = "（无输出）"
     if rc != 0:
         out += f"\n[exit code {rc}]"
+    out += _snap_note
     return {"type": "result", "ok": True, "text": out}
 
 

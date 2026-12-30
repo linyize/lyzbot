@@ -3,13 +3,18 @@
 //! - 快照目录：`<data_dir>/snapshots/<ts_millis>/{manifest.json, files/<n>.bin}`，保留最近 20 份
 //! - 触发点：写文件类工具（write_text_file / patch_file 经 tools.rs 统一入口；apply_patch 内置）
 //!   修改前把目标文件旧内容备份；文件当时不存在则记 `existed=false`（恢复时删除新建的文件）
+//! - terminal 删除/改写（rm/mv/truncate/sed -i/重定向）由 tools/terminal_undo.py 在命令执行前
+//!   按同一 manifest 写入（kind=file|dir；dir 条目恢复时重建目录，目录内文件各有自己的 file 条目）
 //! - 恢复：`/rollback`（会话里）或 `lyzbot snapshot restore [--ts <ts>]`；恢复过的快照移到
 //!   `snapshots/.done/` 防止重复回滚
-//! - 局限：只覆盖上述写文件工具；terminal 里的 `rm`/重定向不算
 
 use std::path::{Path, PathBuf};
 
 const KEEP: usize = 20;
+
+fn default_kind() -> String {
+    "file".to_string()
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Entry {
@@ -17,6 +22,9 @@ pub struct Entry {
     pub existed: bool,
     #[serde(default)]
     pub backup: String,
+    /// "file"（默认）| "dir"：dir 条目恢复时只重建目录（内容由其后各自的 file 条目恢复）
+    #[serde(default = "default_kind")]
+    pub kind: String,
 }
 
 pub fn root() -> PathBuf {
@@ -70,6 +78,7 @@ fn backup_paths_in(base: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
             path: p.to_string_lossy().to_string(),
             existed,
             backup,
+            kind: "file".to_string(),
         });
     }
     std::fs::write(dir.join("manifest.json"), serde_json::to_string(&entries).ok()?).ok()?;
@@ -129,7 +138,15 @@ fn restore_dir(dir: &Path) -> anyhow::Result<String> {
     let m = std::fs::read_to_string(dir.join("manifest.json"))?;
     let entries: Vec<Entry> = serde_json::from_str(&m)?;
     let mut lines = Vec::new();
-    for e in &entries {
+    // 第一遍：重建目录（kind=dir），保证其后目录内文件条目的 parent 已存在
+    for e in entries.iter().filter(|e| e.kind == "dir") {
+        let p = Path::new(&e.path);
+        if e.existed {
+            let _ = std::fs::create_dir_all(p);
+            lines.push(format!("📁 已重建目录 {}", e.path));
+        }
+    }
+    for e in entries.iter().filter(|e| e.kind != "dir") {
         let p = Path::new(&e.path);
         if e.existed {
             let bytes = std::fs::read(dir.join(&e.backup))
@@ -228,6 +245,35 @@ mod tests {
         assert!(base.join(".done").is_dir());
         // list_dirs 不再列出它
         assert!(list_dirs_in(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restore_dir_entries_from_terminal_undo_manifest() {
+        let home = std::env::temp_dir().join(format!("lyzbot_snap_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let base = home.join("snapshots");
+        let snap = base.join("1000");
+        std::fs::create_dir_all(snap.join("files")).unwrap();
+        let wd = home.join("work");
+        let sub = wd.join("sub");
+        let f = sub.join("a.txt");
+        let newf = wd.join("new.txt");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::write(snap.join("files/0.bin"), b"hello").unwrap();
+        // 模拟 tools/terminal_undo.py 写的 manifest：目录 + 目录内文件 + 重定向新建目标
+        let entries = vec![
+            Entry { path: sub.to_string_lossy().to_string(), existed: true, backup: String::new(), kind: "dir".into() },
+            Entry { path: f.to_string_lossy().to_string(), existed: true, backup: "files/0.bin".into(), kind: "file".into() },
+            Entry { path: newf.to_string_lossy().to_string(), existed: false, backup: String::new(), kind: "file".into() },
+        ];
+        std::fs::write(snap.join("manifest.json"), serde_json::to_string(&entries).unwrap()).unwrap();
+        std::fs::write(&newf, "created").unwrap();
+        let msg = restore_dir(&snap).unwrap();
+        assert!(msg.contains("已重建目录"));
+        assert!(sub.is_dir());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello");
+        assert!(!newf.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

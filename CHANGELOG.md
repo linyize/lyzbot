@@ -27,6 +27,11 @@
     - `execpolicy.rs` evaluate 增加抗混淆变体投影（`$'…'` ANSI-C 展开 / 行继续折叠 / 组合）：`forbidden rm -rf /` 现在也能被 `r$'m' -rf /`、`$'\x72\x6d' -rf /` 触发（对齐 Hermes deny projection）；+1 单测
     - `rules.py` 增 wmic/vssadmin/bcdedit delete、robocopy /MIR、osascript delete、`git -c`
     - verify_terminal_guard.sh 加自动**绕过探测矩阵**（7 条基础危险命令 × 6 种混淆变换 = 40 变体全须拒），断言 → 137
+  - **第四批对齐（terminal 删除可回滚 + 自身/凭据保护 + 远程/下载执行/命令替换）**：
+    - **terminal 删除/改写前快照（P1）**：新增 `tools/terminal_undo.py`，terminal 执行前把 rm/mv/truncate/sed -i/重定向 的目标按现 manifest 格式备份进 snapshots（kind=file|dir，目录内文件逐个备份；重定向新建目标记 existed=false）；`src/snapshot.rs` 支持 kind=dir 重建目录；/rollback 现在也能恢复 terminal 删的文件（此前只有写文件工具能回滚）。上限 单文件20MB/总量200MB/2万文件；只快照 cwd/家目录//tmp 内路径
+    - **自身/凭据保护（P2）**：`terminal_guard.py` 增 `_store_roots`：`~/.lyzbot`（自身数据/会话/快照）、`~/.hermes`、`~/.ssh ~/.gnupg ~/.aws ~/.kube ~/.docker ~/.config/gh`、shell rc（`.bashrc/.zshrc/.profile/.bash_profile/.zprofile`）→ 删除/原地改/重定向一律硬拒（对齐 Hermes hermes_store+file_safety）；`tools/patch_file.py` 补上与 write_text_file 相同的 SENSITIVE 目录拒绝
+    - **远程/下载执行/命令替换（P3）**：`_check_ssh`（ssh/mosh 远程命令递归扫描 + 远端 git 强推/reset --hard/clean -f 拒）、`_check_fetch_exec`（同命令 curl/wget 写文件后执行该文件）、`_expand_cmd_subst`（`$(echo PATH)` / 反引号 字面量替换变体）
+    - 单测 +1（snapshot 目录恢复）；verify_terminal_guard 137 → 161 断言；新增 `tests/verify_terminal_undo.sh` 20 项端到端（含 terminal.py rm 后 /rollback 恢复）
 
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：

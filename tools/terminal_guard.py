@@ -33,6 +33,21 @@ _POSIX_PROTECTED = (
 # 重定向/写设备时允许的设备汇（不算"破坏系统"）
 _DEV_SINKS = ("/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/", "/proc/self/fd/")
 
+# 自身/凭据类受保护路径（对齐 Hermes hermes_store.py 里的 HERMES_PROTECTED_SUBPATHS + file_safety.py）：
+# agent 自身的数据目录（会话/记忆/快照/审批白名单）、另一 agent 的存储、凭据目录、shell rc 文件
+_CRED_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gh")
+_SHELL_RC = (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile")
+
+
+def _store_roots(home):
+    roots = []
+    lh = (os.environ.get("LYZBOT_HOME") or "").strip() or os.path.join(home, ".lyzbot")
+    roots.append(os.path.normpath(lh))
+    roots.append(os.path.join(home, ".hermes"))
+    roots.extend(os.path.join(home, x) for x in _CRED_DIRS)
+    roots.extend(os.path.join(home, x) for x in _SHELL_RC)
+    return roots
+
 _CMD_FLAG = re.compile(r"(?i)^/(?:[sfqiy])$|^/(?:a[rhs]*)$")
 _WIN_PATH = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\)")
 _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)|%(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)%")
@@ -122,13 +137,25 @@ def _is_protected(p, home):
                 continue
             if low == rl or low.startswith(rl + "\\"):
                 return True
-        return low == home.lower().rstrip("\\")
+        if low == home.lower().rstrip("\\"):
+            return True
+        for r in _store_roots(home):
+            rl = r.lower().rstrip("\\")
+            if low == rl or low.startswith(rl + "\\"):
+                return True
+        return False
     if p == "/":
         return True
     for r in _POSIX_PROTECTED:
         if p == r or p.startswith(r + "/"):
             return True
-    return p == home.rstrip("/")
+    if p == home.rstrip("/"):
+        return True
+    for r in _store_roots(home):
+        r = r.rstrip("/")
+        if p == r or p.startswith(r + "/"):
+            return True
+    return False
 
 
 def _wildcard_base(tok):
@@ -422,7 +449,41 @@ def _check_power(toks):
     return None
 
 
-def _check_segment(seg, cwd, home):
+def _check_ssh(toks, cwd, home, depth=0):
+    """ssh [选项] host <远程命令…>：远程命令文本递归走同一套检查（对齐 Hermes remote_power/remote_vcs）"""
+    if depth >= 2:
+        return None
+    ci = _cmd_index(toks)
+    if ci is None:
+        return None
+    base = _base_name(toks[ci])
+    if base not in ("ssh", "mosh"):
+        return None
+    args = toks[ci + 1:]
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t.startswith("-"):
+            # -o Key=Value / -p 22 / -i key 等带值选项：两字母开关若后还有非选项 token 就跳过它
+            if len(t) == 2 and t[1] in "bBcDEeFIiJLlmoOpQRSwW":
+                i += 2
+            else:
+                i += 1
+            continue
+        break
+    if i >= len(args) - 1:
+        return None  # 只有 host（交互登录），没有远程命令
+    remote = " ".join(args[i + 1:])
+    h = _danger_in_text(remote, cwd, depth + 1)
+    if h:
+        return f"ssh 远程命令 {h}"
+    # 远程仓库破坏性操作（对齐 Hermes remote_vcs）：强推 / 硬重置 / 强制清理
+    if re.search(r"(?i)\bgit\b[^\n]*\b(?:push\b[^\n]*?(?:\s-f\b|\s--force\b|\s\+\S)|reset\s+--hard|clean\s+-[a-z]*f)", remote):
+        return f"ssh 远程 git 破坏性操作（{remote[:80]}）"
+    return None
+
+
+def _check_segment(seg, cwd, home, depth=0):
     toks = _shell_tokens(seg)
     if not toks:
         return None
@@ -438,7 +499,10 @@ def _check_segment(seg, cwd, home):
     hit = _check_inplace_writes(toks, cwd, home)
     if hit:
         return hit
-    return _check_power(toks)
+    hit = _check_power(toks)
+    if hit:
+        return hit
+    return _check_ssh(toks, cwd, home, depth)
 
 
 def _danger_in_text(text, cwd, depth=0):
@@ -456,7 +520,7 @@ def _danger_in_text(text, cwd, depth=0):
         seg = seg.strip()
         if not seg:
             continue
-        hit = _check_segment(seg, cwd, home)
+        hit = _check_segment(seg, cwd, home, depth)
         if hit:
             return hit
     # 2) 解释器内嵌删除：整段文本看「解释器 + 删除 API + 受保护路径字面量」
@@ -518,14 +582,32 @@ def _expand_braces(s):
     return out[:16]
 
 
+_SUBST_LIT = re.compile(r"\$\(\s*(?:echo|printf)\s+([^()$`]+?)\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`")
+
+
+def _expand_cmd_subst(s):
+    """字面量 $(echo PATH) / `echo PATH` → PATH（真实 shell 会这样展开）"""
+    def rep(m):
+        body = (m.group(1) or m.group(2) or "").strip()
+        return body.strip("'\"")
+
+    try:
+        return _SUBST_LIT.sub(rep, s)
+    except Exception:
+        return s
+
+
 def _variants(cmd):
-    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开，及组合"""
+    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开 / 字面量命令替换，及组合"""
     ans = _expand_ansi_c(cmd)
     lc = cmd.replace("\\\n", "").replace("\\\r\n", "")
+    sub = _expand_cmd_subst(cmd)
     out = [
         cmd,
         ans,
         lc,
+        sub,
+        _expand_cmd_subst(ans),
         _ESCAPED_WORD.sub("", cmd),
         _ESCAPED_WORD.sub("", ans),
         _expand_ansi_c(lc),
@@ -572,10 +654,65 @@ def _strip_inert_heredocs(text):
     return "\n".join(out)
 
 
+_FETCH_CMDS = ("curl", "wget")
+_EXEC_RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "python", "python3", "py", "source", "."}
+
+
+def _fetch_targets(toks, ci):
+    """curl/wget 写出的本地文件（-o/--output/-O/--output-document/--output-document=）"""
+    base = _base_name(toks[ci])
+    args = toks[ci + 1:]
+    out = []
+    for i, t in enumerate(args):
+        low = t.lower()
+        if base == "curl" and t == "-O":
+            continue  # curl -O 用远端文件名，无参
+        if low in ("-o", "--output", "--output-document") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif low.startswith("--output=") or low.startswith("--output-document="):
+            out.append(t.split("=", 1)[1])
+        elif base == "curl" and t.startswith("-o") and len(t) > 2 and not t.startswith("--"):
+            out.append(t[2:])
+    return out
+
+
+def _check_fetch_exec(text, cwd):
+    """同一条命令字符串里：curl/wget 下载到文件 + 后续段执行该文件（对齐 Hermes fetch_exec）"""
+    fetched = []
+    for seg in _split_segments(text):
+        seg = seg.strip()
+        if not seg:
+            continue
+        toks = _shell_tokens(seg)
+        ci = _cmd_index(toks) if toks else None
+        if ci is None:
+            continue
+        base = _base_name(toks[ci])
+        if base in _FETCH_CMDS:
+            for p in _fetch_targets(toks, ci):
+                if p and p != "-" and not _is_dev_sink(p):
+                    fetched.append(_norm(p, cwd))
+            continue
+        if not fetched:
+            continue
+        args = toks[ci + 1:]
+        cand = None
+        if base in _EXEC_RUNNERS:
+            cand = next((a for a in args if not a.startswith("-")), None)
+        elif toks[ci].startswith(("./", "/", "~")) or "/" in toks[ci]:
+            cand = toks[ci]
+        if cand and _norm(cand, cwd) in fetched:
+            return f"下载后直接执行 {cand}"
+    return None
+
+
 def _scan(text, cwd):
     for v in _variants(text):
         v = _strip_inert_heredocs(v)
         h = _danger_in_text(v, cwd)
+        if h:
+            return h
+        h = _check_fetch_exec(v, cwd)
         if h:
             return h
     return None

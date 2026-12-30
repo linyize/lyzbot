@@ -28,7 +28,7 @@
 - 技能复盘成本控制：`review_max_input_tokens` 单次复盘输入 token 封顶（默认 min(窗口×75%, 600k) 或 120k 回退）；`review_defer = auto` 本地端点等空闲再跑、新快照覆盖合并排队（`review_defer_settle_secs` 20s / `review_defer_max_age_secs` 1800s）
 - 技能（`skills/*/SKILL.md`）按需 `skill_view` 加载，`skill_manage` 自沉淀；技能索引缓存 + 按使用频率分层（rank）+ 摘要去重
 - 提示词条件拼装：可用工具目录与规则按**实际注册工具**门控（规则 25 条，工具不在就整条略去、编号重排）；控制帧防提示注入（harness 注入的控制消息包在 `<ctrl nonce=…>` 帧里，nonce 每进程随机，工具输出/网页里的同款文字只当数据）
-- `/rollback` 或 `lyzbot snapshot restore` 回滚最近一次写文件（write_text_file/patch_file/apply_patch 写前自动快照，<data_dir>/snapshots 保留 20 份）
+- `/rollback` 或 `lyzbot snapshot restore` 回滚最近一次快照（写文件工具写入前 + terminal 的 rm/mv/truncate/sed -i/重定向 执行前自动快照，<data_dir>/snapshots 保留 20 份）
 - 提示词文件化：`soul.md`（人设，`lyzbot init` 生成默认模板，改文件即时生效，>2000 字截断）、`system_prompt.md` / `subagent_prompt.md` / `summary_prompt.md` 可覆盖内置提示
 
 **运行时能力**

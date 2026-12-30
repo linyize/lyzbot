@@ -7,6 +7,7 @@
 args: {path, old_string, new_string, replace_all?}"""
 import sys
 import os
+import re
 import json
 import difflib
 try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
@@ -93,6 +94,13 @@ def main():
     rep_all = bool(args.get("replace_all"))
     if not old:
         return {"type": "result", "ok": False, "text": "old_string 不能为空"}
+    # 敏感目录保护（与 write_text_file.py 对齐）：凭据/agent 存储/shell rc 不允许改写
+    SENSITIVE = (".ssh", ".hermes", ".config", ".local", ".gnupg", ".lyzbot", ".bashrc", ".profile")
+    if path:
+        parts = re.split(r"[\\/]", os.path.realpath(path))
+        if any(p in SENSITIVE for p in parts):
+            return {"type": "result", "ok": False,
+                    "text": f"该路径属于敏感目录（{('/'.join(x for x in parts if x in SENSITIVE))}），拒绝修改；换到 /tmp 或主目录下普通路径"}
     try:
         s = open(path, "r", encoding="utf-8").read()
     except FileNotFoundError:
