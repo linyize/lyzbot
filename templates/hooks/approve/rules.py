@@ -28,6 +28,16 @@ RULES = [
     (r">\s*/dev/sd|>\s*/etc/|>\s*/usr/|>\s*/boot/|>\s*/var/lib/", "重定向覆盖系统路径"),
     (r"\bmv\b[^;|&]*\s(/etc|/usr|/var|/boot)/", "移动/覆盖系统目录"),
     (r"\bmkfs|\bformat\b", "格式化"),
+    # —— Windows（PowerShell / cmd）——
+    (r"(?i)\bRemove-Item\b[^|;]*\s-(?:Recurse|r)\b", "递归删除（Remove-Item -Recurse）"),
+    (r"(?i)\b(?:Remove-Item|del|erase)\b[^|;]*\s-Force\b", "强制删除（Remove-Item -Force）"),
+    (r"(?i)\b(?:del|erase)\s+[^|;]*\s/[sfq]\b", "cmd 删除（del /s /q）"),
+    (r"(?i)\b(?:rmdir|rd)\s+[^|;]*\s/[sq]\b", "cmd 递归删目录（rmdir /s）"),
+    (r"(?i)\b(?:Stop-Process|taskkill)\b[^|;]*\s(?:-Force|/f)\b", "强制杀进程（Stop-Process/taskkill）"),
+    (r"(?i)\b(?:Format-Volume|Clear-Disk|Initialize-Disk|diskpart)\b", "磁盘格式化/分区（Windows）"),
+    (r"(?i)\breg\s+delete\b|\bsc(?:\.exe)?\s+delete\b|\bRemove-Service\b", "删除注册表项/系统服务"),
+    (r"(?i)\bInvoke-Expression\b|\biex\b\s|-EncodedCommand\b", "动态执行/编码命令（Invoke-Expression/-EncodedCommand）"),
+    (r"(?i)\b(?:Stop-Computer|Restart-Computer)\b|\bshutdown\s+/[rs]\b", "关机/重启（Windows）"),
 ]
 for pat, desc in RULES:
     if re.search(pat, cmd):

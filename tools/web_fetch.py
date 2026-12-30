@@ -9,6 +9,12 @@ args: {url, render?（true=直接用 Playwright 渲染）, proxy?}  proxy 例 "h
 """
 import sys, json, os, re, subprocess, urllib.request, urllib.error
 from html.parser import HTMLParser
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 MAX_CHARS = 30000
 BROWSER_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser.py")

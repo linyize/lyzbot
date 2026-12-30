@@ -1320,6 +1320,18 @@ fn api_logs(q: &[(String, String)]) -> Resp {
         return Resp::err(400, &format!("unit 只允许 {}", LOG_UNITS.join("/")));
     }
     let lines: usize = query_get(q, "lines").and_then(|v| v.parse().ok()).unwrap_or(120).clamp(1, 1000);
+    #[cfg(windows)]
+    {
+        let _ = lines;
+        return Resp::text(
+            200,
+            "text/plain; charset=utf-8",
+            "（Windows 没有 journalctl：日志请查看运行 lyzbot 的终端窗口/服务输出；用 channel 日志请在终端里看 stderr）"
+                .to_string(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
     let full = crate::service::unit_for(unit);
     let out = std::process::Command::new("journalctl")
         .args(["--user", "-u", &full, "-n", &lines.to_string(), "--no-pager"])
@@ -1334,6 +1346,7 @@ fn api_logs(q: &[(String, String)]) -> Resp {
             format!("（journalctl 失败: {}）", String::from_utf8_lossy(&o.stderr).trim()),
         ),
         Err(e) => Resp::text(200, "text/plain; charset=utf-8", format!("（journalctl 不可用: {e}）")),
+    }
     }
 }
 

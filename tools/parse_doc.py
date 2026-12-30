@@ -11,6 +11,12 @@ args: {"path": "/abs/file.docx", "max_chars": 8000(可选), "pages": "1-5"(可�
 import json
 import os
 import sys
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 
 def pdf_text(path, pages_spec):

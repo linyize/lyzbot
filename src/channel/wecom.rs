@@ -598,7 +598,28 @@ impl WecomClient {
         self.send_frame(&frame).await
     }
 
-    /// 审批卡：允许一次 / 始终允许 / 拒绝
+    /// 审批卡：允许 / 总是允许 / 拒绝
+    /// 企微客户端限制：main_title.desc 只显示约 20 字（超出 "…"），三个 4 字按钮也会被挤成图标+"…"。
+    /// 所以摘要（工具名+参数）走 sub_title_text（≤112 字，可多行），按钮用 2 字短文案。
+    pub async fn send_approval_card(&self, req_id: &str, text: &str, task_id: &str) -> Result<()> {
+        let (desc, sub) = approval_card_bits(text);
+        self.send_card_rich(
+            req_id,
+            "⚠️ 工具执行审批",
+            &desc,
+            Some(&sub),
+            &[],
+            task_id,
+            &[
+                ("允许", "approve:allow", 1),
+                ("总是", "approve:allow-always", 1),
+                ("拒绝", "approve:deny", 2),
+            ],
+        )
+        .await
+    }
+
+    /// 审批卡（旧式，仅 desc 一行）：保留兼容，主流程用 send_approval_card
     pub async fn send_card(&self, req_id: &str, title: &str, desc: &str, task_id: &str) -> Result<()> {
         self.send_card_buttons(
             req_id,
@@ -606,9 +627,9 @@ impl WecomClient {
             desc,
             task_id,
             &[
-                ("✅ 允许一次", "approve:allow", 1),
-                ("⭐ 始终允许", "approve:allow-always", 1),
-                ("❌ 拒绝", "approve:deny", 2),
+                ("允许", "approve:allow", 1),
+                ("总是", "approve:allow-always", 1),
+                ("拒绝", "approve:deny", 2),
             ],
         )
         .await
@@ -1082,6 +1103,38 @@ fn ask_bits(question: &str, options: &[String]) -> (String, Vec<(String, String)
     (q, rows)
 }
 
+/// 审批 prompt 文本 → 卡片用 (desc, sub_title_text)。
+/// 输入形如："⚠️ 工具 X 需要你确认后才会执行：\n<参数/规则/重放提示>\n点击下方按钮，或回复…"
+/// - 去掉 "点击下方按钮…" 操作提示行（按钮本身已表达）
+/// - 首行去掉 ⚠️ 前缀与尾部冒号，作为二级标题首行；余下几行接在后面
+/// - 截到 112 字（官方 sub_title_text 建议上限）
+fn approval_card_bits(text: &str) -> (String, String) {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.contains("点击下方按钮"))
+        .collect();
+    if lines.is_empty() {
+        return (String::new(), String::new());
+    }
+    let head = lines
+        .remove(0)
+        .trim_start_matches("⚠️")
+        .trim()
+        .trim_end_matches('：')
+        .trim_end_matches(':')
+        .to_string();
+    let mut sub = head;
+    for l in lines {
+        if !sub.is_empty() {
+            sub.push('\n');
+        }
+        sub.push_str(&l);
+    }
+    let sub: String = sub.chars().take(112).collect();
+    (String::new(), sub)
+}
+
 /// 纯函数：构造 button_interaction 模板卡片 JSON（便于单测）
 fn build_button_card(
     title: &str,
@@ -1221,6 +1274,33 @@ mod tests {
         assert!(plain.get("sub_title_text").is_none());
         assert!(plain.get("horizontal_content_list").is_none());
         assert_eq!(plain["main_title"]["desc"], "d");
+    }
+
+    #[test]
+    fn approval_card_bits_uses_sub_title() {
+        // 企微卡片 desc 只显示 ~20 字：审批摘要必须走 sub_title_text（≤112 字）
+        let text = "⚠️ 工具 approve_echo 需要你确认后才会执行：\n参数：{\"x\":\"审批窗口测试：这是一段较长的中文参数\"}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（300 秒内有效，超时自动拒绝）";
+        let (desc, sub) = approval_card_bits(text);
+        assert!(desc.is_empty());
+        assert!(sub.starts_with("工具 approve_echo 需要你确认后才会执行"), "{sub}");
+        assert!(sub.contains("审批窗口测试"), "{sub}");
+        assert!(!sub.contains("点击下方按钮"), "{sub}");
+        assert!(sub.chars().count() <= 112);
+        let long = format!("⚠️ 工具 terminal 需要你确认后才会执行：\n{}", "很长的参数".repeat(50));
+        let (_, sub2) = approval_card_bits(&long);
+        assert_eq!(sub2.chars().count(), 112);
+        // 卡片构造：title 固定、sub_title_text 有值、按钮为短文案
+        let card = build_button_card(
+            "⚠️ 工具执行审批",
+            "",
+            Some(&sub),
+            &[],
+            "t1",
+            &[("允许", "approve:allow", 1), ("总是", "approve:allow-always", 1), ("拒绝", "approve:deny", 2)],
+        );
+        assert_eq!(card["sub_title_text"], sub.as_str());
+        assert!(card["main_title"].get("desc").is_none());
+        assert_eq!(card["button_list"][0]["text"], "允许");
     }
 
     #[test]

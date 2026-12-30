@@ -17,6 +17,18 @@
   - Python 解释器统一解析 `python_prog()`：`LYZBOT_PYTHON` → `python3` → `python` → Windows `py -3`，`script_prog`（hooks / 审批 / 压缩插件 / cron 脚本共用）改为复用它，不再在 Windows 上硬编码 `python`
   - 子代理 `verify` 命令：Windows 改用 `powershell -NoProfile -Command`（原先硬编码 `sh -c`，无 Git Bash 时直接失败）
   - 测试脚本：`verify_update.sh` 支持 Windows 资产名（`lyzbot-windows-<arch>-9.9.9.zip` + `lyzbot.exe`）；`verify_prompt_env.sh` 的 cwd 断言按路径分隔符归一后比较
+- **Windows 0.5.14 复测报告修复**（Windows Server 2022，cp936 locale，无 rg/grep）：
+  - P0 编码：外部工具子进程（`tools.rs`）、hooks/审批/压缩（`run_limited`）、cron 脚本统一注入 `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8`；`tools/*.py` 启动时对 stdin/stdout/stderr `reconfigure(encoding="utf-8")`；`write_text_file` 先编码校验再打开文件（不再把旧文件截成 0 字节），且 Windows 不再把 POSIX `/tmp` 当允许目录
+  - `patch_file` 模糊匹配保留原段行尾换行符（修 `one\nTWOthree` 粘行）；verify_patch_tool 加回归项
+  - cron 脚本：Windows 上 `.sh` 真正跳过并保留提示（此前提示会被占位命令输出覆盖）
+  - 默认审批规则（`templates/hooks/approve/rules.py`）补 Windows 危险命令：Remove-Item -Recurse/-Force、del/erase /s /q、rmdir /s、Stop-Process/taskkill、Format-Volume/Clear-Disk/diskpart、reg delete/sc delete、Invoke-Expression/-EncodedCommand、Stop-Computer/Restart-Computer/shutdown
+  - `terminal`：Windows PowerShell 包装追加 `; exit $LASTEXITCODE`（透传真实退出码，含后台 runner）；工具描述改为平台无关（INSTALL 附录 + templates）
+  - `browser`：缺 Playwright 时返回标准 JSON 错误（不再 traceback 无输出）
+  - `/api/logs` 在 Windows 返回明确说明（无 journalctl）
+  - 旧式 `skills/<name>/SKILL.md` 用目录名作技能名（不再全叫 SKILL）+1 单测（239）
+  - `cron list` 的 last_run 格式化成本地时间；`cluster.py` 按分钟×60 格式化 last_run
+  - `tools.rs` 内置覆盖提示从 info 降到 debug（消除每次 CLI 的 6 行噪声）
+  - **企微审批卡片内容可见性**：`main_title.desc` 在企微客户端只显示约 20 字、3 个 4 字按钮被挤成图标+"…"。审批卡改用 `send_card_rich`：摘要（工具名+参数/规则/重放提示）放 `sub_title_text`（≤112 字、多行），按钮改短文案「允许 / 总是 / 拒绝」；审批文案里的超时秒数改为实际 `approval_timeout_secs()`（原写死 120 秒）；+1 单测（240）
 
 ## [0.5.14] - 2026-12-30
 

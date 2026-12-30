@@ -1499,8 +1499,8 @@ impl<'a> Agent<'a> {
                                         ""
                                     };
                                     let prompt = format!(
-                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
-                                        name, brief, hook_line, replay_line
+                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（{} 秒内有效，超时自动拒绝）",
+                                        name, brief, hook_line, replay_line, crate::approve::approval_timeout_secs()
                                     );
                                     let decision = match self.approve {
                                         Some(ap) => ap.ask(&prompt).await,
@@ -1953,8 +1953,8 @@ impl<'a> Agent<'a> {
                     let decision = match self.approve {
                         Some(ap) => {
                             let prompt = format!(
-                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（120 秒内有效，超时自动拒绝）",
-                                tc.name, brief, hook_line, replay_line
+                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（{} 秒内有效，超时自动拒绝）",
+                                tc.name, brief, hook_line, replay_line, crate::approve::approval_timeout_secs()
                             );
                             tracing::info!("等待审批: {}", tc.name);
                             ap.ask(&prompt).await
@@ -4352,6 +4352,7 @@ fn run_limited(
     stdin: Option<&str>,
 ) -> Result<String> {
     use std::io::Read;
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     if stdin.is_some() {

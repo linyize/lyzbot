@@ -1102,7 +1102,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             r.cron,
                             r.prompt,
                             r.target,
-                            r.last_run
+                            if r.last_run > 0 {
+                                cron::format_minute_local(r.last_run)
+                            } else {
+                                "从未运行".to_string()
+                            }
                         );
                         if !r.script.is_empty() {
                             println!("    script={}", r.script);
@@ -2238,7 +2242,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                     );
                                     let r = match p {
                                         approve::Prompt::Approval { text } => {
-                                            c4.send_card(&req4, "⚠️ 工具执行审批", &text, &task_id).await
+                                            c4.send_approval_card(&req4, &text, &task_id).await
                                         }
                                         approve::Prompt::Ask { question, options } => {
                                             c4.send_ask_card(&req4, &question, &options, &task_id).await
@@ -3636,34 +3640,31 @@ async fn exec_cron_job(
             script_out = "（script 名非法，需为 scripts/ 下相对名，已忽略）".to_string();
         } else {
             let path = config::data_dir().join("scripts").join(name);
-            let mut cmd = match agents::script_prog(&path) {
-                Some((interp, args)) => {
-                    let mut c = std::process::Command::new(interp);
-                    c.args(args);
-                    c
-                }
+            match agents::script_prog(&path) {
                 None => {
-                    // Windows 上 .sh 不可用：直接给出提示
-                    script_out = "（.sh 脚本在 Windows 不支持，请改写为 .py 或 .ps1）".to_string();
-                    let mut c = std::process::Command::new("cmd");
-                    c.arg("/c").arg("exit 1");
-                    c
+                    // Windows 上 .sh 不可用：跳过并提示，不再跑一个必然失败的占位命令
+                    script_out = "（.sh 脚本在 Windows 不支持，请改写为 .py 或 .ps1，已跳过）".to_string();
                 }
-            };
-            match cmd.output() {
-                Ok(o) => {
-                    let so = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    let se = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    script_out = so.chars().take(8000).collect::<String>();
-                    if !o.status.success() {
-                        script_out.push_str(&format!(
-                            "\n（脚本退出码 {}，stderr: {}）",
-                            o.status.code().unwrap_or(-1),
-                            se.chars().take(500).collect::<String>()
-                        ));
+                Some((interp, args)) => {
+                    let mut cmd = std::process::Command::new(interp);
+                    cmd.args(args);
+                    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+                    match cmd.output() {
+                        Ok(o) => {
+                            let so = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                            let se = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            script_out = so.chars().take(8000).collect::<String>();
+                            if !o.status.success() {
+                                script_out.push_str(&format!(
+                                    "\n（脚本退出码 {}，stderr: {}）",
+                                    o.status.code().unwrap_or(-1),
+                                    se.chars().take(500).collect::<String>()
+                                ));
+                            }
+                        }
+                        Err(e) => script_out = format!("（脚本执行失败: {e}）"),
                     }
                 }
-                Err(e) => script_out = format!("（脚本执行失败: {e}）"),
             }
         }
     }

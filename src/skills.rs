@@ -150,7 +150,11 @@ fn scan_dir(d: &Path, out: &mut Vec<SkillInfo>) {
             if p.extension().and_then(|s| s.to_str()) != Some("md") {
                 continue;
             }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let mut stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            // 旧式嵌套布局 skills/<name>/SKILL.md：用目录名当技能名（否则全叫 SKILL 互相冲突）
+            if stem.eq_ignore_ascii_case("SKILL") && sanitize(&cat) {
+                stem = cat.clone();
+            }
             if !sanitize(&stem) || out.iter().any(|x| x.name == stem) {
                 continue;
             }
@@ -1417,6 +1421,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn nested_skill_dir_named_after_directory() {
+        // 旧式嵌套布局 skills/<name>/SKILL.md：技能名取目录名，而不是都叫 SKILL
+        let dir = std::env::temp_dir().join(format!("lyzbot_skills_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("beta")).unwrap();
+        std::fs::write(
+            dir.join("beta").join("SKILL.md"),
+            "---\ndescription: nested beta skill\n---\n正文",
+        )
+        .unwrap();
+        let idx = index(&dir);
+        let b = idx.iter().find(|s| s.name == "beta").expect("应命名为 beta");
+        assert_eq!(b.category, "beta");
+        assert_eq!(b.description, "nested beta skill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn frontmatter_and_fallback() {

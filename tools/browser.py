@@ -29,6 +29,12 @@ args：
   每个 session 各占一份；不用了可整个删掉（下次运行自动重建，只丢浏览器登录态/缓存）。
 """
 import sys, os, json, tempfile
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 try:  # POSIX 文件锁
     import fcntl
@@ -171,7 +177,11 @@ def main():
     lockf = open(lock_file, "w")
     _lock_ex(lockf)
 
-    from playwright.sync_api import sync_playwright
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        return {"type": "result", "ok": False,
+                "text": f"browser 需要 Playwright 但未安装（{e}）：先 `pip install playwright` 和 `playwright install chromium`（或装 Chrome）"}
 
     pw = sync_playwright().start()
     ctx = None
@@ -213,4 +223,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    r = main()
+    if isinstance(r, dict):
+        emit(r)

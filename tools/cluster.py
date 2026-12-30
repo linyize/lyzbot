@@ -22,6 +22,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 MAX_CHARS = 55000
 DEFAULT_URL = "http://127.0.0.1:8787"
@@ -98,6 +104,17 @@ def truncate(text: str, limit: int = MAX_CHARS) -> str:
         + f"\n…[输出过长 {len(text)} 字符，已裁剪；缩小参数或分页查]…\n"
         + text[-tail:]
     )
+
+
+def fmt_ts_min(m) -> str:
+    """cron last_run 存的是分钟数（unix 秒 / 60）"""
+    try:
+        m = int(m)
+    except (TypeError, ValueError):
+        return "—"
+    if m <= 0:
+        return "—"
+    return fmt_ts(m * 60)
 
 
 def fmt_ts(ts) -> str:
@@ -207,7 +224,7 @@ def fmt_cron(v: dict) -> str:
         script = f" script={c['script']}" if c.get("script") else ""
         out.append(
             f"#{c.get('id')} [{st}] {c.get('cron')} target={c.get('target')}"
-            f"{script} 上次={fmt_ts(c.get('last_run'))} prompt={str(c.get('prompt') or '')[:120]!r}"
+            f"{script} 上次={fmt_ts_min(c.get('last_run'))} prompt={str(c.get('prompt') or '')[:120]!r}"
         )
     return "\n".join(out)
 

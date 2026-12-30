@@ -9,6 +9,12 @@ import sys
 import os
 import json
 import difflib
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _syntax import check_file_syntax  # noqa: E402
@@ -114,6 +120,8 @@ def main():
         s2 = s
         for (a, b) in reversed(spans):
             seg = s2[a:b]
+            # 原匹配段末尾的换行符必须保留，否则新内容会和下一行粘连（one\nTWOthree）
+            seg_eol = "\r\n" if seg.endswith("\r\n") else ("\n" if seg.endswith("\n") else "")
             rep = new
             if new.splitlines() and not new.splitlines()[0][:1].isspace():
                 ind = first_indent(seg)
@@ -121,6 +129,11 @@ def main():
                     rep = "\n".join((ind + ln if ln.strip() else ln) for ln in new.splitlines())
                     if new.endswith("\n"):
                         rep += "\n"
+            if seg_eol:
+                if not rep.endswith("\n"):
+                    rep += seg_eol
+                elif seg_eol == "\r\n" and not rep.endswith("\r\n"):
+                    rep = rep[:-1] + "\r\n"
             s2 = s2[:a] + rep + s2[b:]
         how = f"模糊匹配（忽略空白/引号差异），替换 {len(spans) if rep_all else 1} 处"
 

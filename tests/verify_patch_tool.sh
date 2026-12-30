@@ -43,3 +43,8 @@ echo "$R" | grep -q '"ok": true' && echo "✅ write_text_file 正常文件 ok" |
 printf 'if True:\n    x = 1\n    y = 2\n' > $T/f.py
 R=$(call "{\"args\":{\"path\":\"$T/f.py\",\"old_string\":\"x = 1   \\n   y = 2\",\"new_string\":\"x = 5\\ny = 6\"}}")
 grep -q '    x = 5' $T/f.py && grep -q '    y = 6' $T/f.py && echo "✅ 模糊匹配保留缩进" || echo "❌ 缩进失败: $(cat $T/f.py)"
+
+# 8) 模糊匹配不得吃掉行尾换行（否则新内容与下一行粘连: one\nTWOthree）
+printf 'one\n  two  \nthree\n' > $T/g.txt
+R=$(call "{\"args\":{\"path\":\"$T/g.txt\",\"old_string\":\"two\\n\",\"new_string\":\"TWO\"}}")
+grep -q '^three' $T/g.txt && echo "✅ 模糊匹配保留行尾换行" || echo "❌ 换行被吞: $(cat $T/g.txt)"

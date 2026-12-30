@@ -79,7 +79,7 @@ impl ToolRegistry {
                         }
                         if let Some(ex) = defs.iter().find(|x| x.name == name) {
                             if ex.native {
-                                tracing::info!(
+                                tracing::debug!(
                                     "工具 {name} 已内置，忽略 {}（内置优先）",
                                     p.display()
                                 );
@@ -217,6 +217,9 @@ impl ToolRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // 外部工具多为 Python 脚本：强制 UTF-8 标准流。
+        // Windows 上进程默认 locale 是 cp936/GBK：stdin 中文乱码、stdout 的 JSONL 按 UTF-8 解析失败 → 结果变空
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         // 让工具进程自成进程组：agent 任务被 abort / 超时 → 连它的子进程树一起杀掉
         // （否则 /stop 中断后 bash 子进程会变孤儿继续跑，真机验收踩到过）
         #[cfg(unix)]

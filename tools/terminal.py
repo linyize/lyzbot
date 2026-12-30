@@ -14,6 +14,12 @@ args: {"command": "ls -l", "timeout": 30, "cwd": "~"(可选), "background": fals
 - 超时：SIGTERM → 等 3s → SIGKILL（杀整个进程组，避免 bash -c 的子进程残留）。
 """
 import sys, json, subprocess, shlex, os, time, tempfile, signal
+try:  # Windows 默认 locale（如 cp936）不是 UTF-8：强制标准流 UTF-8，保证 JSONL 协议中文正常
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 WIN = os.name == "nt"
 MAX = 8000
@@ -83,7 +89,9 @@ def default_shell():
 def shell_argv(cmd, login=True):
     """把一条命令包装成对应平台的 shell 调用"""
     if WIN:
-        return ["powershell", "-NoProfile", "-Command", cmd]
+        # PowerShell 会把原生命令的退出码吞成 0：显式把 $LASTEXITCODE 带出来（$null 时 exit 0）
+        wrapped = cmd + "\n; exit $LASTEXITCODE"
+        return ["powershell", "-NoProfile", "-Command", wrapped]
     return [default_shell(), "-lc" if login else "-c", cmd]
 
 
@@ -161,7 +169,7 @@ WIN_BG_RUNNER = (
     "import subprocess,sys\n"
     "cmd,log,rc,cwd=sys.argv[1:5]\n"
     "with open(log,'wb') as f:\n"
-    "    r=subprocess.run(['powershell','-NoProfile','-Command',cmd],cwd=cwd,stdin=subprocess.DEVNULL,"
+    "    r=subprocess.run(['powershell','-NoProfile','-Command',cmd+\\'\\n; exit $LASTEXITCODE\\'],cwd=cwd,stdin=subprocess.DEVNULL,"
     "stdout=f,stderr=subprocess.STDOUT)\n"
     "open(rc,'w').write(str(r.returncode))\n"
 )
