@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.15] - 2026-12-30
+
 ### Fixed
 - **macOS 环境测试报告修复**（0.5.14 在 macOS 实测）：
   - 图片附件路径解析（`extract_image_data_urls`）：此前在第一个空格处截断，`HOME`/数据目录含空格（如 `/Users/yz 1`）时图片不进模型上下文。改为按分隔符枚举候选、取第一个「图片扩展名 + 磁盘可读」的前缀；抽出 `extract_image_data_urls_in(media_dir, text)`，+1 含空格路径回归单测（237）
@@ -440,7 +442,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.14...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.15...HEAD
+[0.5.15]: https://github.com/linyize/lyzbot/compare/v0.5.14...v0.5.15
 [0.5.14]: https://github.com/linyize/lyzbot/compare/v0.5.13...v0.5.14
 [0.5.13]: https://github.com/linyize/lyzbot/compare/v0.5.12...v0.5.13
 [0.5.12]: https://github.com/linyize/lyzbot/compare/v0.5.11...v0.5.12
