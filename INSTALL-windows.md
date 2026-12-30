@@ -268,7 +268,7 @@ WinSW（把 exe 包成服务，`<onfailure action="restart" delay="5 sec"/>`）�
 | `send_media` 报「文件不存在或不是绝对路径」 | 老版代码只认 Linux `/` 开头路径：升级新版（`Path::is_absolute()`，`C:\…` 也可） |
 | `/restart` 报重启失败 | Windows 无 systemd-run，正常；用服务/任务重启 |
 | cron 不触发 | cron 只在对应通道进程里 tick：`lyzbot wecom` 只跑 `wecom:` 前缀，`lyzbot qq` 只跑 `qq:` |
-| hooks / cron `--script` 里的 `.sh` 没生效 | Windows 不支持 `.sh`（会打 warn 跳过）：改写为 `.py`（用 `python` 跑，无需 bash） |
+| hooks / cron `--script` 里的 `.sh` 没生效 | Windows 不支持 `.sh`（会打 warn 跳过）：改写为 `.py`（用 `py -3`/`python` 跑）或 `.ps1`（用 `powershell -NoProfile -ExecutionPolicy Bypass -File` 跑），都不需要 bash |
 | 会话里 `cd` / `export` 不保留 | Windows 版 `terminal.py` 不持久化会话状态，命令内自己 `Set-Location`/设环境变量 |
 
 ---
