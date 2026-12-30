@@ -552,6 +552,7 @@ impl WecomClient {
         let target = self.target_for_req(req_id).await;
         if respond_route(already, target.is_some()) == RespondRoute::Proactive {
             let t = target.clone().expect("respond_route 已保证有 target");
+            self.finish_placeholder(req_id).await;
             match self.send_proactive(&t, content).await {
                 Ok(()) => {
                     self.mark_replied(req_id).await;
@@ -569,6 +570,25 @@ impl WecomClient {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// 主动消息兜底时收尾「正在处理」占位气泡（否则客户端上一直挂着占位）
+    async fn finish_placeholder(&self, req_id: &str) {
+        let sid = self.placeholder.lock().await.remove(req_id);
+        let Some(sid) = sid else {
+            return;
+        };
+        let frame = json!({
+            "cmd": "aibot_respond_msg",
+            "headers": { "req_id": req_id },
+            "body": {
+                "msgtype": "stream",
+                "stream": { "id": sid, "finish": true, "content": "（已回复，见下方消息）" }
+            }
+        });
+        if let Err(e) = self.send_frame(&frame).await {
+            tracing::debug!("企微占位收尾失败: {e}");
         }
     }
 
