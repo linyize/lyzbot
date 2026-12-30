@@ -157,6 +157,13 @@ DENY = [
     "del /s /q C:\\\\ -Include *.tmp",
     "rm -r C:\\\\ -- -Include *.tmp",
     "pwsh -c \"Write-Host hi`r`nClear-Disk 0\"",
+    # —— 第十二批：GNU env -S / --split-string 字符串载荷投影（对齐 Hermes env_split）——
+    "env -S 'rm -rf /etc'",
+    "env -S'rm -rf /etc'",
+    "env --split-string 'rm -rf /etc'",
+    "env --split-string='rm -rf /etc'",
+    "env -i FOO=1 -S 'rm -rf /etc'",
+    "sudo env -S 'rm -rf /etc'",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -217,6 +224,7 @@ ALLOW = [
     "git commit -m \"msg\\nfor f in /etc/*; do rm -f $f; done\"",
     "Remove-Item -Recurse C:\\\\ -Include *.tmp",
     "Remove-Item -Recurse C:\\\\ -Inc *.tmp",
+    "env -S 'ls -la /tmp'", "env -S 'echo rm -rf /etc'", "env FOO=1 ls /tmp",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:

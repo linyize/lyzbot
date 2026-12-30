@@ -1072,6 +1072,30 @@ def _expand_cmd_subst(s):
         return s
 
 
+def _env_split_payloads(cmd):
+    """GNU env -S / --split-string '字符串'：env 会把字符串拆成 argv 再执行（对齐 Hermes env_split）"""
+    out = []
+    if not re.search(r"(?i)\benv\b", cmd):
+        return out
+    try:
+        for seg in _split_segments(cmd):
+            toks = _shell_tokens(seg)
+            ci = next((k for k, t in enumerate(toks) if _base_name(t) == "env"), None)
+            if ci is None:
+                continue
+            args = toks[ci + 1:]
+            for i, t in enumerate(args):
+                if t in ("-S", "--split-string") and i + 1 < len(args):
+                    out.append(args[i + 1])
+                elif t.startswith("--split-string="):
+                    out.append(t.split("=", 1)[1])
+                elif t.startswith("-S") and len(t) > 2 and not t.startswith("--"):
+                    out.append(t[2:])
+    except Exception:
+        pass
+    return out
+
+
 _PS_BT_ESCAPE = re.compile(r"`[nr]")
 
 
@@ -1103,6 +1127,8 @@ def _variants(cmd):
     # 原文本照常全扫，不会因此放行任何东西）
     if re.search(r"(?i)\b(?:powershell|pwsh|cmd)\b", cmd) and _PS_BT_ESCAPE.search(cmd):
         out.append(_PS_BT_ESCAPE.sub("; ", cmd))
+    # GNU env -S / --split-string：字符串载荷投影成独立变体（env 会把它拆成 argv 执行）
+    out.extend(_env_split_payloads(cmd))
     seen, res = set(), []
     for v in out:
         if v and v not in seen:

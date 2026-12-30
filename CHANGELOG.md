@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Changed
+- **guard 第十二批：GNU `env -S` / `--split-string` 字符串载荷投影（对齐 Hermes env_split）**：
+  - 实测漏点：`env -S 'rm -rf /etc'` 等 guard 放行（rules.py 只因文本含 `rm -rf` 走 ask，挂 auto-approve 就能执行）
+  - `_env_split_payloads`：按段找 `env` 命令位（含 `sudo env`、`env -i FOO=1 -S …`、`-S'…'` 粘连、`--split-string=v`），把字符串载荷投影成独立变体再扫（env 会把它拆成 argv 执行）
+  - 测试 +9（DENY 6 / ALLOW 3）
 - **guard 第十一批：分词细节对齐（quoted_newlines / grep_spans / 相对通配）+ `-Include` 窄化豁免**：
   - `_check_control_flow` 先遮引号正文（`_mask_quotes_all`：单引号全遮；双引号只留 `$VAR/${…}/$(` 引用）→ `echo "for f in /etc/*; do rm -f $f; done"` / `git commit -m "msg\nfor f …"` 不再误伤；真载荷（`bash -c "…"`、`eval`、heredoc 喂解释器）仍由 0c/2b/heredoc 递归路径拒
   - **修大误伤**：`_wildcard_base` 前导通配 `*.tmp` 原来返回 `/` → `rm *.tmp` / `rm -f *.log` 在家目录被当删根拒绝；现在返回 `.` 按 cwd 解析；相对通配解析为 home 本身时放行（`rm *.tmp`、`find . -name '*.tmp' -delete` 在 cwd=$HOME 可用），`cd / && rm *` 仍拒（cwd 是受保护系统目录）
