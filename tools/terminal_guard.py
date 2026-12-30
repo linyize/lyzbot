@@ -72,11 +72,14 @@ _WRAPPER_VALUE_OPTS = {
 }
 # 启动器自身的固定位置参数（timeout <dur> cmd）
 _WRAPPER_POSITIONAL = {"timeout": 1}
-_INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
+_INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|php|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
 _DEL_INLINE = re.compile(
     r"(?i)(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
     r"fs\.(?:rmSync|rm|unlink|rmdir|unlinkSync|rmdirSync)|Remove-Item\b|"
-    r"\[IO\.Directory\]::Delete|Directory\.Delete\b|\brm\s+-[a-z]*[rf][a-z]*\s|\brd\s+/s|\bdel\s+/[sq])"
+    r"\[IO\.Directory\]::Delete|Directory\.Delete\b|\brm\s+-[a-z]*[rf][a-z]*\s|\brd\s+/s|\bdel\s+/[sq]|"
+    # 第十四批（对齐 Hermes ask tier 覆盖不到的 perl/ruby/php 内联删除 API）
+    r"\bunlink\s*[(\"']|File\.(?:delete|unlink|rm)\b\s*\(?|FileUtils\.rm(?:_rf|_r|_f)?\b|"
+    r"Dir\.(?:rmdir|delete|unlink)\b|\brmdir\s*\(|\b(?:file_)?delete\s*\(|\brm_rf\s*\()"
 )
 # 子进程 API（argv 列表 / 命令字符串）
 _SUBPROC_OBJ = re.compile(
@@ -309,6 +312,10 @@ def _is_protected(p, home):
                 return True
         return False
     if p == "/":
+        return True
+    if p in ("/home", "/Users"):
+        # 家目录树根（对齐 Hermes hardline：rm /home 或 /home/* 属 system directory）。
+        # 仅精确匹配根本身——/home/<user>/... 子路径仍可删（用户工作区，不能一刀切）
         return True
     for r in _POSIX_PROTECTED:
         if p == r or p.startswith(r + "/"):

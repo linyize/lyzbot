@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Changed
+- **guard 第十四批（差分实测对齐 Hermes origin/main a725997 的删除类规则）**：
+  - `_DEL_INLINE` 加 perl/ruby/php 删除 API（`unlink "…"`、`File.delete/unlink`、`FileUtils.rm_rf`、`Dir.rmdir`、`unlink(`/`rmdir(`），`_INTERP` 加 `php` → `perl -e 'unlink "/etc/passwd"'`、`ruby -e 'File.delete("/etc/passwd")'`、`php -r 'unlink(...)'` 从全静默变为 guard 硬拒（/tmp 目标仍放行）
+  - `_is_protected` 加家目录树根精确匹配 `/home`、`/Users`：`rm -rf /home`、`rm -rf /home/*` 从 ask 升为硬拒（`/home/<user>/...` 子路径仍可删，不误伤）
+  - rules.py 新 ask 规则：`git branch -D` / `--delete --force`（含 `-C/-c` 前缀）；SQL `DROP TABLE/DATABASE`、`DELETE FROM` 无 WHERE（Hermes 同款 lookahead，WHERE 在注释/引号/后续语句里不算）、`TRUNCATE TABLE`；`docker/podman rm|container rm/prune|volume rm/prune|system prune/reset`（含 -H/-c 全局旗标跳过）与 `docker compose rm/down`；`chmod 777/666/o+w/a+w`（含 -R/--recursive）
+  - 三份线上 rules.py 已同步并备份；tests/verify_terminal_guard.sh 断言 +35
+  - 残余（有意偏离，与 Hermes 不同）：Hermes 对任何 `perl/ruby -e` 都 ask（"script execution via -e/-c flag"），lyzbot 只按内容判危险（与 `python3 -c 'print(1)'` 放行同策略）
 - **guard 第十三批：对齐 Hermes origin/main 新增 tier（output_options / PowerShell EncodedCommand 前缀 / Windows 破坏持久化 / .env·凭据）**：
   - **输出选项写文件**（Hermes output_options，ParseGap）：`curl -o`/`wget -O`/`sort -o`/`git --output=`/`git archive -o` 与 `>` 等价覆盖 —— 目标受保护（shell rc/凭据/自身目录）→ guard 硬拒（`_opt_values` 支持 `-o V`/`-oV`/`--out V`/`--out=V`）
   - **PowerShell -EncodedCommand 前缀拼写**：`pwsh -e/-en/-enc/-ec …`（`_PS_ENC_FULL`）→ base64(UTF-16LE) 解码递归扫 → payload 删受保护路径硬拒（此前只有完整拼写才 ask，`-enc` 完全不表态）

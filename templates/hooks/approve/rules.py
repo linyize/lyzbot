@@ -126,6 +126,16 @@ RULES = [
     (r"(?i)(?:>|>>)\s*['\"]?[^\s'\";|&]*\.env\b|\btee\b[^\n;|]*\.env\b|(?:sed|perl|ruby)\b[^\n;|]*\s-[A-Za-z]*i[^\n;|]*\.env\b|(?:curl|wget)\b[^\n;|]*\s(?:-o|-O|--output|--output-document)[=\s]+['\"]?[^\s'\";|]*\.env\b", "覆盖写 .env（敏感配置/密钥文件）"),
     (r"(?i)\b(?:curl|wget)\b[^\n;|]*(?:\s-d\s+@|\s-d\s+\"?\$|-F\s[^\s=]*=@|--data-binary\s+@|-T\s|--upload-file\s+)[^\n;|]*(?:\.ssh/|\.gnupg/|\.aws/|\.kube/|\.lyzbot/|\.env\b|id_rsa|id_ed25519|credentials)", "上传/外带凭据文件（curl/wget 上传标志 + 凭据路径）"),
     (r"(?i)\b(?:Stop-Computer|Restart-Computer)\b|\bshutdown\s+/[rs]\b", "关机/重启（Windows）"),
+    # —— 第十四批（差分实测对齐 Hermes ask tier）：git 删分支 / SQL 破坏 / 容器卷 / 世界可写 ——
+    (r"(?i)\bgit\b(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)\S+)*\s+branch\s+(?-i:-D)\b", "git 强删分支（git branch -D）"),
+    (r"(?i)\bgit\b(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)\S+)*\s+branch\b[^;|&\n]*?(?:-d\b|--delete\b)[^;|&\n]*?(?:-f\b|--force\b)", "git 强删分支（--delete + --force）"),
+    (r"(?i)\bgit\b(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)\S+)*\s+branch\b[^;|&\n]*?(?:-f\b|--force\b)[^;|&\n]*?(?:-d\b|--delete\b)", "git 强删分支（--force + --delete）"),
+    (r"(?i)\bDROP\s+(?:TABLE|DATABASE)\b", "SQL DROP（删表/删库）"),
+    (r"(?i)\bDELETE\s+FROM\b(?!(?:(?!--|/\*)(?:[^\n;&|#<>'\"`$]|\$(?![A-Za-z_0-9\x80-\U0010ffff]*\$)))*\bWHERE\b)", "SQL DELETE 无 WHERE（整表删除）"),
+    (r"(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w", "SQL TRUNCATE"),
+    (r"(?i)\b(?:docker|podman)\b(?:\s+-\S+(?:\s+(?!-)\S+)?)*\s+(?:rm\b|container\s+(?:rm|remove|prune)\b|volume\s+(?:rm|remove|prune)\b|system\s+(?:prune|reset)\b)", "docker/podman 删容器/卷/清理（数据销毁）"),
+    (r"(?i)\bdocker(?:-compose|\s+compose)\b(?:\s+-\S+(?:\s+(?!-)\S+)?)*\s+(?:rm|down)\b", "docker compose 删容器/停栈"),
+    (r"\bchmod\s+(?:-[^\s]*\s+)*(?:777|666|o\+[rwx]*w|a\+[rwx]*w)\b", "世界可写权限（chmod 777/666/o+w/a+w）"),
 ]
 
 # 脚本内容审查用的规则子集：只看「删/改系统受保护路径」「通配符删根」「删注册表/服务/磁盘」
