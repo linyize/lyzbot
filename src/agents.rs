@@ -1499,8 +1499,8 @@ impl<'a> Agent<'a> {
                                         ""
                                     };
                                     let prompt = format!(
-                                        "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（{} 秒内有效，超时自动拒绝）",
-                                        name, brief, hook_line, replay_line, crate::approve::approval_timeout_secs()
+                                        "工具 {} 需要你确认后才会执行：\n{}{}{}",
+                                        name, brief, hook_line, replay_line
                                     );
                                     let decision = match self.approve {
                                         Some(ap) => ap.ask(&prompt).await,
@@ -1810,7 +1810,7 @@ impl<'a> Agent<'a> {
                     }
                     _ => {}
                 }
-                // ask_user 内建工具：发按钮选择题（1-4 个问题，各 2-6 选项；兼容老式单问题格式）
+                // ask_user 内建工具：发 ❓ 文字选择题（1-4 个问题，各 2-6 选项；兼容老式单问题格式）
                 if tc.name == "ask_user" {
                     let args: serde_json::Value =
                         serde_json::from_str(&tc.arguments).unwrap_or_default();
@@ -1953,8 +1953,8 @@ impl<'a> Agent<'a> {
                     let decision = match self.approve {
                         Some(ap) => {
                             let prompt = format!(
-                                "⚠️ 工具 {} 需要你确认后才会执行：\n{}{}{}\n点击下方按钮，或回复「是」执行 /「始终」永久允许 /「否」拒绝（{} 秒内有效，超时自动拒绝）",
-                                tc.name, brief, hook_line, replay_line, crate::approve::approval_timeout_secs()
+                                "工具 {} 需要你确认后才会执行：\n{}{}{}",
+                                tc.name, brief, hook_line, replay_line
                             );
                             tracing::info!("等待审批: {}", tc.name);
                             ap.ask(&prompt).await
@@ -3500,7 +3500,7 @@ const PROMPT_TOOL_CATALOG: &[(&str, &str)] = &[
     ("remember", "保存长期记忆：store=memory 存任务经验/环境事实，store=user 存用户画像/偏好"),
     ("forget_memory", "按 id 或子串删除记忆"),
     ("patch_memory", "改一条旧记忆：old_text 是条目内唯一子串，new_text 替换这一段、其余内容保留；用于压缩合并/更新过期事实"),
-    ("ask_user", "向用户发按钮选择题，可一次问 1-4 个问题、每问 2-6 个选项"),
+    ("ask_user", "向用户发 ❓ 文字选择题（编号选项），可一次问 1-4 个问题、每问 2-6 个选项"),
     ("skill_manage", "创建/更新/删除技能"),
     ("cron_manage", "定时任务：list/add/rm/enable/disable，add 自动投递当前会话"),
     ("delegate_task", "委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具"),
@@ -3516,7 +3516,7 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("只有工具调用成功后才能在回复里说「已发送」，禁止编造发送行为。发送结果以 send_media 工具返回为准。", &["send_media"]),
     ("用户说「记住…」或透露长期偏好/事实时：关于用户本人/偏好/做事方式 → remember(store=user)；任务经验/环境事实 → remember(默认 store=memory)。用户要求忘掉某条记忆时调用 forget_memory；记忆库提示用量≥80% 时，新增前先 patch_memory 压缩合并或 forget_memory 删旧条目。", &["remember", "forget_memory", "patch_memory"]),
     ("回复前先扫 [可用技能] 列表：只要技能与当前任务相关（哪怕只是部分相关），就必须先调用 skill_view 读全文再照做——宁可多读一个也别漏了步骤、坑和既定流程；确实没有相关技能才直接开干。", &["skill_view"]),
-    ("有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发按钮选项而不是纯文字提问。", &["ask_user"]),
+    ("有多个方案要用户选时（拿不准意图、二选一/多选），用 ask_user 发 ❓ 编号选项而不是纯文字提问。", &["ask_user"]),
     ("用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。", &["cron_manage", "skill_manage"]),
     ("要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。", &["delegate_task"]),
     ("terminal background 任务结束时系统会自动推送通知，无需反复轮询。", &["terminal"]),
@@ -4824,13 +4824,13 @@ pub fn builtin_forget_memory_schema() -> serde_json::Value {
     })
 }
 
-/// 内置 ask_user 工具 schema（按钮选择题；可一次问 1-4 个问题）
+/// 内置 ask_user 工具 schema（❓ 文字选择题；可一次问 1-4 个问题）
 pub fn builtin_ask_user_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
             "name": "ask_user",
-            "description": "向用户提问并给出按钮选项（用户点击直接作答）。可一次问 1-4 个问题（按顺序逐题弹出）。每个问题默认单选；需要多选/自由文本时给该项 multi_select=true（改为文字编号列表回答）。有多种方案/选择拿不准用户意图时用它，比开放式提问体验好。",
+            "description": "向用户发 ❓ 文字选择题（编号列出选项，用户回复编号/选项文字/自己的答案作答）。可一次问 1-4 个问题（按顺序逐题发送）。每个问题默认单选；multi_select=true 为多选（可回多个编号）。有多种方案/选择拿不准用户意图时用它，比开放式提问体验好。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4844,9 +4844,9 @@ pub fn builtin_ask_user_schema() -> serde_json::Value {
                                 "options": {
                                     "type": "array",
                                     "items": { "type": "string" },
-                                    "description": "选项列表，2-6 个，每个尽量短（一句话 ≤20 字，按钮显示编号、正文列全文）；较长解释放 question 里"
+                                    "description": "选项列表，2-6 个，每个尽量短（一句话 ≤20 字）；较长解释放 question 里"
                                 },
-                                "multi_select": { "type": "boolean", "description": "true=多选（按钮不支持多选，改为纯文本编号列表，用户回复编号如「1 3」或直接打文字作答）" }
+                                "multi_select": { "type": "boolean", "description": "true=多选（回复多个编号如「1 3」或直接打文字作答）" }
                             },
                             "required": ["question", "options"]
                         }

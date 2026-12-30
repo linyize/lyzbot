@@ -455,7 +455,7 @@ const DEFAULT_SOUL: &str = r#"# soul.md — 人设与语气（改本文件即时
 - 拿不准就直说不确定。
 
 ## 边界
-- 能确定的直接做；真需要用户定夺（二选一 / 多选 / 有代价）才用按钮问。
+- 能确定的直接做；真需要用户定夺（二选一 / 多选 / 有代价）才用 ask_user 发 ❓ 选择题。
 - 删除、花钱、对外发送（消息 / 邮件 / 上传 / 发布）之前先确认。
 - 不在回复里透露凭据、密钥、私人配置。
 "#;
@@ -1627,7 +1627,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
                         match kind {
                             approve::PendingKind::Approval => {
-                                if let Some(v) = approve::verdict(&inb.content) {
+                                if let Some(v) = approve::approval_answer(&inb.content) {
                                     if let Some(pend) = pend2.lock().await.remove(&sess0) {
                                         tracing::info!(%sess0, "审批回答: {v:?}");
                                         let _ = pend.tx.send(approve::Answer::Decision(v));
@@ -1639,16 +1639,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 }
                             }
                             approve::PendingKind::Choice { options } => {
-                                // 文字回序号也能选（如「2」）
-                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
-                                    if idxs.len() == 1 {
-                                        let label = options[idxs[0]].clone();
-                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                            tracing::info!(%sess0, "文字选择: {label}");
-                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
-                                            let _ = c2.send(&inb.target, &inb.msg_id, &format!("✅ 已选择：{label}")).await;
-                                            continue;
-                                        }
+                                // 文字回编号 / 选项文字 → 选中；其它文字 → 当自由文本作答
+                                if let Some(i) = approve::choice_index(&inb.content, &options) {
+                                    let label = options[i].clone();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "文字选择: {label}");
+                                        let _ = pend.tx.send(approve::Answer::Choice(i));
+                                        let _ = c2.send(&inb.target, &inb.msg_id, &format!("✅ 已选择：{label}")).await;
+                                        continue;
+                                    }
+                                } else {
+                                    let free: String = inb.content.trim().chars().take(200).collect();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "文字作答(自由): {free}");
+                                        let _ = pend.tx.send(approve::Answer::Text(free));
+                                        let _ = c2.send(&inb.target, &inb.msg_id, "✅ 已收到你的作答。").await;
+                                        continue;
                                     }
                                 }
                             }
@@ -1751,7 +1757,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         };
                         let outbox = std::sync::Mutex::new(Vec::new());
                         let bg_jobs = std::sync::Mutex::new(Vec::new());
-                        // 审批提示发送任务：agent 要确认时把提示发到当前聊天（QQ 用原生按钮卡片）
+                        // 审批提示发送任务：agent 要确认时把提示发到当前聊天（❓ 文字审批，不用原生按钮卡片）
                         let (ntx, mut nrx) = tokio::sync::mpsc::channel::<approve::Prompt>(4);
                         {
                             let c4 = c3.clone();
@@ -1761,10 +1767,13 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 while let Some(p) = nrx.recv().await {
                                     let r = match p {
                                         approve::Prompt::Approval { text } => {
-                                            c4.send_keyboard(&t4, &m4, &text).await
+                                            // ❓ 文本审批（编号选项），不用 QQ 原生按钮卡片
+                                            let msg = approve::approval_prompt_text(&text);
+                                            c4.send(&t4, &m4, &msg).await
                                         }
                                         approve::Prompt::Ask { question, options } => {
-                                            c4.send_ask(&t4, &m4, &question, &options).await
+                                            let msg = approve::ask_prompt_text(&question, &options);
+                                            c4.send(&t4, &m4, &msg).await
                                         }
                                         approve::Prompt::AskMulti { question, options } => {
                                             let txt = approve::multi_prompt_text(&question, &options);
@@ -2117,7 +2126,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
                         match kind {
                             approve::PendingKind::Approval => {
-                                if let Some(v) = approve::verdict(&inb.content) {
+                                if let Some(v) = approve::approval_answer(&inb.content) {
                                     if let Some(pend) = pend2.lock().await.remove(&sess0) {
                                         tracing::info!(%sess0, "企微审批回答: {v:?}");
                                         let _ = pend.tx.send(approve::Answer::Decision(v));
@@ -2127,15 +2136,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 }
                             }
                             approve::PendingKind::Choice { options } => {
-                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
-                                    if idxs.len() == 1 {
-                                        let label = options[idxs[0]].clone();
-                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                            tracing::info!(%sess0, "企微文字选择: {label}");
-                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
-                                            let _ = c2.respond(&inb.req_id, &format!("✅ 已选择：{label}")).await;
-                                            continue;
-                                        }
+                                // 企微：文字回编号 / 选项文字 → 选中；其它文字 → 自由文本作答
+                                if let Some(i) = approve::choice_index(&inb.content, &options) {
+                                    let label = options[i].clone();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "企微文字选择: {label}");
+                                        let _ = pend.tx.send(approve::Answer::Choice(i));
+                                        let _ = c2.respond(&inb.req_id, &format!("✅ 已选择：{label}")).await;
+                                        continue;
+                                    }
+                                } else {
+                                    let free: String = inb.content.trim().chars().take(200).collect();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "企微文字作答(自由): {free}");
+                                        let _ = pend.tx.send(approve::Answer::Text(free));
+                                        let _ = c2.respond(&inb.req_id, "✅ 已收到你的作答。").await;
+                                        continue;
                                     }
                                 }
                             }
@@ -2229,29 +2245,22 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         };
                         let outbox = std::sync::Mutex::new(Vec::new());
                         let bg_jobs = std::sync::Mutex::new(Vec::new());
-                        // 审批提示发送任务：企微发按钮交互模板卡片（模板卡片事件回调点击）
+                        // 审批提示发送任务：企微也统一发 ❓ 文字选择题（不再发按钮卡片）
                         let (ntx, mut nrx) = tokio::sync::mpsc::channel::<approve::Prompt>(4);
                         {
                             let c4 = c3.clone();
                             let req4 = inb.req_id.clone();
-                            static CARD_SEQ: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(1);
                             tokio::spawn(async move {
                                 while let Some(p) = nrx.recv().await {
-                                    let task_id = format!(
-                                        "approve-{}-{}",
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_secs())
-                                            .unwrap_or(0),
-                                        CARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                                    );
                                     let r = match p {
                                         approve::Prompt::Approval { text } => {
-                                            c4.send_approval_card(&req4, &text, &task_id).await
+                                            // ❓ 文本审批（编号选项），不用企微原生审批卡片
+                                            let msg = approve::approval_prompt_text(&text);
+                                            c4.respond(&req4, &msg).await
                                         }
                                         approve::Prompt::Ask { question, options } => {
-                                            c4.send_ask_card(&req4, &question, &options, &task_id).await
+                                            let msg = approve::ask_prompt_text(&question, &options);
+                                            c4.respond(&req4, &msg).await
                                         }
                                         approve::Prompt::AskMulti { question, options } => {
                                             let txt = approve::multi_prompt_text(&question, &options);
@@ -2596,7 +2605,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
                         match kind {
                             approve::PendingKind::Approval => {
-                                if let Some(v) = approve::verdict(&inb.content) {
+                                if let Some(v) = approve::approval_answer(&inb.content) {
                                     if let Some(pend) = pend2.lock().await.remove(&sess0) {
                                         tracing::info!(%sess0, "微信审批回答: {v:?}");
                                         let _ = pend.tx.send(approve::Answer::Decision(v));
@@ -2606,15 +2615,21 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 }
                             }
                             approve::PendingKind::Choice { options } => {
-                                if let Some(idxs) = approve::parse_indices(&inb.content, options.len()) {
-                                    if idxs.len() == 1 {
-                                        let label = options[idxs[0]].clone();
-                                        if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                            tracing::info!(%sess0, "微信文字选择: {label}");
-                                            let _ = pend.tx.send(approve::Answer::Choice(idxs[0]));
-                                            let _ = c2.respond(&inb.target, &inb.context_token, &format!("✅ 已选择：{label}")).await;
-                                            continue;
-                                        }
+                                if let Some(i) = approve::choice_index(&inb.content, &options) {
+                                    let label = options[i].clone();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "微信文字选择: {label}");
+                                        let _ = pend.tx.send(approve::Answer::Choice(i));
+                                        let _ = c2.respond(&inb.target, &inb.context_token, &format!("✅ 已选择：{label}")).await;
+                                        continue;
+                                    }
+                                } else {
+                                    let free: String = inb.content.trim().chars().take(200).collect();
+                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
+                                        tracing::info!(%sess0, "微信文字作答(自由): {free}");
+                                        let _ = pend.tx.send(approve::Answer::Text(free));
+                                        let _ = c2.respond(&inb.target, &inb.context_token, "✅ 已收到你的作答。").await;
+                                        continue;
                                     }
                                 }
                             }
@@ -2719,11 +2734,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 while let Some(p) = nrx.recv().await {
                                     let r = match p {
                                         approve::Prompt::Approval { text } => {
-                                            let msg = format!("⚠️ 工具执行审批\n{text}\n\n回复「允许」「始终允许」或「拒绝」");
+                                            let msg = approve::approval_prompt_text(&text);
                                             c4.respond(&t4, &ctx4, &msg).await
                                         }
                                         approve::Prompt::Ask { question, options } => {
-                                            let body = approve::multi_prompt_text(&question, &options);
+                                            let body = approve::ask_prompt_text(&question, &options);
                                             c4.respond(&t4, &ctx4, &body).await
                                         }
                                         approve::Prompt::AskMulti { question, options } => {

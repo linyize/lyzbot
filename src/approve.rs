@@ -160,6 +160,7 @@ impl Approver {
         }
         match tokio::time::timeout(Duration::from_secs(approval_timeout_secs()), rx).await {
             Ok(Ok(Answer::Choice(i))) => options.get(i).cloned(),
+            Ok(Ok(Answer::Text(t))) => Some(t), // 自由文本作答（"或你自己的答案"）
             _ => {
                 self.pending.lock().await.remove(&self.session);
                 None
@@ -196,14 +197,61 @@ impl Approver {
     }
 }
 
-/// 多选题的文本提示（通道层发送）：编号列表 + 回复指引
+/// 多选题的文本提示（通道层发送）：❓ 文本选择题（QQ/企微/微信统一，不用原生按钮/卡片）
 pub fn multi_prompt_text(question: &str, options: &[String]) -> String {
-    let mut s = format!("【提问】{question}\n（多选，可回复多个编号，如：1 3）\n");
+    let mut s = format!("❓ {question}\n（多选，可回复多个编号，如：1 3）");
     for (i, o) in options.iter().enumerate() {
-        s.push_str(&format!("{}. {o}\n", i + 1));
+        s.push_str(&format!("\n {}. {o}", i + 1));
     }
-    s.push_str("直接回复编号即可；也可以直接打文字作答。");
+    s.push_str("\n\n回复编号、选项文字，或你自己的答案。");
     s
+}
+
+/// 单选题的文本提示（通道层发送）：❓ 文本选择题
+pub fn ask_prompt_text(question: &str, options: &[String]) -> String {
+    let mut s = format!("❓ {question}");
+    for (i, o) in options.iter().enumerate() {
+        s.push_str(&format!("\n {}. {o}", i + 1));
+    }
+    s.push_str("\n\n回复编号、选项文字，或你自己的答案。");
+    s
+}
+
+/// 审批文字提示（通道层发送）：❓ 问题 + 三个编号选项（允许一次/始终允许/拒绝）
+/// prompt 正文由 agents.rs 生成（含命令摘要/告警行）；超时秒数在此统一附上。
+pub fn approval_prompt_text(text: &str) -> String {
+    format!(
+        "❓ {text}\n\n 1. 允许一次 (Recommended)\n 2. 始终允许（记入白名单，后续同类跳过审批）\n 3. 拒绝\n\n回复编号、选项文字，或你自己的答案。（{} 秒内有效，超时自动拒绝）",
+        approval_timeout_secs()
+    )
+}
+
+/// 审批文字作答解析：编号 1/2/3 → 允许一次/始终允许/拒绝；也认文字（是/允许/始终/拒绝…）
+pub fn approval_answer(text: &str) -> Option<Decision> {
+    if let Some(d) = verdict(text) {
+        return Some(d);
+    }
+    let idxs = parse_indices(text, 3)?;
+    if idxs.len() != 1 {
+        return None;
+    }
+    match idxs[0] {
+        0 => Some(Decision::AllowOnce),
+        1 => Some(Decision::AllowAlways),
+        2 => Some(Decision::Deny),
+        _ => None,
+    }
+}
+
+/// 单选有字作答解析：编号 → 下标；选项文字完全匹配 → 下标；否则 None（调用方按自由文本处理）
+pub fn choice_index(text: &str, options: &[String]) -> Option<usize> {
+    if let Some(idxs) = parse_indices(text, options.len()) {
+        if idxs.len() == 1 {
+            return Some(idxs[0]);
+        }
+    }
+    let t = text.trim();
+    options.iter().position(|o| o.trim() == t)
 }
 
 /// 解析用户文字里的编号（1 起）：支持 "1 3"、"1,3"、"1、3"、"1;3"、"1+3"；含其它内容/非法 = None
@@ -244,7 +292,7 @@ pub fn multi_answer_text(text: &str, options: &[String]) -> String {
 /// 解析文字回复：是/确认 → 允许一次；始终/总是 → 始终允许；否/拒绝 → 拒绝
 pub fn verdict(text: &str) -> Option<Decision> {
     match text.trim().to_lowercase().as_str() {
-        "是" | "确认" | "确认执行" | "同意" | "好" | "好的" | "y" | "yes" | "ok" | "okay" => {
+        "是" | "确认" | "确认执行" | "同意" | "允许" | "允许一次" | "好" | "好的" | "y" | "yes" | "ok" | "okay" => {
             Some(Decision::AllowOnce)
         }
         "始终" | "总是" | "始终允许" | "always" => Some(Decision::AllowAlways),
@@ -356,5 +404,39 @@ mod tests {
         assert_eq!(multi_answer_text("随便吧", &opts), "随便吧");
         assert!(multi_prompt_text("选哪些？", &opts).contains("1. 甲"));
         assert!(multi_prompt_text("选哪些？", &opts).contains("如：1 3"));
+    }
+
+    #[test]
+    fn text_question_format_and_approval_answer() {
+        // ❓ 审批文本：三选项编号 + 回复指引 + 超时
+        let t = approval_prompt_text("工具 terminal 需要你确认后才会执行：\nrm -rf build");
+        assert!(t.starts_with("❓ 工具 terminal"));
+        assert!(t.contains(" 1. 允许一次"));
+        assert!(t.contains(" 2. 始终允许"));
+        assert!(t.contains(" 3. 拒绝"));
+        assert!(t.contains("回复编号、选项文字，或你自己的答案"));
+        assert!(t.contains("超时自动拒绝"));
+        // 编号 / 文字 作答都认
+        assert_eq!(approval_answer("1"), Some(Decision::AllowOnce));
+        assert_eq!(approval_answer(" 2 "), Some(Decision::AllowAlways));
+        assert_eq!(approval_answer("3"), Some(Decision::Deny));
+        assert_eq!(approval_answer("允许"), Some(Decision::AllowOnce));
+        assert_eq!(approval_answer("始终允许"), Some(Decision::AllowAlways));
+        assert_eq!(approval_answer("拒绝"), Some(Decision::Deny));
+        assert_eq!(approval_answer("1 2"), None); // 多编号不是合法审批答复
+        assert_eq!(approval_answer("4"), None);
+        assert_eq!(approval_answer("今天天气"), None);
+        // ❓ 单选文本
+        let opts = vec!["甲方案".to_string(), "乙方案".to_string()];
+        let q = ask_prompt_text("选哪个？", &opts);
+        assert!(q.starts_with("❓ 选哪个？"));
+        assert!(q.contains(" 1. 甲方案") && q.contains(" 2. 乙方案"));
+        assert!(q.contains("回复编号、选项文字，或你自己的答案。"));
+        // 单选文字作答：编号 / 选项文字 → 下标；其它 → None（自由文本）
+        assert_eq!(choice_index("2", &opts), Some(1));
+        assert_eq!(choice_index("甲方案", &opts), Some(0));
+        assert_eq!(choice_index(" 乙方案 ", &opts), Some(1));
+        assert_eq!(choice_index("1 2", &opts), None);
+        assert_eq!(choice_index("都行", &opts), None);
     }
 }

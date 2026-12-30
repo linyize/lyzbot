@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Changed
+- **提问/审批统一改成 ❓ 文字选择题（不再用 QQ/企微原生按钮卡片）**：
+  - 审批（工具确认）与 ask_user（单选/多选）在 QQ、企业微信、微信三端统一发 ❓ 文本：题目 + ` 1. / 2. / 3.` 编号选项 + 「回复编号、选项文字，或你自己的答案。」
+  - 审批三选项：`1. 允许一次 (Recommended)` / `2. 始终允许（记入白名单…）` / `3. 拒绝`；答复 `approve::approval_answer` 认编号 1/2/3 也认文字（允许/允许一次/始终/拒绝/是/否…）
+  - ask_user 单选：编号或**选项文字**都能选中（`choice_index`），其它文字当自由文本作答（`ask_choice` 接受 `Answer::Text`）
+  - `send_keyboard`/`send_ask`/`send_approval_card`/`send_ask_card` 保留但不再被调用（旧的待答卡片点击回调仍兼容）
+
 ### Security
 - **防误删系统文件（Windows 测试事故复盘后的加固）**：
   - **抗混淆 + hardline 无旁路**（对齐 Hermes approval/detection 做法）：`terminal_guard` 对命令生成抗混淆变体后重扫——ANSI-C 引号 `$'…'` 展开、去引号（`'rm'`、`rm -rf "/"`、`/e''tc`）、去反斜杠转义（`\rm`）、行继续折叠（反斜杠+换行），以及组合；`command`/`sudo` 包装与 `bash -c` 内嵌递归照旧。受保护路径删除**硬拒且无旁路**：移除 `LYZBOT_UNSAFE_ALLOW_DELETE`（审批通过/auto-approve 也不会执行）；verify_terminal_guard.sh 增至 68 项断言（+10 条混淆用例、+2 条无旁路）
