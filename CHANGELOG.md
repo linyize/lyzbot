@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.16] - 2026-12-31
+
 ### Changed
 - **guard 第十四批（差分实测对齐 Hermes origin/main a725997 的删除类规则）**：
   - `_DEL_INLINE` 加 perl/ruby/php 删除 API（`unlink "…"`、`File.delete/unlink`、`FileUtils.rm_rf`、`Dir.rmdir`、`unlink(`/`rmdir(`），`_INTERP` 加 `php` → `perl -e 'unlink "/etc/passwd"'`、`ruby -e 'File.delete("/etc/passwd")'`、`php -r 'unlink(...)'` 从全静默变为 guard 硬拒（/tmp 目标仍放行）
@@ -568,7 +570,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.15...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.16...HEAD
+[0.5.16]: https://github.com/linyize/lyzbot/compare/v0.5.15...v0.5.16
 [0.5.15]: https://github.com/linyize/lyzbot/compare/v0.5.14...v0.5.15
 [0.5.14]: https://github.com/linyize/lyzbot/compare/v0.5.13...v0.5.14
 [0.5.13]: https://github.com/linyize/lyzbot/compare/v0.5.12...v0.5.13
