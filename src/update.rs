@@ -542,6 +542,113 @@ pub fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
     walk(dir, name, 0)
 }
 
+/// 在解包目录里递归找名为 `name` 的子目录（≤3 层）
+fn find_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
+    fn walk(d: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+        if depth > 3 {
+            return None;
+        }
+        let rd = std::fs::read_dir(d).ok()?;
+        let mut subdirs = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if e.file_name().to_string_lossy() == name {
+                    return Some(p);
+                }
+                subdirs.push(p);
+            }
+        }
+        for d in subdirs {
+            if let Some(f) = walk(&d, name, depth + 1) {
+                return Some(f);
+            }
+        }
+        None
+    }
+    walk(dir, name, 0)
+}
+
+/// 把解包目录里的 `tools/*.py` 同步到 `<data_dir>/tools/`（覆盖旧脚本），
+/// `templates/tools/*.json` 只在目标缺失时补（不覆盖用户改过的 JSON）。
+/// 返回 `(复制的 .py 数, 新增的 .json 数)`；老版本资产没有 tools 目录时返回 (0, 0)。
+pub fn sync_tools_from_extract(extract_dir: &Path, dest: &Path) -> Result<(usize, usize)> {
+    let (mut py, mut js) = (0usize, 0usize);
+    if let Some(src_tools) = find_subdir(extract_dir, "tools") {
+        let rd = std::fs::read_dir(&src_tools).with_context(|| format!("读 {} 失败", src_tools.display()))?;
+        std::fs::create_dir_all(dest).with_context(|| format!("建 {} 失败", dest.display()))?;
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_file() && name.ends_with(".py") {
+                std::fs::copy(&p, dest.join(&name))
+                    .with_context(|| format!("复制工具脚本 {name} 失败"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dest.join(&name), std::fs::Permissions::from_mode(0o644));
+                }
+                py += 1;
+            }
+        }
+    }
+    if let Some(src_tpl) = find_subdir(extract_dir, "templates") {
+        let tpl_tools = src_tpl.join("tools");
+        if tpl_tools.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&tpl_tools) {
+                std::fs::create_dir_all(dest).ok();
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let target = dest.join(&name);
+                    if p.is_file() && name.ends_with(".json") && !target.exists() {
+                        if std::fs::copy(&p, &target).is_ok() {
+                            js += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((py, js))
+}
+
+/// macOS 上给二进制做 ad-hoc 签名（与 scripts/upgrade-macos.sh 一致）。
+/// 非 macOS 或找不到 codesign 时静默返回 None。
+pub fn adhoc_sign_macos(bin: &Path) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(bin)
+            .output();
+        let ok_runtime = std::process::Command::new("codesign")
+            .args(["--force", "--options", "runtime", "--timestamp=none", "--sign", "-"])
+            .arg(bin)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok_runtime {
+            return Some("adhoc");
+        }
+        let ok_plain = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(bin)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok_plain {
+            return Some("adhoc-no-runtime");
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bin;
+        None
+    }
+}
+
 /// 干跑新二进制 `--version`，必须成功且输出含目标版本号
 pub fn verify_binary_version(bin: &Path, want_version: &str) -> Result<String> {
     #[cfg(unix)]
@@ -640,7 +747,12 @@ pub async fn apply_release(
         bail!("解包后找不到 {}（资产 {}）", exe_file_name(), asset.name);
     };
     let ver_out = verify_binary_version(&newbin, &rel.version)?;
+    // macOS: 替换前先 ad-hoc 签名（与 scripts/upgrade-macos.sh 一致，否则 TCC/Gatekeeper 会提示未签名）
+    let signed = adhoc_sign_macos(&newbin);
     install_binary(&newbin, exe)?;
+    // 同步 Python 工具脚本（tools/*.py 覆盖；templates/tools/*.json 只补缺失）
+    let dest_tools = cfg.tools_dir();
+    let (py_n, js_n) = sync_tools_from_extract(&extract_dir, &dest_tools).unwrap_or((0, 0));
     // 记录安装状态（回滚/审计用）
     let st = InstallState {
         from: current_version().to_string(),
@@ -653,12 +765,30 @@ pub async fn apply_release(
     let mut ck = load_state(base);
     ck.notified_version = rel.version.clone();
     let _ = save_state(base, &ck);
+    let mut extra = String::new();
+    if py_n > 0 || js_n > 0 {
+        extra.push_str(&format!(
+            "\n已同步工具脚本 → {}（{} 个 .py{}）",
+            dest_tools.display(),
+            py_n,
+            if js_n > 0 { format!("，新增 {js_n} 个 .json 模板") } else { String::new() }
+        ));
+    }
+    match signed {
+        Some(kind) => extra.push_str(&format!("\n已做 ad-hoc 签名（{kind}）")),
+        None => {
+            if cfg!(target_os = "macos") {
+                extra.push_str("\n⚠️ ad-hoc 签名失败（未找到 codesign？可手动: codesign --force --sign - <二进制>）");
+            }
+        }
+    }
     Ok(format!(
-        "已升级 lyzbot {} → {}（sha256 校验通过，来源: {source}）\n新二进制: {ver_out}\n已安装到 {}（旧版备份 {}.prev）",
+        "已升级 lyzbot {} → {}（sha256 校验通过，来源: {source}）\n新二进制: {ver_out}\n已安装到 {}（旧版备份 {}.prev）{}",
         current_version(),
         rel.version,
         exe.display(),
-        exe.display()
+        exe.display(),
+        extra
     ))
 }
 
@@ -1059,6 +1189,33 @@ mod tests {
         std::fs::write(sub.join("lyzbot"), b"X").unwrap();
         assert_eq!(find_binary(&d, "lyzbot"), Some(sub.join("lyzbot")));
         assert_eq!(find_binary(&d, "nope"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_tools_copies_py_and_fills_missing_json_only() {
+        let d = tmpdir("synctools");
+        let ext = d.join("extract").join("lyzbot-linux-x64");
+        std::fs::create_dir_all(ext.join("tools")).unwrap();
+        std::fs::create_dir_all(ext.join("templates").join("tools")).unwrap();
+        std::fs::write(ext.join("tools").join("a.py"), b"NEW_A").unwrap();
+        std::fs::write(ext.join("tools").join("readme.txt"), b"skip").unwrap();
+        std::fs::write(ext.join("templates").join("tools").join("t1.json"), b"{\"t\":1}").unwrap();
+        std::fs::write(ext.join("templates").join("tools").join("t2.json"), b"{\"t\":2}").unwrap();
+        let dest = d.join("tools");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.py"), b"OLD_A").unwrap();
+        std::fs::write(dest.join("t1.json"), b"MINE").unwrap();
+        let (py, js) = sync_tools_from_extract(&d.join("extract"), &dest).unwrap();
+        assert_eq!((py, js), (1, 1), "只复制 .py、只补缺失 json");
+        assert_eq!(std::fs::read(dest.join("a.py")).unwrap(), b"NEW_A");
+        assert_eq!(std::fs::read(dest.join("t1.json")).unwrap(), b"MINE", "已有 json 不覆盖");
+        assert_eq!(std::fs::read(dest.join("t2.json")).unwrap(), b"{\"t\":2}");
+        assert!(!dest.join("readme.txt").exists(), "非 .py 不复制");
+        // 老资产没有 tools 目录 → (0, 0)
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(sync_tools_from_extract(&empty, &dest).unwrap(), (0, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

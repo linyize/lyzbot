@@ -2,24 +2,24 @@
 # 验证 goose 借鉴 2 项：超长工具输出落盘（可续读） + delegate_task verify 校验命令
 R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-W=$T/w; mkdir -p $W
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+W="$T"/w; mkdir -p "$W"
 
 run_chat() {
-  python3 "$MOCK" "$1" $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$MOCK" "$1" "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MPID=$!
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-  : > $T/req.jsonl
-  (cd $W && $B chat "hi" 2>/dev/null)
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
+  : > "$T"/req.jsonl
+  (cd "$W" && "$B" chat "hi" 2>/dev/null)
   kill $MPID 2>/dev/null; MPID=
 }
 tool_results() { python3 - "$T/req.jsonl" <<'PY'
@@ -40,7 +40,7 @@ PY
 
 # ---------- A: 超长工具输出落盘 ----------
 # 注：terminal 工具自身在 8000 字符裁剪中段、read_file 限 200 行——用一个不受内部裁剪的自定义工具输出 40K 触发 cap_tool_output
-cat > $T/bigout.py <<'PY'
+cat > "$T"/bigout.py <<'PY'
 import json
 print(json.dumps({"type": "result", "ok": True, "text": "BIGLINE " * 6000}))
 PY
@@ -50,21 +50,21 @@ json.dump({"name": "bigout", "description": "输出一段很大的文本（测�
            "input_schema": {"type": "object", "properties": {}, "required": []},
            "command": ["python3", sys.argv[2]]}, open(sys.argv[1], "w"), ensure_ascii=False)
 PY
-cat > $T/s1.json <<'EOF'
+cat > "$T"/s1.json <<'EOF'
 [
   {"tool_calls":[{"tool":"bigout","arguments":{},"id":"t1"}]},
   {"text":"ok"}
 ]
 EOF
-run_chat $T/s1.json >/dev/null
+run_chat "$T"/s1.json >/dev/null
 OUT=$(tool_results)
 if echo "$OUT" | grep -q "完整输出已写入"; then echo "✅ A1 超长输出不再丢尾部：消息里给出落盘路径"; else echo "❌ A1 未见落盘提示: ${OUT: -200}"; FAIL=1; fi
 P=$(echo "$OUT" | sed -n 's/.*完整输出已写入 \(.*\.txt\)，.*/\1/p' | head -1)
 if [ -n "$P" ] && [ -f "$P" ] && [ "$(wc -c < "$P")" -ge 40000 ] && grep -q "BIGLINE" "$P"; then echo "✅ A2 落盘文件存在且全文完整（$(wc -c < "$P") 字节）"; else echo "❌ A2 落盘文件异常: $P"; FAIL=1; fi
-case "$P" in $T/.lyzbot/tool_outputs/*) echo "✅ A3 落在 data_dir/tool_outputs 下";; *) echo "❌ A3 落盘路径不在 data_dir/tool_outputs: $P"; FAIL=1;; esac
+case "$P" in "$T"/.lyzbot/tool_outputs/*) echo "✅ A3 落在 data_dir/tool_outputs 下";; *) echo "❌ A3 落盘路径不在 data_dir/tool_outputs: $P"; FAIL=1;; esac
 
 # ---------- B: delegate_task verify ----------
-cat > $T/s2.json <<'EOF'
+cat > "$T"/s2.json <<'EOF'
 [
   {"tool_calls":[{"tool":"delegate_task","arguments":{"tasks":[
       {"goal":"校验通过任务","verify":"true"},
@@ -75,7 +75,7 @@ cat > $T/s2.json <<'EOF'
   {"text":"父回复完成"}
 ]
 EOF
-run_chat $T/s2.json >/dev/null
+run_chat "$T"/s2.json >/dev/null
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

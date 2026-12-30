@@ -3,12 +3,12 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证双库记忆（memory/user）+ 预算墙 + patch_memory（span 替换）+ 写入前安全检查
 set -u
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MP 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cat > $T/scen.json <<'EOF'
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cat > "$T"/scen.json <<'EOF'
 [
   {"tool":"remember","arguments":{"content":"笔记内容B：用户喜欢简洁回复"},"id":"c1"},
   {"tool":"patch_memory","arguments":{"old_text":"笔记内容B","new_text":"笔记已压缩C"},"id":"c2"},
@@ -19,13 +19,13 @@ cat > $T/scen.json <<'EOF'
   {"text":"done2"}
 ]
 EOF
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf 'user_budget = 60\nmemory_budget = 4500\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
-$B chat "测试记忆双库" >/dev/null 2>&1
-$B chat "第二轮看注入" >/dev/null 2>&1
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf 'user_budget = 60\nmemory_budget = 4500\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
+"$B" chat "测试记忆双库" >/dev/null 2>&1
+"$B" chat "第二轮看注入" >/dev/null 2>&1
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

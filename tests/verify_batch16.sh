@@ -4,35 +4,35 @@
 R="$(cd "$(dirname "$0")/.." && pwd)"
 . "$R/tests/_compat.sh"
 RH="$HOME"
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT INT TERM
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-W=$T/w; mkdir -p $W
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+W="$T"/w; mkdir -p "$W"
 
-cat > $T/s.json <<'EOF'
+cat > "$T"/s.json <<'EOF'
 [
   {"http_status": 429, "headers": {"Retry-After": "2"}},
   {"text": "好的"}
 ]
 EOF
-python3 "$MOCK" $T/s.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$MOCK" "$T"/s.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MPID=$!
-rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-: > $T/req.jsonl
+rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
+: > "$T"/req.jsonl
 
 T0=$(date +%s%N)
-OUT=$(cd $W && timeout 30 $B chat "hi" 2>&1)
+OUT=$(cd "$W" && timeout 30 "$B" chat "hi" 2>&1)
 RC=$?
 T1=$(date +%s%N)
 MS=$(( (T1 - T0) / 1000000 ))
-NREQ=$(wc -l < $T/req.jsonl | tr -d ' ')
+NREQ=$(wc -l < "$T"/req.jsonl | tr -d ' ')
 
 if [ $RC -eq 0 ] && echo "$OUT" | grep -q "好的"; then
   echo "✅ B1 429 后重试成功，最终回复正常（requests=${NREQ}）"

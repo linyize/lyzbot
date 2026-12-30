@@ -3,17 +3,17 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 MCP 客户端：config [[mcp_servers]] → 工具注册 mcp__<server>__<tool>，调用走 tools/call（成功/失败）
 set -u
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
 
-cat > $T/s.json <<'EOF'
+cat > "$T"/s.json <<'EOF'
 [
   {"tool_calls": [
     {"tool": "mcp__mock__echo", "arguments": {"text": "hello"}, "id": "c1"},
@@ -22,21 +22,21 @@ cat > $T/s.json <<'EOF'
   {"text": "完成"}
 ]
 EOF
-python3 "$MOCK" $T/s.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$MOCK" "$T"/s.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MPID=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-cat > $T/.lyzbot/config.toml <<EOF
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+cat > "$T"/.lyzbot/config.toml <<EOF
 [[mcp_servers]]
 name = "mock"
 command = "python3"
 args = ["$R/tests/mock_mcp.py"]
 
 [model]
-api_base = "http://127.0.0.1:$(cat $T/port)/v1"
+api_base = "http://127.0.0.1:$(cat "$T"/port)/v1"
 api_key = "x"
 model = "mock"
 EOF
-$B chat "调 MCP 工具" >/dev/null 2>&1
+"$B" chat "调 MCP 工具" >/dev/null 2>&1
 kill $MPID; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys

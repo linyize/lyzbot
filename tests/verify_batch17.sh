@@ -3,40 +3,40 @@
 R="$(cd "$(dirname "$0")/.." && pwd)"
 . "$R/tests/_compat.sh"
 RH="$HOME"
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT INT TERM
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-W=$T/w; mkdir -p $W
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+W="$T"/w; mkdir -p "$W"
 
-cat > $T/dusleep.py <<'PY'
+cat > "$T"/dusleep.py <<'PY'
 import json, sys, time
 args = json.loads(sys.stdin.readline())["args"]
 time.sleep(float(args.get("secs", 1.2)))
 print(json.dumps({"type": "result", "ok": True, "text": "slept " + str(args.get("tag", ""))}))
 PY
-cat > $T/.lyzbot/tools/dusleep.json <<EOF
+cat > "$T"/.lyzbot/tools/dusleep.json <<EOF
 {"name": "dusleep", "description": "睡 secs 秒后返回（测试并行用）",
  "input_schema": {"type": "object", "properties": {"secs": {"type": "number"}, "tag": {"type": "string"}}, "required": []},
  "command": ["python3", "$T/dusleep.py"]}
 EOF
 
 run_with() {
-  python3 "$MOCK" "$1" $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$MOCK" "$1" "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MPID=$!
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-  : > $T/req.jsonl
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
+  : > "$T"/req.jsonl
 }
-reset_scen() { kill $MPID 2>/dev/null; MPID=; rm -f $T/.lyzbot/lyzbot.db $T/.lyzbot/lyzbot.db-wal $T/.lyzbot/lyzbot.db-shm; }
+reset_scen() { kill $MPID 2>/dev/null; MPID=; rm -f "$T"/.lyzbot/lyzbot.db "$T"/.lyzbot/lyzbot.db-wal "$T"/.lyzbot/lyzbot.db-shm; }
 
 # ---- A) 子代理内并行工具：同回复两个 1.2s 工具 → 总耗时应 ~1.2s 而非 ~2.4s
-cat > $T/sa.json <<'EOF'
+cat > "$T"/sa.json <<'EOF'
 [
   {"tool_calls": [{"tool": "delegate_task", "arguments": {"tasks": [{"goal": "并行跑两个 dusleep"}]}, "id": "d1"}]},
   {"tool_calls": [
@@ -47,9 +47,9 @@ cat > $T/sa.json <<'EOF'
   {"text": "汇总：子代理搞定"}
 ]
 EOF
-run_with $T/sa.json
+run_with "$T"/sa.json
 T0=$(date +%s%N)
-OUT=$(cd $W && timeout 40 $B chat "派个子代理" 2>&1)
+OUT=$(cd "$W" && timeout 40 "$B" chat "派个子代理" 2>&1)
 T1=$(date +%s%N)
 MS=$(( (T1 - T0) / 1000000 ))
 kill $MPID; MPID=
@@ -72,7 +72,7 @@ grep -q "汇总：子代理搞定" <<< "$OUT" && echo "✅ A4 父最终回复正
 
 # ---- B) 子代理步数 > 6：7 轮工具调用后仍能给出结论（旧代码 6 步就被截断）
 reset_scen
-python3 - <<'PY' > $T/sb.json
+python3 - <<'PY' > "$T"/sb.json
 import json
 sc = [{"tool_calls": [{"tool": "delegate_task", "arguments": {"tasks": [{"goal": "多步子任务"}]}, "id": "d1"}]}]
 for i in range(7):
@@ -81,14 +81,14 @@ sc.append({"text": "七步子代理结论"})
 sc.append({"text": "父汇总：七步子代理结论"})
 print(json.dumps(sc, ensure_ascii=False))
 PY
-run_with $T/sb.json
-OUT=$(cd $W && timeout 40 $B chat "派个子代理" 2>&1)
+run_with "$T"/sb.json
+OUT=$(cd "$W" && timeout 40 "$B" chat "派个子代理" 2>&1)
 kill $MPID; MPID=
 if echo "$OUT" | grep -q "七步子代理结论" && ! echo "$OUT" | grep -q "步数用尽"; then
   echo "✅ B1 子代理跑满 7 轮工具调用仍正常收尾（max_steps 生效）"
 else
   echo "❌ B1 子代理 7 步失败"; echo "$OUT" | tail -3; FAIL=1
 fi
-NR=$(wc -l < $T/req.jsonl | tr -d ' ')
+NR=$(wc -l < "$T"/req.jsonl | tr -d ' ')
 if [ "$NR" = "10" ]; then echo "✅ B2 请求数=10（父1 + 子7轮工具+终答 + 父终答）"; else echo "❌ B2 请求数 $NR != 10"; FAIL=1; fi
 exit $FAIL

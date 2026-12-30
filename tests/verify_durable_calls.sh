@@ -3,35 +3,35 @@
 R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"
 set -u
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
 
 start_mock() { # start_mock <scenario.json>
-  python3 "$MOCK" "$1" $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$MOCK" "$1" "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MPID=$!
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
 }
 
-DB=$T/.lyzbot/lyzbot.db
-: > $T/req.jsonl
+DB="$T"/.lyzbot/lyzbot.db
+: > "$T"/req.jsonl
 
 # ---- A: 工具调用持久落盘（done 行 + 字段 + audit.jsonl）----
-cat > $T/sA.json <<'EOF'
+cat > "$T"/sA.json <<'EOF'
 [
   {"tool":"terminal","arguments":{"command":"echo durable_ok_123"},"id":"cA"},
   {"text":"好的，拿到了"}
 ]
 EOF
-start_mock $T/sA.json
-$B chat "跑个命令" >/dev/null 2>&1
+start_mock "$T"/sA.json
+"$B" chat "跑个命令" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
 python3 - "$DB" "$T/.lyzbot/audit.jsonl" <<'PY'
 import sqlite3, sys, json, os
@@ -54,12 +54,12 @@ now = int(time.time())
 c.execute("INSERT INTO tool_calls(session,call_id,tool,args_hash,args_preview,approval,state,created_at,updated_at) VALUES ('local','old1','terminal','h','{\"command\":\"rm -f something\"}','ask_once','running',?,?)", (now, now))
 c.commit()
 PY
-: > $T/req.jsonl
-cat > $T/sB.json <<'EOF'
+: > "$T"/req.jsonl
+cat > "$T"/sB.json <<'EOF'
 [ {"text":"pong2"} ]
 EOF
-start_mock $T/sB.json
-$B chat "继续" >/dev/null 2>&1
+start_mock "$T"/sB.json
+"$B" chat "继续" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
 python3 - "$T/req.jsonl" "$DB" <<'PY'
 import json, sqlite3, sys
@@ -76,27 +76,27 @@ PY
 [ $? = 0 ] || FAIL=1
 
 # ---- C: 子代理 continue 续跑（带原目标+上轮结果）----
-: > $T/req.jsonl
-cat > $T/sC1.json <<'EOF'
+: > "$T"/req.jsonl
+cat > "$T"/sC1.json <<'EOF'
 [
   {"tool_calls":[{"tool":"delegate_task","arguments":{"tasks":[{"goal":"子任务甲"}]},"id":"d1"}]},
   {"text":"子代理结果A"},
   {"text":"父：已收到子结果"}
 ]
 EOF
-start_mock $T/sC1.json
-$B chat "派个子代理" >/dev/null 2>&1
+start_mock "$T"/sC1.json
+"$B" chat "派个子代理" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
-: > $T/req.jsonl
-cat > $T/sC2.json <<'EOF'
+: > "$T"/req.jsonl
+cat > "$T"/sC2.json <<'EOF'
 [
   {"tool_calls":[{"tool":"delegate_task","arguments":{"action":"continue","id":"sub-1","message":"再查一下B"},"id":"d2"}]},
   {"text":"子代理结果B"},
   {"text":"父：续跑完成"}
 ]
 EOF
-start_mock $T/sC2.json
-OUT2=$($B chat "让子代理接着查" 2>/dev/null)
+start_mock "$T"/sC2.json
+OUT2=$("$B" chat "让子代理接着查" 2>/dev/null)
 kill $MPID 2>/dev/null; MPID=
 python3 - "$T/req.jsonl" "$OUT2" <<'PY'
 import json, sys

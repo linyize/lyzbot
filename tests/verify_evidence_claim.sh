@@ -3,13 +3,13 @@
 R="$(cd "$(dirname "$0")/.." && pwd)"
 set -u
 RH="$HOME"
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MP 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
+"$B" init >/dev/null 2>&1
 # 隔离 HOME 后 init 已建 tools 目录；把真实 terminal.py 路径写进去（init 已生成）
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-cat > $T/scen.json <<'EOF'
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+cat > "$T"/scen.json <<'EOF'
 [
   {"tool":"terminal","arguments":{"command":"echo ev_snippet_123 TOKENabcdefghijklmnop1234"},"id":"a1"},
   {"text":"已完成统计。\n<evidence>\n- 需求：确认输出 | 证据：\"ev_snippet_123\"\n- 需求：跑过终端 | 证据：tool:terminal\n</evidence>"},
@@ -31,8 +31,8 @@ cat > $T/scen.json <<'EOF'
   {"text":"其实还没上传：站点上只有 1 条 APGp1 记录，现在开始真上传。"}
 ]
 EOF
-mkdir -p $T/.lyzbot/skills
-cat > $T/.lyzbot/skills/demo.md <<'EOF'
+mkdir -p "$T"/.lyzbot/skills
+cat > "$T"/.lyzbot/skills/demo.md <<'EOF'
 ---
 name: demo
 description: demo skill for verification section
@@ -45,17 +45,17 @@ description: demo skill for verification section
 ## Verification
 - 运行 echo ev_snippet_123 应输出该片段
 EOF
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
-$B chat "统计一下" > $T/out1.txt 2>&1
-$B chat "修一下" > $T/out2.txt 2>&1
-$B chat "确认一下" > $T/out3.txt 2>&1
-$B chat "验证技能" > $T/out4.txt 2>&1
-$B chat "验证技能2" > $T/out5.txt 2>&1
-$B chat "上传" > $T/out6.txt 2>&1
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
+"$B" chat "统计一下" > "$T"/out1.txt 2>&1
+"$B" chat "修一下" > "$T"/out2.txt 2>&1
+"$B" chat "确认一下" > "$T"/out3.txt 2>&1
+"$B" chat "验证技能" > "$T"/out4.txt 2>&1
+"$B" chat "验证技能2" > "$T"/out5.txt 2>&1
+"$B" chat "上传" > "$T"/out6.txt 2>&1
 python3 - "$T" <<'PY'
 import json, sys, os
 T = sys.argv[1]

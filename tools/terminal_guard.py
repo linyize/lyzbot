@@ -245,6 +245,22 @@ def _scan(text, cwd):
     return None
 
 
+_SCRIPT_PATH_RE = re.compile(
+    r"""(?:"([^"\n]+?\.(?:py|ps1|sh|bat|cmd|js))"|'([^'\n]+?\.(?:py|ps1|sh|bat|cmd|js))'|([^\s'"`;|&<>()]+?\.(?:py|ps1|sh|bat|cmd|js))\b)""",
+    re.I,
+)
+
+
+def _script_paths(cmd):
+    """命令里引用的脚本文件路径：先取引号内（可含空格，如 "/Users/yizelin 1/x.py"），再把裸 token 也加上"""
+    out = []
+    for m in _SCRIPT_PATH_RE.finditer(cmd):
+        p = m.group(1) or m.group(2) or m.group(3)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
 def check_command(cmd, cwd=""):
     """返回拒绝理由（str）或 None。抗混淆重扫 + 读命令引用的脚本文件内容再查一层（防「先写脚本再执行」）。
     不可被环境变量/审批旁路（hardline 永不豁免）。"""
@@ -252,7 +268,7 @@ def check_command(cmd, cwd=""):
     hit = _scan(cmd, cwd)
     if hit:
         return f"试图删除受保护系统路径（{hit}）"
-    for sp in re.findall(r"[^\s'\"`;|&<>()]+\.(?:py|ps1|sh|bat|cmd|js)\b", cmd, flags=re.I):
+    for sp in _script_paths(cmd)[:8]:
         cands = [sp] if re.match(r"(?i)(?:[a-z]:[\\/]|/|~|\\\\|\.)", sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
         for cand in cands:
             try:

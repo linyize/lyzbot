@@ -3,13 +3,13 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 hooks/approve（smart approval）：deny 拒绝 / ask 走用户确认 / allow 放行 / 不表态照旧
 set -u
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MP 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools $T/.lyzbot/hooks/approve
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/
-cat > $T/.lyzbot/hooks/approve/rules.py <<'EOF'
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools "$T"/.lyzbot/hooks/approve
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/
+cat > "$T"/.lyzbot/hooks/approve/rules.py <<'EOF'
 import sys, json
 req = json.loads(sys.stdin.read() or "{}")
 cmd = (req.get("arguments") or {}).get("command", "")
@@ -20,7 +20,7 @@ elif "ASKME" in cmd:
 elif "ALLOWME" in cmd:
     print(json.dumps({"decision": "allow", "reason": "命中测试放行规则"}))
 EOF
-cat > $T/scen.json <<'EOF'
+cat > "$T"/scen.json <<'EOF'
 [
   {"tool":"terminal","arguments":{"command":"echo DENYME"},"id":"c1"},
   {"tool":"terminal","arguments":{"command":"echo ASKME"},"id":"c2"},
@@ -29,12 +29,12 @@ cat > $T/scen.json <<'EOF'
   {"text":"done"}
 ]
 EOF
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
-$B chat "测试 smart approval" >/dev/null 2>&1
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
+"$B" chat "测试 smart approval" >/dev/null 2>&1
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -56,7 +56,7 @@ PY
 
 # ---- C: approvals_mode = "smart" → 被 strictInlineEval 标记的 python -c 先交 guardian 复核（execute 前二次校验同样经 guardian），APPROVE 放行 ----
 kill $MP 2>/dev/null
-cat > $T/scenC.json <<'EOF'
+cat > "$T"/scenC.json <<'EOF'
 [
   {"tool":"terminal","arguments":{"command":"python3 -c \"print('guardian_ok')\""},"id":"g1"},
   {"text":"APPROVE"},
@@ -64,12 +64,12 @@ cat > $T/scenC.json <<'EOF'
   {"text":"done"}
 ]
 EOF
-python3 $R/tests/mock_openai_full.py $T/scenC.json $T/reqC.jsonl $T/portC >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scenC.json "$T"/reqC.jsonl "$T"/portC >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/portC ] && break; sleep 0.1; done
-PC=$(cat $T/portC)
-printf 'approvals_mode = "smart"\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$PC" > $T/.lyzbot/config.toml
-$B chat "复核测试" >/dev/null 2>&1
+for i in $(seq 1 50); do [ -s "$T"/portC ] && break; sleep 0.1; done
+PC=$(cat "$T"/portC)
+printf 'approvals_mode = "smart"\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$PC" > "$T"/.lyzbot/config.toml
+"$B" chat "复核测试" >/dev/null 2>&1
 python3 - "$T/reqC.jsonl" <<'PY'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

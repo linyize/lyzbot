@@ -3,15 +3,15 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 hooks/before_model（改写 + drop）与插件包（tools/skills/hooks/disabled）
 set -u
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MPID 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/hooks/before_model $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/hooks/before_model "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
 
 # before_model 钩子：改写最后 user 消息中的 REWRITE_ME；含 BLOCK 则 drop
-cat > $T/.lyzbot/hooks/before_model/rw.py <<'EOF'
+cat > "$T"/.lyzbot/hooks/before_model/rw.py <<'EOF'
 import sys, json
 body = json.loads(sys.stdin.read() or "{}")
 msgs = body.get("messages", [])
@@ -28,31 +28,31 @@ print("")
 EOF
 
 # 插件包 p1：tool + skill + hook
-mkdir -p $T/.lyzbot/plugins/p1/tools $T/.lyzbot/plugins/p1/skills $T/.lyzbot/plugins/p1/hooks/before_prompt
-cat > $T/.lyzbot/plugins/p1/tools/p1_echo.json <<'EOF'
+mkdir -p "$T"/.lyzbot/plugins/p1/tools "$T"/.lyzbot/plugins/p1/skills "$T"/.lyzbot/plugins/p1/hooks/before_prompt
+cat > "$T"/.lyzbot/plugins/p1/tools/p1_echo.json <<'EOF'
 {"name": "p1_echo", "description": "插件测试工具", "input_schema": {"type":"object","properties":{}}, "command": ["bash","-c","echo '{\"type\":\"result\",\"ok\":true,\"text\":\"p1_ok\"}'"]}
 EOF
-cat > $T/.lyzbot/plugins/p1/skills/p1skill.md <<'EOF'
+cat > "$T"/.lyzbot/plugins/p1/skills/p1skill.md <<'EOF'
 ---
 description: 插件技能描述P1
 ---
 插件技能正文
 EOF
-cat > $T/.lyzbot/plugins/p1/hooks/before_prompt/p1hook.py <<'EOF'
+cat > "$T"/.lyzbot/plugins/p1/hooks/before_prompt/p1hook.py <<'EOF'
 print("P1_HOOK_MARK")
 EOF
 
-cat > $T/scen.json <<'EOF'
+cat > "$T"/scen.json <<'EOF'
 [{"text": "pong"}, {"text": "pong2"}]
 EOF
-python3 "$(dirname "$0")/mock_openai_full.py" $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$(dirname "$0")/mock_openai_full.py" "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MPID=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
 
 # 1) 改写
-$B chat "please REWRITE_ME now" >/dev/null 2>&1
+"$B" chat "please REWRITE_ME now" >/dev/null 2>&1
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
 r = json.loads(open(sys.argv[1]).readline())
@@ -65,9 +65,9 @@ print("✅ 插件工具进工具表" if "p1_echo" in (r.get("tools") or []) else
 PY
 
 # 2) drop
-: > $T/req.jsonl
-out=$($B chat "please BLOCK this" 2>&1); rc=$?
-n=$(wc -l < $T/req.jsonl)
+: > "$T"/req.jsonl
+out=$("$B" chat "please BLOCK this" 2>&1); rc=$?
+n=$(wc -l < "$T"/req.jsonl)
 if [ $rc -ne 0 ] && [ "$n" = 0 ] && echo "$out" | grep -q "blocked by test hook"; then
   echo "✅ before_model drop 中止请求（未发 HTTP）"
 else

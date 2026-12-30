@@ -2,16 +2,16 @@
 # 验证「未知结果不盲目重放」（NOCA 式）：工具超时=结果未知；同一调用(名+参)再次出现必须重新审批，不同参数不受限
 R="$(cd "$(dirname "$0")/.." && pwd)"
 set -u
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MP 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cat > $T/.lyzbot/tools/slow.json <<EOF
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cat > "$T"/.lyzbot/tools/slow.json <<EOF
 {"name":"slow","description":"测试用慢工具(有副作用后超时)","input_schema":{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"]},
- "command":["bash","-c","echo fired >> $T/fired.txt; sleep 30"]}
+ "command":["bash","-c","echo fired >> \"$T\"/fired.txt; sleep 30"]}
 EOF
-cat > $T/scen.json <<'EOF'
+cat > "$T"/scen.json <<'EOF'
 [
   {"tool":"slow","arguments":{"tag":"X"},"id":"c1"},
   {"tool":"slow","arguments":{"tag":"X"},"id":"c2"},
@@ -19,12 +19,12 @@ cat > $T/scen.json <<'EOF'
   {"text":"done"}
 ]
 EOF
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
-LYZBOT_TOOL_TIMEOUT_SECS=2 $B chat "测试重放守卫" >/dev/null 2>&1
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
+LYZBOT_TOOL_TIMEOUT_SECS=2 "$B" chat "测试重放守卫" >/dev/null 2>&1
 python3 - "$T/req.jsonl" "$T/fired.txt" <<'PY'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

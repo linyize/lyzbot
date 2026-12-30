@@ -11,7 +11,7 @@ trap 'kill "$MOCK_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
 export HOME="$TMP"
 mkdir -p "$TMP/.lyzbot/tools"
 cp "$ROOT"/../../.lyzbot/tools/*.json "$TMP/.lyzbot/tools/" 2>/dev/null || \
-  cp $RH/.lyzbot/tools/*.json "$TMP/.lyzbot/tools/"
+  cp "$RH"/.lyzbot/tools/*.json "$TMP/.lyzbot/tools/"
 printf 'sentinel\n' > "$TMP/sentinel.txt"
 
 cat > "$TMP/scenario.json" <<EOF

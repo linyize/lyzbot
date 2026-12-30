@@ -6,12 +6,12 @@
 # 4) 短词（<3 字）回退子串匹配（含「子串匹配」）
 R="$(cd "$(dirname "$0")/.." && pwd)"
 set -u
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 trap 'kill $MP 2>/dev/null; rm -rf $T' EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cat > $T/scen.json <<'EOF'
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cat > "$T"/scen.json <<'EOF'
 [
   {"text": "好的，记住了"},
   {"tool":"search_history","arguments":{"query":"白尾鹿"},"id":"c1"},
@@ -20,13 +20,13 @@ cat > $T/scen.json <<'EOF'
   {"text": "查完了"}
 ]
 EOF
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MP=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-P=$(cat $T/port)
-printf 'extract_memories = false\nauto_dream = false\nskill_review = false\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > $T/.lyzbot/config.toml
-$B chat "记住：白尾鹿单倍群是C" >/dev/null 2>&1
-$B chat "搜一下历史" >/dev/null 2>&1
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+P=$(cat "$T"/port)
+printf 'extract_memories = false\nauto_dream = false\nskill_review = false\n[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$P" > "$T"/.lyzbot/config.toml
+"$B" chat "记住：白尾鹿单倍群是C" >/dev/null 2>&1
+"$B" chat "搜一下历史" >/dev/null 2>&1
 python3 - "$T/req.jsonl" "$T/.lyzbot/lyzbot.db" <<'PY'
 import json, sys, sqlite3
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

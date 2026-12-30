@@ -3,25 +3,25 @@
 R="$(cd "$(dirname "$0")/.." && pwd)"
 . "$R/tests/_compat.sh"
 RH="$HOME"
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-[ -f $RH/.lyzbot/soul.md ] && cp $RH/.lyzbot/soul.md $T/.lyzbot/soul.md
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+[ -f "$RH"/.lyzbot/soul.md ] && cp "$RH"/.lyzbot/soul.md "$T"/.lyzbot/soul.md
 # 临时 git 仓库当 cwd，验证 git 分支/脏状态进提示
-REPO=$T/repo; mkdir -p $REPO
-git -C $REPO init -q 2>/dev/null
-echo x > $REPO/dirty.txt
-echo '[{"text":"ok"}]' > $T/scen.json
-python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+REPO="$T"/repo; mkdir -p "$REPO"
+git -C "$REPO" init -q 2>/dev/null
+echo x > "$REPO"/dirty.txt
+echo '[{"text":"ok"}]' > "$T"/scen.json
+python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
 MPID=$!
-for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-(cd $REPO && $B chat "hi" >/dev/null 2>&1)
+for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
+(cd "$REPO" && "$B" chat "hi" >/dev/null 2>&1)
 python3 - "$T/req.jsonl" "$REPO" <<'PY'
 import json, sys, re
 recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

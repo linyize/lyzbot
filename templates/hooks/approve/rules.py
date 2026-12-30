@@ -110,7 +110,12 @@ if desc:
     sys.exit(0)
 
 # 命令里引用的脚本文件（.py/.ps1/.sh/.bat/.cmd/.js）：读内容过系统路径类规则
-SCRIPTS = re.findall(r"[^\s'\"`;|&<>()]+\.(?:py|ps1|sh|bat|cmd|js)\b", cmd, flags=re.I)
+# 路径可能被引号包住且含空格（如 "/Users/yizelin 1/x.py"）→ 引号内优先
+SCRIPTS = []
+for _m in re.finditer(r"""(?:"([^"\n]+?\.(?:py|ps1|sh|bat|cmd|js))"|'([^'\n]+?\.(?:py|ps1|sh|bat|cmd|js))'|([^\s'"`;|&<>()]+?\.(?:py|ps1|sh|bat|cmd|js))\b)""", cmd, flags=re.I):
+    _p = _m.group(1) or _m.group(2) or _m.group(3)
+    if _p and _p not in SCRIPTS:
+        SCRIPTS.append(_p)
 if SCRIPTS:
     cwd = args.get("cwd") or os.getcwd()
     for sp in SCRIPTS[:8]:

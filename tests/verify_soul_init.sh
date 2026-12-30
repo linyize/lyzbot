@@ -2,14 +2,14 @@
 # 验证 soul.md：init 写默认模板且不覆盖已有；注入 system prompt；>2000 字截断
 R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"
-B=$R/target/release/lyzbot
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
 
 # 1) init 写默认 soul.md
-$B init >/dev/null 2>&1
+"$B" init >/dev/null 2>&1
 python3 - "$T/.lyzbot/soul.md" <<'PY'
 import sys
 s = open(sys.argv[1], encoding="utf-8").read()
@@ -20,23 +20,23 @@ PY
 [ $? = 0 ] || FAIL=1
 
 # 2) 自定义后 re-init 不覆盖
-echo "我是自定义人设_SOULMARK" > $T/.lyzbot/soul.md
-$B init >/dev/null 2>&1
-grep -q "自定义人设_SOULMARK" $T/.lyzbot/soul.md && echo "✅ re-init 不覆盖已有 soul.md" || { echo "❌ re-init 覆盖了 soul.md"; FAIL=1; }
+echo "我是自定义人设_SOULMARK" > "$T"/.lyzbot/soul.md
+"$B" init >/dev/null 2>&1
+grep -q "自定义人设_SOULMARK" "$T"/.lyzbot/soul.md && echo "✅ re-init 不覆盖已有 soul.md" || { echo "❌ re-init 覆盖了 soul.md"; FAIL=1; }
 
 # 3) 注入 system prompt
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
-echo '[{"text":"ok"}]' > $T/scen.json
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
+echo '[{"text":"ok"}]' > "$T"/scen.json
 start_mock() {
-  python3 $R/tests/mock_openai_full.py $T/scen.json $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$R"/tests/mock_openai_full.py "$T"/scen.json "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MPID=$!
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
-  : > $T/req.jsonl
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
+  : > "$T"/req.jsonl
 }
 start_mock
-$B chat "hi" >/dev/null 2>&1
+"$B" chat "hi" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
@@ -53,7 +53,7 @@ import sys
 open(sys.argv[1], "w", encoding="utf-8").write("甲" * 2500 + "尾标记TAILXYZ")
 PY
 start_mock
-$B chat "hi" >/dev/null 2>&1
+"$B" chat "hi" >/dev/null 2>&1
 kill $MPID 2>/dev/null; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys

@@ -3,16 +3,16 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 web_fetch 多级降级：直连 HTTP / Playwright 渲染 / render=true / 报错
 set -u
-T=$(mktemp -d); export HOME=$T
+T=$(mktemp -d); export HOME="$T"
 trap 'kill ${SP:-0} 2>/dev/null; rm -rf $T' EXIT
-mkdir -p $T/site
+mkdir -p "$T"/site
 python3 - "$T/site/plain.html" <<'PY'
 import sys
 body = "".join(f"<p>第 {i} 段：用于测试的正文内容，包含足够长度以通过 300 字阈值。</p>" for i in range(30))
 open(sys.argv[1], "w", encoding="utf-8").write(
     f'<html><head><meta charset="utf-8"><title>测试页 Plain</title><style>.x{{color:red}}</style></head><body>{body}</body></html>')
 PY
-cat > $T/site/js.html <<'EOF'
+cat > "$T"/site/js.html <<'EOF'
 <html><head><meta charset="utf-8"><title>JS 页</title></head><body>
 <div id="app">loading...</div>
 <script>
@@ -20,11 +20,11 @@ document.getElementById('app').textContent = 'JS 渲染完成：' + Array.from({
 </script>
 </body></html>
 EOF
-python3 -m http.server 18767 --directory $T/site >/dev/null 2>&1 &
+python3 -m http.server 18767 --directory "$T"/site >/dev/null 2>&1 &
 SP=$!
 sleep 1
 BASE=http://127.0.0.1:18767
-call(){ echo "$1" | timeout 120 python3 $R/tools/web_fetch.py; }
+call(){ echo "$1" | timeout 120 python3 "$R"/tools/web_fetch.py; }
 
 OUT=$(call "{\"args\":{\"url\":\"$BASE/plain.html\"}}")
 echo "$OUT" | grep -q '"ok": true' && echo "$OUT" | grep -q '方式: 直连 HTTP' && echo "$OUT" | grep -q '第 0 段' \

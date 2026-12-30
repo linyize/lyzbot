@@ -3,35 +3,35 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"   # 真实 HOME（脚本后面会 export HOME=$T 隔离）
 # 验证 子代理（delegate_task）：阻塞结果 / background+完成注入 / action=list|steer|stop
 set -u
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 MPID=
-cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf $T; }
+cleanup(){ [ -n "$MPID" ] && kill $MPID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-$B init >/dev/null 2>&1
-mkdir -p $T/.lyzbot/tools
-cp $RH/.lyzbot/tools/*.json $T/.lyzbot/tools/ 2>/dev/null
+"$B" init >/dev/null 2>&1
+mkdir -p "$T"/.lyzbot/tools
+cp "$RH"/.lyzbot/tools/*.json "$T"/.lyzbot/tools/ 2>/dev/null
 
 run_with() {
-  python3 "$MOCK" "$1" $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$MOCK" "$1" "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MPID=$!
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $T/.lyzbot/config.toml
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$T"/.lyzbot/config.toml
 }
-reset_scen() { kill $MPID 2>/dev/null; MPID=; : > $T/req.jsonl; rm -f $T/.lyzbot/lyzbot.db $T/.lyzbot/lyzbot.db-wal $T/.lyzbot/lyzbot.db-shm; }
+reset_scen() { kill $MPID 2>/dev/null; MPID=; : > "$T"/req.jsonl; rm -f "$T"/.lyzbot/lyzbot.db "$T"/.lyzbot/lyzbot.db-wal "$T"/.lyzbot/lyzbot.db-shm; }
 
 # ---- 1) 阻塞模式：结果回填到父上下文
-cat > $T/s1.json <<'EOF'
+cat > "$T"/s1.json <<'EOF'
 [
   {"tool_calls": [{"tool": "delegate_task", "arguments": {"tasks": [{"goal": "子任务甲"}]}, "id": "d1"}]},
   {"text": "子代理结果A"},
   {"text": "父回复完成"}
 ]
 EOF
-: > $T/req.jsonl
-run_with $T/s1.json
-OUT=$($B chat "派个子代理" 2>/dev/null)
+: > "$T"/req.jsonl
+run_with "$T"/s1.json
+OUT=$("$B" chat "派个子代理" 2>/dev/null)
 kill $MPID; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
@@ -46,7 +46,7 @@ echo "$OUT" | grep -q "父回复完成" && echo "✅ 父最终回复正常" || e
 
 # ---- 2) background + 完成后注入（父在 sleep 期间子代理完成，下一轮注入）
 reset_scen
-cat > $T/s2.json <<'EOF'
+cat > "$T"/s2.json <<'EOF'
 [
   {"tool_calls": [
     {"tool": "delegate_task", "arguments": {"tasks": [{"goal": "后台小任务"}], "background": true}, "id": "d1"},
@@ -56,9 +56,9 @@ cat > $T/s2.json <<'EOF'
   {"text": "整合完成\n<evidence>\n- 需求：整合后台子代理结果 | 证据：tool:terminal\n</evidence>"}
 ]
 EOF
-: > $T/req.jsonl
-run_with $T/s2.json
-OUT=$($B chat "后台跑个子代理" 2>/dev/null)
+: > "$T"/req.jsonl
+run_with "$T"/s2.json
+OUT=$("$B" chat "后台跑个子代理" 2>/dev/null)
 kill $MPID; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys
@@ -74,7 +74,7 @@ echo "$OUT" | grep -q "整合完成" && echo "✅ 注入后父最终回复=整�
 
 # ---- 3) list / steer / stop 的错误与空态路径
 reset_scen
-cat > $T/s3.json <<'EOF'
+cat > "$T"/s3.json <<'EOF'
 [
   {"tool_calls": [
     {"tool": "delegate_task", "arguments": {"action": "list"}, "id": "l1"},
@@ -84,8 +84,8 @@ cat > $T/s3.json <<'EOF'
   {"text": "控制完"}
 ]
 EOF
-run_with $T/s3.json
-$B chat "试控制" >/dev/null 2>&1
+run_with "$T"/s3.json
+"$B" chat "试控制" >/dev/null 2>&1
 kill $MPID; MPID=
 python3 - "$T/req.jsonl" <<'PY'
 import json, sys

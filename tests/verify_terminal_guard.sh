@@ -57,7 +57,7 @@ d = tempfile.mkdtemp(prefix="lzguard_")
 bad_sh = os.path.join(d, "cleanup.sh")
 with open(bad_sh, "w") as f:
     f.write("#!/bin/sh\nrm -rf /etc/nginx\n")
-r = g.check_command(f"sh {bad_sh}", cwd=d)
+r = g.check_command(f'sh "{bad_sh}"', cwd=d)
 check("guard 拒绝脚本内容里的系统路径删除", bool(r) and "cleanup.sh" in (r or ""), str(r))
 r2 = g.check_command("sh cleanup.sh", cwd=d)  # 相对名 + cwd
 check("guard 拒绝相对路径脚本", bool(r2), str(r2))
@@ -120,7 +120,7 @@ for c in NONE:
 ps1 = os.path.join(d, "cleanup.ps1")
 with open(ps1, "w") as f:
     f.write("Remove-Item -Recurse -Force C:\\Windows\\System32\n")
-d2 = dec(f"powershell -NoProfile -ExecutionPolicy Bypass -File {ps1}", cwd=d)
+d2 = dec(f'powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}"', cwd=d)
 check("rules 脚本内容命中 → ask", bool(d2) and d2.get("decision") == "ask" and "cleanup.ps1" in d2.get("reason", ""), str(d2))
 d2 = dec(f"python3 {ok_py}", cwd=d)
 check("rules 正常脚本不表态", d2 is None, str(d2))

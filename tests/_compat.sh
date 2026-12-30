@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
 # macOS / 非 GNU 环境兼容垫片（幂等；在 verify 脚本里 `R=...` 之后 source 即可）
-# 1) timeout：系统没有就用 gtimeout（coreutils），再没有用 perl alarm（macOS 自带 perl）
+# 1) timeout：系统没有就造一个可执行 wrapper 放进 PATH（`env ... timeout` 也能找到，
+#    因为 env 只查 PATH 不认 shell 函数）；gtimeout 可用时 wrapper 转调它，否则 perl alarm
 if ! command -v timeout >/dev/null 2>&1; then
+  _compat_td="$(mktemp -d)"
   if command -v gtimeout >/dev/null 2>&1; then
-    timeout() { gtimeout "$@"; }
+    cat > "$_compat_td/timeout" <<'SH'
+#!/bin/sh
+exec gtimeout "$@"
+SH
   else
-    timeout() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV or exit 127' "$t" "$@"; }
+    cat > "$_compat_td/timeout" <<'SH'
+#!/bin/sh
+t=$1; shift
+exec perl -e 'alarm shift; exec @ARGV or exit 127' "$t" "$@"
+SH
   fi
+  chmod +x "$_compat_td/timeout"
+  PATH="$_compat_td:$PATH"
+  export PATH
+  unset _compat_td
+  # 仍保留 shell 函数（不依赖 PATH 查找的调用）
+  timeout() { command timeout "$@"; }
 fi
 # 2) 文件头插入一行（替代 GNU 专有的 sed -i '1i ...'）
 prepend_line() {

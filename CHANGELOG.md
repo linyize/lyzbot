@@ -24,6 +24,13 @@
   - **R10 API `cron.last_run` 单位统一 Unix 秒**：`/api/cron` 之前直接暴露库内分钟计数（`29977027` 被按秒解析成 1970 年）；现在 `last_run` 为 Unix 秒（0=从未运行），另附 `last_run_min` 兼容旧消费方；`tools/cluster.py` 的 `fmt_ts_min` 同步改按秒格式化
 - **JSON 工具模板占位符自动展开**：模板 `command` 里的 `{PYTHON}` / `{LYZBOT_TOOLS}` 此前只由安装脚本替换，Linux 手动安装漏掉就报 `os error 2`。现在 `ToolRegistry::discover` 加载时统一展开：`{PYTHON}` → 探测到的 python 解释器（Windows `py -3` 会展开成两个数组元素）、`{LYZBOT_TOOLS}` → 该 JSON 所在目录；模板可原样复制进 tools/ 直接可用。+1 单测（245）
 - **`lyzbot status` 通道显示漏个人微信**：微信 ClawBot 凭据在 `<data_dir>/weixin_session.json` 而非 config.toml，status 此前显示「未配置任何通道」。现在凭据文件存在时显示 `weixin（登录凭据）`
+- **macOS 0.5.15 复测报告 5 项修复**（测试机 HOME/仓库路径含空格 `/Users/yizelin 1`）：
+  - **P2-1 测试脚本路径加引号**：`tests/*.sh` 里可能含空格的路径变量（`$R`/`$B`/`$RH`/`$T`/`$H`/`$MOCK` 等 20 个）一律双引号包裹（heredoc 体、单引号内不动；`$( )` 子替换按未引用上下文处理）；另修几处空格踩坑：`verify_write_approval.sh` 的 `basename $(ls ...)`、`init_home` 的 `> $1/.lyzbot/config.toml`、heredoc 里 `$(cat $T/port)` 和 JSON 字符串内的脚本路径、`verify_update.sh` 的 eval 断言串、`verify_replay_guard.sh` 慢工具命令里的重定向。含空格 `TMPDIR` + 仓库符号链接 `/tmp/ly zbot` 下全量 `scripts/ci.sh` 通过
+  - **脚本路径含空格也能被守卫/规则识别**（`terminal_guard.py` `_script_paths`、`rules.py`）：脚本文件正则此前把 `sh "/tmp/x y/cleanup.sh"` 拆成两段导致读不到脚本内容；现在引号内路径优先匹配（含空格），裸 token 兜底
+  - **P2-2 `_compat.sh` 生成可执行 `timeout` wrapper 放进 PATH**：此前只有 shell 函数，`verify_batch19.sh` 的 `env ... timeout` 会绕过函数（stock macOS 无 `timeout` 可执行文件直接失败）；现在 wrapper（gtimeout 或 perl alarm 转调）可被 `env` 经 PATH 找到
+  - **P3-1 `verify_write_approval.sh` 的 `wc -l` 去前导空格**（macOS 输出 `       1` 致 3 断言误报）：加 `cnt(){ wc -l | tr -d ' '; }` 统一用
+  - **P2-3 `lyzbot update` 在 macOS 上对新二进制做 ad-hoc 签名**（`adhoc_sign_macos`：去 quarantine + `codesign --force --options runtime --timestamp=none --sign -`，失败退无 runtime 再失败警告），与 `scripts/upgrade-macos.sh` 一致；`doctor` 不再提示未签名
+  - **P2-4 `lyzbot update` 同步 Python 工具**（`sync_tools_from_extract`）：从解包资产复制 `tools/*.py` 覆盖到 `<data_dir>/tools/`，`templates/tools/*.json` 只补缺失不覆盖用户改过的；升级输出报告同步数量。+1 单测 + verify_update.sh +3 断言
 
 ## [0.5.15] - 2026-12-30
 

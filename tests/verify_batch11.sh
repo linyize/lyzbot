@@ -2,37 +2,37 @@
 # 验证 /btw 旁路提问（学 Claude Code sideQuestion）：不进历史 / 不打断在跑任务 / 无工具 / 一次性回答
 R="$(cd "$(dirname "$0")/.." && pwd)"
 RH="$HOME"
-B=$R/target/release/lyzbot
-MOCK=$R/tests/mock_openai_full.py
-QGMOCK=$R/tests/mock_qq_gateway.py
+B="$R"/target/release/lyzbot
+MOCK="$R"/tests/mock_openai_full.py
+QGMOCK="$R"/tests/mock_qq_gateway.py
 WSPATH=$(python3 -c "import websockets,os;print(os.path.dirname(os.path.dirname(websockets.__file__)))" 2>/dev/null)
-T=$(mktemp -d); export HOME=$T; unset LYZBOT_PROFILE
+T=$(mktemp -d); export HOME="$T"; unset LYZBOT_PROFILE
 PIDS=""
-cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf $T; }
+cleanup(){ for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf "$T"; }
 trap cleanup EXIT INT TERM
 
 init_home() {
-  local h=$1; mkdir -p $h
-  HOME=$h $B init >/dev/null 2>&1
-  mkdir -p $h/.lyzbot/tools
-  cp $RH/.lyzbot/tools/*.json $h/.lyzbot/tools/ 2>/dev/null
-  HOME=$h $B memory >/dev/null 2>&1
+  local h=$1; mkdir -p "$h"
+  HOME="$h" "$B" init >/dev/null 2>&1
+  mkdir -p "$h"/.lyzbot/tools
+  cp "$RH"/.lyzbot/tools/*.json "$h"/.lyzbot/tools/ 2>/dev/null
+  HOME="$h" "$B" memory >/dev/null 2>&1
 }
 
 MODEL_PID=""
 start_model() {
-  python3 "$MOCK" "$2" $T/req.jsonl $T/port >/dev/null 2>&1 &
+  python3 "$MOCK" "$2" "$T"/req.jsonl "$T"/port >/dev/null 2>&1 &
   MODEL_PID=$!; PIDS="$PIDS $MODEL_PID"
-  rm -f $T/port; for i in $(seq 1 50); do [ -s $T/port ] && break; sleep 0.1; done
-  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat $T/port)" > $1/.lyzbot/config.toml
-  : > $T/req.jsonl
+  rm -f "$T"/port; for i in $(seq 1 50); do [ -s "$T"/port ] && break; sleep 0.1; done
+  printf '[model]\napi_base = "http://127.0.0.1:%s/v1"\napi_key = "x"\nmodel = "mock"\n' "$(cat "$T"/port)" > "$1"/.lyzbot/config.toml
+  : > "$T"/req.jsonl
 }
 stop_model() { [ -n "$MODEL_PID" ] && kill $MODEL_PID 2>/dev/null; MODEL_PID=; }
 
 FAIL=""
 
 # ---------- A: chat CLI —— 旁路提问有上下文、无工具、不落库 ----------
-H=$T/ha; init_home $H
+H="$T"/ha; init_home "$H"
 python3 - "$H/.lyzbot/lyzbot.db" <<'PY'
 import sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1]); now = int(time.time())
@@ -40,9 +40,9 @@ c.execute("INSERT INTO messages(session,role,content,ts) VALUES ('local','user',
 c.execute("INSERT INTO messages(session,role,content,ts) VALUES ('local','assistant','好的，记下了 main 分支',?)", (now,))
 c.commit()
 PY
-echo '[ {"text":"你在 main 分支上工作"} ]' > $T/sA.json
-start_model $H $T/sA.json
-OUT=$(cd $T && HOME=$H $B chat "/btw 我们在哪个分支上？" 2>/dev/null | grep -v "lyzbot::")
+echo '[ {"text":"你在 main 分支上工作"} ]' > "$T"/sA.json
+start_model "$H" "$T"/sA.json
+OUT=$(cd "$T" && HOME="$H" "$B" chat "/btw 我们在哪个分支上？" 2>/dev/null | grep -v "lyzbot::")
 stop_model
 python3 - "$T/req.jsonl" <<'PY' || FAIL=1
 import json,sys
@@ -73,27 +73,27 @@ PY
 if [ "$NC" = "2" ]; then echo "✅ A7 对话历史未变（/btw 不写入 messages 表）"; else echo "❌ A7 历史被写入（条数=${NC}）"; FAIL=1; fi
 
 # ---------- B: QQ 通道 —— 主任务在跑时旁路提问立即回答、不打断、不进历史 ----------
-H=$T/hb; init_home $H
+H="$T"/hb; init_home "$H"
 QPORT=$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1]);s.close()")
 WSPORT=$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1]);s.close()")
-cat > $T/evB.json <<'EOF'
+cat > "$T"/evB.json <<'EOF'
 [ {"t":"C2C_MESSAGE_CREATE","delay":0.2,"d":{"id":"m1","content":"跑个慢任务","author":{"user_openid":"u1"}}},
   {"t":"C2C_MESSAGE_CREATE","delay":0.5,"d":{"id":"m2","content":"/btw 快问一句","author":{"user_openid":"u1"}}} ]
 EOF
-cat > $T/sB.json <<'EOF'
+cat > "$T"/sB.json <<'EOF'
 [ {"tool_calls":[{"tool":"terminal","arguments":{"command":"bash -c 'sleep 4' && echo done"},"id":"c1"}]},
   {"text":"旁路答复：好"},
   {"text":"好"} ]
 EOF
-: > $T/qqlogB.jsonl; : > $T/req.jsonl
-PYTHONPATH=$WSPATH python3 "$QGMOCK" $QPORT $WSPORT $T/evB.json $T/qqlogB.jsonl >/dev/null 2>&1 &
+: > "$T"/qqlogB.jsonl; : > "$T"/req.jsonl
+PYTHONPATH="$WSPATH" python3 "$QGMOCK" $QPORT $WSPORT "$T"/evB.json "$T"/qqlogB.jsonl >/dev/null 2>&1 &
 PIDS="$PIDS $!"
-python3 "$MOCK" $T/sB.json $T/req.jsonl $T/portB >/dev/null 2>&1 &
+python3 "$MOCK" "$T"/sB.json "$T"/req.jsonl "$T"/portB >/dev/null 2>&1 &
 PIDS="$PIDS $!"
-rm -f $T/portB; for i in $(seq 1 50); do [ -s $T/portB ] && break; sleep 0.1; done
-cat > $H/.lyzbot/config.toml <<EOF
+rm -f "$T"/portB; for i in $(seq 1 50); do [ -s "$T"/portB ] && break; sleep 0.1; done
+cat > "$H"/.lyzbot/config.toml <<EOF
 [model]
-api_base = "http://127.0.0.1:$(cat $T/portB)/v1"
+api_base = "http://127.0.0.1:$(cat "$T"/portB)/v1"
 api_key = "x"
 model = "mock"
 
@@ -105,9 +105,9 @@ token_url = "http://127.0.0.1:$QPORT/token"
 gateway_url = "ws://127.0.0.1:$WSPORT/ws"
 debounce_ms = 100
 EOF
-(cd $T && HOME=$H exec $B qq >$T/qqB.out 2>&1) &
+(cd "$T" && HOME="$H" exec "$B" qq >"$T"/qqB.out 2>&1) &
 PIDS="$PIDS $!"
-for i in $(seq 1 200); do grep -q '"content": "好"' $T/qqlogB.jsonl 2>/dev/null && break; sleep 0.1; done
+for i in $(seq 1 200); do grep -q '"content": "好"' "$T"/qqlogB.jsonl 2>/dev/null && break; sleep 0.1; done
 B_OK=$(python3 - "$T/qqlogB.jsonl" <<'PY'
 import json, sys
 lines=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -136,8 +136,8 @@ PY
 if [ "$DB_CHK" = "111" ]; then echo "✅ B2 主任务正常完成并落库；/btw 的问题与答复都不进历史"; else echo "❌ B2 历史检查异常: $DB_CHK"; FAIL=1; fi
 
 # ---------- C: 裸 /btw 回帮助 ----------
-H=$T/hc; init_home $H
-OUT=$(cd $T && HOME=$H $B chat "/btw" 2>/dev/null | grep -v "lyzbot::")
+H="$T"/hc; init_home "$H"
+OUT=$(cd "$T" && HOME="$H" "$B" chat "/btw" 2>/dev/null | grep -v "lyzbot::")
 case "$OUT" in *"/btw <问题>"*) echo "✅ C1 裸 /btw 返回帮助用法";; *) echo "❌ C1 帮助异常: $OUT"; FAIL=1;; esac
 
 exit ${FAIL:-0}
