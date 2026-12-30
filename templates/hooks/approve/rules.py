@@ -56,6 +56,18 @@ _P_INPLACE = (
 )
 # tee 写受保护路径
 _P_TEE = r"(?:^|[;&|\n])\s*(?:sudo\s+)?tee\b[^\n;|&]*\s" + _ROOTS
+# 删除/移动目标的路径含命令替换或变量展开：$(cat f) / `…` / $VAR —— 目标无法静态判定
+_P_DYN_TARGET = (
+    r"(?:^|[;&|\n])\s*(?:sudo\s+)?(?:rm|rmdir|unlink|shred|mv|truncate)\b[^;&|\n]*\s['\"]?"
+    r"(?:\$\(|`[^`\n]*`|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"
+)
+# find 删除（任意路径，不限受保护根）：-delete / -exec rm
+_P_FIND_ANY = (
+    r"(?:^|[;&|\n])\s*(?:sudo\s+)?find\b[^\n]*\s"
+    r"(?:-delete\b|-exec(?:dir)?\s+(?:rm|rmdir|unlink|shred)\b)"
+)
+# xargs 批量删除（目标动态）
+_P_XARGS_RM = r"\bxargs\b[^\n]*\b(?:rm|rmdir|unlink|shred)\b"
 # 解释器内嵌删除
 _P_INTERP = (
     r"\b(?:python3?|py|node|perl|ruby|powershell|pwsh)\b[^|;&\n]*\s"
@@ -87,6 +99,10 @@ RULES = [
     (r"(?i)" + _P_WIN, "操作/删除受保护系统路径（Windows/Program Files/用户目录等）"),
     (r"(?i)" + _P_WILDROOT, "通配符删除根目录/家目录（/*、C:\\*、~/*）"),
     ("(?i)" + _P_INTERP, "解释器内嵌删除（python -c 里 rmtree/os.remove 等）"),
+    # —— 动态目标 / 不可快照的删除（快照回滚盖不住 → 一律先问） ——
+    (_P_DYN_TARGET, "删除/移动目标含命令替换或变量（$(…)/$VAR/反引号）：目标不可静态判定，也不能快照回滚"),
+    (_P_FIND_ANY, "find -delete / -exec rm：目标动态且不能快照/回滚——建议先 find … -print 确认，再对明确路径 rm -rf"),
+    (_P_XARGS_RM, "xargs 批量删除：目标动态、不能快照/回滚——建议对明确路径逐个 rm -rf"),
     # —— Windows（PowerShell / cmd）——
     (r"(?i)\bRemove-Item\b[^|;]*\s-(?:Recurse|r)\b", "递归删除（Remove-Item -Recurse）"),
     (r"(?i)\b(?:Remove-Item|del|erase)\b[^|;]*\s-Force\b", "强制删除（Remove-Item -Force）"),
@@ -111,6 +127,8 @@ SCRIPT_RULES = [
     (re.compile("(?i)" + _P_WILDROOT), "通配符删除根目录/家目录（/*、C:\\*、~/*）"),
     (re.compile(r"(?i)\b(shutil\.rmtree|rmtree\s*\()\s*\(?\s*['\"](/(?:etc|usr|bin|sbin|lib|boot|var|opt|dev|proc|sys|root|home)\b|[A-Za-z]:\\\\?(?:Windows|Program Files|ProgramData)\b)"), "脚本里 rmtree 系统目录"),
     (re.compile(_P_FIND_DEL), "脚本里 find 删除系统路径"),
+    (re.compile(_P_FIND_ANY), "脚本里 find -delete / -exec rm（目标动态、不可快照回滚）"),
+    (re.compile(_P_XARGS_RM), "脚本里 xargs 批量删除（目标动态、不可快照回滚）"),
     (re.compile(_P_INPLACE), "脚本里原地改写系统文件（sed -i / perl -pi）"),
 ]
 

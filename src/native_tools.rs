@@ -471,7 +471,7 @@ fn format_search_lines(lines: Vec<String>, limit: usize) -> String {
 }
 
 /// 简易通配符匹配（* / ?），大小写敏感
-fn glob_match(pat: &str, s: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, s: &str) -> bool {
     fn m(p: &[char], s: &[char]) -> bool {
         match p.first() {
             None => s.is_empty(),

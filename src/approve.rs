@@ -230,6 +230,58 @@ pub fn rule_key(tool: &str, reason: &str) -> String {
     format!("{tool}|{}", head.trim())
 }
 
+// ── 连拒熔断（学 Hermes approval/gate.py 的 denial breaker）─────────────────────
+// 同一会话连续 N 次「智能复核 DENY」后，在拒绝消息后追加熔断提示（别再换写法重试）；
+// 任意一次审批通过会清零。阈值来自 config `denial_breaker_threshold`（默认 3，0 关闭）。
+use std::sync::OnceLock;
+
+static DENIAL_TALLY: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn denial_tally() -> &'static std::sync::Mutex<HashMap<String, u32>> {
+    DENIAL_TALLY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 记一次智能复核拒绝，返回该会话连续被拒次数（>512 个会话时丢最早的一个，防内存涨）
+pub fn record_denial(session: &str) -> u32 {
+    let mut m = denial_tally().lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 512 && !m.contains_key(session) {
+        if let Some(k) = m.keys().next().cloned() {
+            m.remove(&k);
+        }
+    }
+    let c = m.entry(session.to_string()).or_insert(0);
+    *c += 1;
+    *c
+}
+
+/// 审批通过 → 连续拒绝计数清零
+pub fn reset_denials(session: &str) {
+    let mut m = denial_tally().lock().unwrap_or_else(|e| e.into_inner());
+    m.remove(session);
+}
+
+/// 连续拒绝次数（测试/诊断用）
+pub fn denial_count(session: &str) -> u32 {
+    let m = denial_tally().lock().unwrap_or_else(|e| e.into_inner());
+    m.get(session).copied().unwrap_or(0)
+}
+
+/// 生效阈值：config 的 denial_breaker_threshold，缺省 3；0 = 关闭
+pub fn breaker_threshold(cfg_threshold: Option<u32>) -> u32 {
+    cfg_threshold.unwrap_or(3)
+}
+
+/// 达到阈值（count >= threshold 且 threshold > 0）时追加的熔断提示；否则空串
+pub fn denial_addendum(count: u32, threshold: u32) -> String {
+    if threshold == 0 || count < threshold {
+        return String::new();
+    }
+    format!(
+        "\n\n⛔ 熔断（denial breaker）：本会话已连续 {count} 次被智能复核拒绝（阈值 {threshold}）。\
+停止重试或改写命令绕过——改用只读方式核实，或直接把被拒原因告诉用户、请用户决定。"
+    )
+}
+
 /// 审批文字提示（通道层发送）：❓ 问题 + 三个编号选项（允许一次/始终允许/拒绝）
 /// prompt 正文由 agents.rs 生成（含命令摘要/告警行）；超时秒数在此统一附上。
 pub fn approval_prompt_text(text: &str) -> String {
@@ -451,6 +503,32 @@ mod tests {
         assert_eq!(choice_index(" 乙方案 ", &opts), Some(1));
         assert_eq!(choice_index("1 2", &opts), None);
         assert_eq!(choice_index("都行", &opts), None);
+    }
+
+    #[test]
+    fn denial_breaker_tally_and_addendum() {
+        let s = "denial:test-session";
+        reset_denials(s);
+        assert_eq!(denial_count(s), 0);
+        assert_eq!(record_denial(s), 1);
+        assert_eq!(record_denial(s), 2);
+        assert_eq!(denial_count(s), 2);
+        // 未到阈值 → 无熔断文案
+        assert!(denial_addendum(2, 3).is_empty());
+        // 到阈值 → 追加熔断提示
+        let a = denial_addendum(3, 3);
+        assert!(a.contains("熔断（denial breaker）"));
+        assert!(a.contains("连续 3 次"));
+        // 阈值 0 = 关闭
+        assert!(denial_addendum(99, 0).is_empty());
+        // 默认阈值 3，可配
+        assert_eq!(breaker_threshold(None), 3);
+        assert_eq!(breaker_threshold(Some(5)), 5);
+        // 通过审批 → 清零
+        reset_denials(s);
+        assert_eq!(denial_count(s), 0);
+        assert_eq!(record_denial(s), 1);
+        reset_denials(s);
     }
 
     #[test]

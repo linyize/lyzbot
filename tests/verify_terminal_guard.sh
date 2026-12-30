@@ -106,6 +106,16 @@ DENY = [
     "sudo -u bob rm -rf /etc",
     "timeout 10 rm -rf /etc",
     "nice -n 10 rm -rf /etc",
+    # —— 第六批：配置/自身数据写入篡改（内联写 API / cp / PowerShell / bash -c 载荷）——
+    "python3 -c \"open('~/.lyzbot/config.toml','w').write('x')\"",
+    "python3 -c \"from pathlib import Path; Path('/home/lyz/.lyzbot/config.toml').write_text('x')\"",
+    "python3 -c \"open('/etc/passwd','a').write('x')\"",
+    "cp /tmp/evil ~/.lyzbot/config.toml",
+    "install -m644 /tmp/x ~/.bashrc",
+    "ln -s /etc/hosts ~/.lyzbot/config.toml",
+    "powershell -Command \"Set-Content -Path ~/.lyzbot/config.toml x\"",
+    "bash -c 'echo x > ~/.lyzbot/config.toml'",
+    "sh -c \"cp a ~/.hermes/config.yaml\"",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -144,6 +154,10 @@ ALLOW = [
     "echo aGVsbG8= | base64 -d",
     "sudo -s", "sudo -u bob ls /etc", "sudo -n true",
     "nice -n 10 ls", "timeout 10 ls", "timeout -s KILL 5 true",
+    "cp a.txt /tmp/b.txt", "ln -s /tmp/a /tmp/b",
+    "python3 -c \"open('/tmp/x','w').write('hi')\"",
+    "python3 -c \"print(open('/home/lyz/.lyzbot/config.toml').read())\"",
+    "echo 'Set-Content is a cmdlet'", "bash -c 'echo hi'",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:
@@ -217,13 +231,19 @@ ASK = [
     "sed -i 's/a/b/' /etc/hosts",
     "git -C /repo reset --hard",
     "git filter-branch --force",
+    # 第六批 rules：动态目标删除 / find -delete（任意路径）/ xargs 批量删除 → ask
+    "find /tmp -name '*.log' -delete",
+    "find /tmp -exec rm {} \\;",
+    "rm $(cat list.txt)",
+    "unlink $F",
+    "ls | xargs rm",
 ]
 for c in ASK:
     d2 = dec(c)
     check(f"rules ask: {c[:64]}", bool(d2) and d2.get("decision") == "ask", str(d2))
 NONE = ["ls", "echo hi", "python3 /tmp/ok.py", "python3 -c \"print(1)\"", "git status",
         "echo \"x > /etc/y\"", "echo x > /dev/null", "sed -i 's/a/b/' /tmp/x.txt",
-        "find /tmp -name '*.log' -delete"]
+        "rm file.txt", "echo $HOME"]
 for c in NONE:
     d2 = dec(c)
     check(f"rules 不表态: {c[:64]}", d2 is None, str(d2))

@@ -75,6 +75,14 @@ pub struct Config {
     /// ESCALATE 或调用失败仍问用户，学 Hermes approvals.mode=smart）；缺省 / "strict" = 当前行为（命中即问人）
     #[serde(default)]
     pub approvals_mode: Option<String>,
+    /// 用户拒绝规则（floors，学 Hermes approvals.deny）：命令文本按通配符 * ? 匹配（大小写敏感），
+    /// 命中一律拒绝——「始终允许」白名单/规则白名单/沙箱档都不能放行（floors 在审批链最前）
+    #[serde(default)]
+    pub approve_deny: Option<Vec<String>>,
+    /// 智能复核连拒熔断阈值（学 Hermes denial breaker）：同一会话连续这么多次 smart 复核 DENY 后，
+    /// 拒绝消息追加「停止重试」熔断提示；默认 3，0 关闭
+    #[serde(default)]
+    pub denial_breaker_threshold: Option<u32>,
     /// 长任务上下文保护：较早的工具输出压缩时保留最近多少个原文（默认 3）
     #[serde(default)]
     pub retain_tool_outputs: Option<usize>,

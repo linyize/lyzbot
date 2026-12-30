@@ -687,6 +687,8 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             approvals_mode: None,
+            approve_deny: None,
+            denial_breaker_threshold: None,
             retain_tool_outputs: None,
             idle_tool_clear_minutes: None,
             away_summary_hours: None,

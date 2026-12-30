@@ -77,6 +77,10 @@ _DEL_INLINE = re.compile(
     r"fs\.(?:rmSync|rm|unlink|rmdir|unlinkSync|rmdirSync)|Remove-Item\b|"
     r"\[IO\.Directory\]::Delete|Directory\.Delete\b|\brm\s+-[a-z]*[rf][a-z]*\s|\brd\s+/s|\bdel\s+/[sq])"
 )
+# 解释器内嵌写入（自身配置篡改）：Set-Content / Out-File / write_text / open(...,'w')
+_WRITE_INLINE = re.compile(
+    r"(?i)(?:Set-Content|Add-Content|Out-File|write_text|write_bytes|\.open\s*\(|\(\s*['\"][^'\"\n]+['\"]\s*,\s*['\"]?[^'\")\n]*[wax+][^'\")\n]*['\"]?\s*\))"
+)
 
 
 def _home():
@@ -403,6 +407,23 @@ def _check_inplace_writes(toks, cwd, home):
     verb = toks[ci]
     base = _base_name(verb)
     args = toks[ci + 1:]
+    if base in ("cp", "install", "ln", "copy-item", "cpi"):
+        # cp/install/ln src dst：dst 落在受保护路径（自身配置/凭据/系统目录）→ 拒
+        pos = [t for t in args if not t.startswith("-") and not _CMD_FLAG.match(t)]
+        if len(pos) >= 2:
+            cand = _norm(_wildcard_base(pos[-1]), cwd)
+            if _is_protected(cand, home):
+                return f"{base} → 覆盖受保护路径 {cand}"
+        return None
+    if base in ("set-content", "add-content", "out-file"):
+        # PowerShell 写文件（自身配置篡改）
+        for t in args:
+            if t.startswith("-"):
+                continue
+            cand = _norm(_wildcard_base(t), cwd)
+            if _is_protected(cand, home):
+                return f"{base} → 写入受保护路径 {cand}"
+        return None
     if base == "dd":
         for t in args:
             if t.lower().startswith("of="):
@@ -455,6 +476,11 @@ def _check_inplace_writes(toks, cwd, home):
 _API_CALL = re.compile(
     r"(?i)(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|fs\.(?:rmSync|rm|unlink|rmdir|rmdirSync|unlinkSync)"
     r"|\.(?:rmSync|rmdirSync|unlinkSync)|\[IO\.Directory\]::Delete|Directory\.Delete)\s*\(\s*['\"]([^'\"]{1,300})['\"]"
+)
+# 内联代码写入 API（自身配置篡改检测：python open(path,'w') / Path(path).write_text / 追加模式）
+_WRITE_API_CALL = re.compile(
+    r"(?i)(?:open|io\.open)\s*\(\s*['\"]([^'\"\n]{1,300})['\"]\s*,\s*(?:mode\s*=\s*)?['\"][^'\"\n]*[wax+]"
+    r"|(?:Path|pathlib\.Path)\s*\(\s*['\"]([^'\"\n]{1,300})['\"]\s*\)\s*\.\s*(?:write_text|write_bytes)\s*\("
 )
 
 
@@ -603,6 +629,14 @@ def _danger_in_text(text, cwd, depth=0):
         cand = _norm(_wildcard_base(m.group(1)), cwd)
         if _is_protected(cand, home):
             return f"{m.group(0)[:60]} → {cand}"
+    # 0b) 内联代码写入受保护路径（自身配置/凭据篡改）：open('~/.lyzbot/config.toml','w') / Path(...).write_text(...)
+    for m in _WRITE_API_CALL.finditer(text):
+        p = m.group(1) or m.group(2)
+        if not p:
+            continue
+        cand = _norm(_wildcard_base(p), cwd)
+        if _is_protected(cand, home):
+            return f"内联代码写入受保护路径 {p} → {cand}"
     # 1) 逐段检查直接命令（引号内的 ; | & 不算分隔符；命令位锚定 → echo/git commit 的引号正文不误伤）
     for seg in _split_segments(text):
         seg = seg.strip()
@@ -612,10 +646,10 @@ def _danger_in_text(text, cwd, depth=0):
         if hit:
             return hit
     # 2) 解释器内嵌删除：整段文本看「解释器 + 删除 API + 受保护路径字面量」
-    if _INTERP.search(text) and _DEL_INLINE.search(text):
+    if _INTERP.search(text) and (_DEL_INLINE.search(text) or _WRITE_INLINE.search(text)):
         lits = re.findall(r'"([^"]{1,400})"', text) + re.findall(r"'([^']{1,400})'", text)
         for lit in lits:
-            if depth < 2 and re.search(r"(?i)(shutil|os\.|rmtree|unlink|Remove-Item|rm\s+-|rd\s+|del\s+|Directory\.Delete)", lit):
+            if depth < 2 and re.search(r"(?i)(shutil|os\.|rmtree|unlink|Remove-Item|rm\s+-|rd\s+|del\s+|Directory\.Delete|Set-Content|Add-Content|Out-File|write_text|write_bytes)", lit):
                 h = _danger_in_text(lit, cwd, depth + 1)
                 if h:
                     return f"内嵌删除 {h}"
@@ -625,7 +659,7 @@ def _danger_in_text(text, cwd, depth=0):
                     return f"内嵌删除 {lit} → {cand}"
     # 2b) 脚本载荷：eval/source/. 的字符串是代码；osascript 字符串里可能带文件操作路径
     if depth < 2:
-        is_shell = re.search(r"(?i)\b(?:eval|source)\b|(?:^|\s)\.\s+\S", text)
+        is_shell = re.search(r"(?i)\b(?:eval|source)\b|(?:^|\s)\.\s+\S|\b(?:bash|sh|zsh|dash|ksh|powershell|pwsh|cmd)\b[^\n]*\s(?:-c|-Command)\s", text)
         is_osa = re.search(r"(?i)\bosascript\b", text)
         if is_shell or is_osa:
             lits = re.findall(r'"([^"\n]{1,400})"', text) + re.findall(r"'([^'\n]{1,400})'", text)
