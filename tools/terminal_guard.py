@@ -600,8 +600,41 @@ def _check_redirects(seg, cwd, home):
     return None
 
 
+def _opt_values(args, short, longs):
+    """取选项的取值（值形如 `-o V` / `-oV` / `--out V` / `--out=V`）。
+    short 传单字母（如 "-o"）可为 None；longs 是长选项列表"""
+    vals = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in longs or (short and a == short):
+            if i + 1 < len(args):
+                vals.append(args[i + 1])
+            i += 2
+            continue
+        done = False
+        for lg in longs:
+            if a.startswith(lg + "="):
+                vals.append(a.split("=", 1)[1])
+                done = True
+                break
+        if done:
+            i += 1
+            continue
+        if short and a.startswith("-") and not a.startswith("--") and short[1] in a[1:]:
+            idx = a.index(short[1], 1)
+            if idx == len(a) - 1:
+                if i + 1 < len(args):
+                    vals.append(args[i + 1])
+            else:
+                vals.append(a[idx + 1:])
+        i += 1
+    return vals
+
+
 def _check_inplace_writes(toks, cwd, home):
-    """dd of=、mkfs、tee、sed -i / perl -pi 指向受保护路径"""
+    """dd of=、mkfs、tee、sed -i / perl -pi 指向受保护路径；输出选项写入（curl -o / wget -O /
+    sort -o / git --output / git archive -o，对齐 Hermes output_options）指向受保护/敏感路径"""
     ci = _cmd_index(toks)
     if ci is None:
         return None
@@ -635,6 +668,28 @@ def _check_inplace_writes(toks, cwd, home):
             cand = _norm(_wildcard_base(dest), cwd)
             if _is_protected(cand, home):
                 return f"{base} 解包到受保护路径 {dest} → {cand}"
+        return None
+    if base in ("curl", "wget", "sort") or base == "git":
+        # 选项中介写入：`curl -o F`、`wget -O F`、`sort -o F`、`git log --output=F`、`git archive -o F`
+        # 与 `> F` 等价地覆盖目标（Hermes output_options：ParseGap）
+        writes = []
+        if base == "curl":
+            writes = _opt_values(args, "-o", ["--output"])
+        elif base == "wget":
+            writes = _opt_values(args, "-O", ["--output-document"])
+        elif base == "sort":
+            writes = _opt_values(args, "-o", ["--output"])
+        elif base == "git":
+            writes = _opt_values(args, None, ["--output"])
+            sub, rest = _git_subcommand(args)
+            if sub == "archive":
+                writes += _opt_values(rest, "-o", ["--output"])
+        for v in writes:
+            if not v or v == "-" or _is_dev_sink(v):
+                continue
+            cand = _norm(_wildcard_base(v), cwd)
+            if _is_protected(cand, home):
+                return f"{base} 输出选项写受保护路径 {v} → {cand}"
         return None
     if base in ("set-content", "add-content", "out-file"):
         # PowerShell 写文件（自身配置篡改）
@@ -1224,6 +1279,39 @@ def _check_fetch_exec(text, cwd):
 _B64_TOKEN = re.compile(r"[A-Za-z0-9+/]{8,}={0,2}")
 
 
+_PS_ENC_FULL = re.compile(
+    r"(?i)-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|"
+    r"encodedcomma|encodedcomman|encodedcommand|ec)\b"
+)
+
+
+def _check_ps_encoded(text, cwd, depth=0):
+    """PowerShell -EncodedCommand（含所有前缀拼写 -e/-enc/-ec…）：base64(UTF-16LE) 解码后递归扫
+    （对齐 Hermes powershell_options: 前缀别名也算 EncodedCommand）"""
+    if depth >= 2:
+        return None
+    has_ps = re.search(r"(?i)\b(?:pwsh|powershell|powershell_ise)(?:\.exe)?\b", text)
+    pats = [r"(?i)-(?:encodedcommand|ec)\b"] if not has_ps else [_PS_ENC_FULL.pattern]
+    for pat in pats:
+        for m in re.finditer(pat + r"\s+['\"]?([A-Za-z0-9+/=]{8,})['\"]?", text):
+            tok = m.group(1)
+            try:
+                raw = base64.b64decode(tok + "=" * (-len(tok) % 4))
+            except Exception:
+                continue
+            for enc in ("utf-16-le", "utf-8"):
+                try:
+                    dec = raw.decode(enc)
+                except Exception:
+                    continue
+                if not dec.strip():
+                    continue
+                h = _danger_in_text(dec, cwd, depth + 1)
+                if h:
+                    return f"PowerShell 编码命令（-EncodedCommand 解码后）{h}"
+    return None
+
+
 def _check_base64(text, cwd, depth=0):
     """base64 解码后喂给 shell：把可解码的 base64 块解出来递归扫（对齐 Hermes 的编码绕过思路）"""
     if depth >= 2:
@@ -1255,6 +1343,9 @@ def _scan(text, cwd):
         if h:
             return h
         h = _check_base64(v, cwd)
+        if h:
+            return h
+        h = _check_ps_encoded(v, cwd)
         if h:
             return h
     return None
