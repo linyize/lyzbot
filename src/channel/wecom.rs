@@ -134,6 +134,8 @@ pub struct WecomClient {
     placeholder: Mutex<HashMap<String, String>>,
     /// req_id → 会话 key（回复限速按会话算）
     req_chat: Mutex<HashMap<String, String>>,
+    /// req_id → 目标会话（被动回复名额被卡片/占位/失败占用时改走主动消息 aibot_send_msg）
+    req_target: Mutex<HashMap<String, Target>>,
 }
 
 impl WecomClient {
@@ -157,6 +159,7 @@ impl WecomClient {
             replied: Mutex::new(HashSet::new()),
             placeholder: Mutex::new(HashMap::new()),
             req_chat: Mutex::new(HashMap::new()),
+            req_target: Mutex::new(HashMap::new()),
         }
     }
 
@@ -253,6 +256,19 @@ impl WecomClient {
             );
             tokio::time::sleep(Duration::from_millis(wait_ms.min(60_000))).await;
         }
+    }
+
+    /// 记下 req_id 对应的目标会话（收到回调时调用）：被动回复不可用时据此改走主动消息
+    pub async fn bind_req_target(&self, req_id: &str, target: &Target) {
+        let mut m = self.req_target.lock().await;
+        if m.len() > 500 {
+            m.clear();
+        }
+        m.insert(req_id.to_string(), target.clone());
+    }
+
+    async fn target_for_req(&self, req_id: &str) -> Option<Target> {
+        self.req_target.lock().await.get(req_id).cloned()
     }
 
     /// 记下 req_id 对应的会话 key（收到回调时调用），回复限速据此按会话计
@@ -528,8 +544,35 @@ impl WecomClient {
         }
     }
 
-    /// 回复一条消息（用 stream finish=true 一次性吐完整内容；超长拆多条）
+    /// 回复一条消息（用 stream finish=true 一次性吐完整内容；超长拆多条）。
+    /// 企微被动回复名额（req_id）是一次性的：若本 req_id 已被别的出站占用（审批卡/选择题卡/附件），
+    /// 或被动回复发送失败，改走主动消息 aibot_send_msg（chatid 已知），否则最终回复会被企微静默丢弃。
     pub async fn respond(&self, req_id: &str, content: &str) -> Result<()> {
+        let already = self.is_replied(req_id).await;
+        let target = self.target_for_req(req_id).await;
+        if respond_route(already, target.is_some()) == RespondRoute::Proactive {
+            let t = target.clone().expect("respond_route 已保证有 target");
+            match self.send_proactive(&t, content).await {
+                Ok(()) => {
+                    self.mark_replied(req_id).await;
+                    return Ok(());
+                }
+                Err(e) => tracing::warn!("企微主动兜底失败（改试被动回复）: {e}"),
+            }
+        }
+        match self.respond_passive(req_id, content).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(t) = &target {
+                    tracing::warn!("企微被动回复失败（{e}），改走主动消息");
+                    return self.send_proactive(t, content).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn respond_passive(&self, req_id: &str, content: &str) -> Result<()> {
         self.mark_replied(req_id).await;
         let Some(content) = crate::channel::shape_outbound(content) else {
             return Ok(());
@@ -764,6 +807,7 @@ impl WecomClient {
                             b.text.chars().count()
                         );
                         self.bind_req_chat(&b.req_id, &b.key).await;
+                        self.bind_req_target(&b.req_id, &b.target).await;
                         self.spawn_progress(b.req_id.clone(), b.key.clone());
                         let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
                     }
@@ -902,6 +946,7 @@ impl WecomClient {
                                 if !merged {
                                     if let Some(b) = batch.take() {
                                         self.bind_req_chat(&b.req_id, &b.key).await;
+                        self.bind_req_target(&b.req_id, &b.target).await;
                                         let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
                                     }
                                     batch = Some(PendingBatch {
@@ -919,10 +964,12 @@ impl WecomClient {
                             // 非文本消息 / 关闭合并：先冲刷待合并文本，再立即送
                             if let Some(b) = batch.take() {
                                 self.bind_req_chat(&b.req_id, &b.key).await;
+                        self.bind_req_target(&b.req_id, &b.target).await;
                                 self.spawn_progress(b.req_id.clone(), b.key.clone());
                                 let _ = tx.send(Inbound { target: b.target, msg_id: b.msg_id, req_id: b.req_id, content: b.text, sender: b.sender, click: None }).await;
                             }
                             self.bind_req_chat(&req_id, &chat_key).await;
+                            self.bind_req_target(&req_id, &target).await;
                             self.spawn_progress(req_id.clone(), chat_key.clone());
                             let _ = tx.send(Inbound { target, msg_id: msgid, req_id, content, sender: userid.clone(), click: None }).await;
                         }
@@ -1101,6 +1148,21 @@ fn ask_bits(question: &str, options: &[String]) -> (String, Vec<(String, String)
         .map(|(i, o)| (format!("{}", i + 1), ellipsis_chars(o, 26)))
         .collect();
     (q, rows)
+}
+
+/// 回复走哪条路：被动回复名额已被占用且知道目标会话 → 主动消息；否则被动回复
+#[derive(Debug, PartialEq, Eq)]
+enum RespondRoute {
+    Passive,
+    Proactive,
+}
+
+fn respond_route(already_replied: bool, has_target: bool) -> RespondRoute {
+    if already_replied && has_target {
+        RespondRoute::Proactive
+    } else {
+        RespondRoute::Passive
+    }
 }
 
 /// 审批 prompt 文本 → 卡片用 (desc, sub_title_text)。
@@ -1301,6 +1363,17 @@ mod tests {
         assert_eq!(card["sub_title_text"], sub.as_str());
         assert!(card["main_title"].get("desc").is_none());
         assert_eq!(card["button_list"][0]["text"], "允许");
+    }
+
+    #[test]
+    fn respond_route_falls_back_to_proactive_when_req_id_used() {
+        // 名额未被占用 → 被动回复（可复用「正在处理」占位气泡）
+        assert_eq!(respond_route(false, true), RespondRoute::Passive);
+        assert_eq!(respond_route(false, false), RespondRoute::Passive);
+        // 已被占用（审批卡/选择题卡/附件已用掉 req_id）且知道目标 → 主动消息
+        assert_eq!(respond_route(true, true), RespondRoute::Proactive);
+        // 被占用但不知道目标（如重启后状态丢失）→ 仍试被动
+        assert_eq!(respond_route(true, false), RespondRoute::Passive);
     }
 
     #[test]

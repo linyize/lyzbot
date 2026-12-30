@@ -18,6 +18,7 @@ mod evidence;
 mod execpolicy;
 mod gate;
 mod mcp;
+mod outbox;
 mod ctrlframe;
 mod memory;
 mod native_tools;
@@ -1879,6 +1880,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let exec_rx = exec::SessionExec::new();
             respawn_bg_watchers_wecom(&cfg, &client, &exec_rx);
             respawn_subagents_wecom(&cfg, &client, &exec_rx);
+            respawn_outbox_wecom(&client, &cfg);
 
             // /goal 自动续跑驱动（学 dsh goal-round-driver）：armed+active 且该会话空闲 → 起一轮
             {
@@ -2280,15 +2282,24 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                         let (text, mut media) = split_media(&reply);
                         media.extend(outbox.into_inner().unwrap());
+                        let outbox_dir = crate::config::data_dir();
+                        let target_key = inb.target.session_key();
                         if !text.is_empty() {
                             if let Err(e) = c3.respond(&inb.req_id, &text).await {
-                                tracing::error!("企微回复失败: {e}");
+                                // respond 内部已尝试「被动失败→主动消息」兜底；这里再失败就落 outbox 定时重投
+                                tracing::error!("企微回复失败（入 outbox 重投）: {e}");
+                                if let Err(e2) = crate::outbox::enqueue(&outbox_dir, "wecom", &target_key, &text) {
+                                    tracing::error!("outbox 入队失败: {e2}");
+                                }
                             }
                         }
                         for p in media {
                             if let Err(e) = c3.send_media(&inb.req_id, &p).await {
                                 tracing::error!("企微发附件 {p}: {e}");
-                                let _ = c3.respond(&inb.req_id, &format!("[附件发送失败: {p} — {e}]")).await;
+                                if let Err(e2) = c3.send_media_proactive(&inb.target, &p).await {
+                                    tracing::error!("企微主动发附件 {p} 也失败: {e2}");
+                                    let _ = c3.respond(&inb.req_id, &format!("[附件发送失败: {p} — {e}]")).await;
+                                }
                             }
                         }
                         // terminal background 任务完成 → 主动推送到会话
@@ -4894,4 +4905,39 @@ mod tests {
         assert!(patched, "defer 队列空闲后应跑复盘并更新技能");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 企微 outbox 重投：回复发送失败/重启后留下的待投递消息，定时用主动消息重发。
+/// 首次重发不加标记；已尝试过的重发加可见「可能重复」标记（at-least-once）。
+fn respawn_outbox_wecom(client: &Arc<channel::wecom::WecomClient>, cfg: &Arc<config::Config>) {
+    let c = client.clone();
+    let _ = cfg;
+    let dir = crate::config::data_dir();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            for (it, repeat) in crate::outbox::take_due(&dir, "wecom") {
+                let Some(t) = channel::wecom::Target::parse(&it.target) else {
+                    tracing::warn!("outbox 条目 {} target 非法: {}（丢弃）", it.id, it.target);
+                    crate::outbox::finish(&dir, it.id, false, "target 解析失败");
+                    continue;
+                };
+                let content = if repeat {
+                    format!("♻️ 上次发送未确认送达，可能重复：\n\n{}", it.content)
+                } else {
+                    it.content.clone()
+                };
+                match c.send_proactive(&t, &content).await {
+                    Ok(()) => {
+                        tracing::info!("outbox 重投成功 id={} → {}", it.id, it.target);
+                        crate::outbox::finish(&dir, it.id, true, "");
+                    }
+                    Err(e) => {
+                        tracing::warn!("outbox 重投失败 id={}（第 {} 次）: {e}", it.id, it.attempts);
+                        crate::outbox::finish(&dir, it.id, false, &e.to_string());
+                    }
+                }
+            }
+        }
+    });
 }

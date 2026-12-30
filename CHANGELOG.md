@@ -28,6 +28,12 @@
   - 旧式 `skills/<name>/SKILL.md` 用目录名作技能名（不再全叫 SKILL）+1 单测（239）
   - `cron list` 的 last_run 格式化成本地时间；`cluster.py` 按分钟×60 格式化 last_run
   - `tools.rs` 内置覆盖提示从 info 降到 debug（消除每次 CLI 的 6 行噪声）
+  - **企微吞回复（入库却没发出）**：被动回复名额（req_id）是一次性的，审批卡/选择题卡/附件先占用它，or 被动回复失败时，最终回复会被企微静默丢弃（`respond` 只打 error 日志）。修：
+    - `wecom::respond` 自动改道：`is_replied(req_id)` 已被占用且知道目标会话 → 直接走主动消息 `aibot_send_msg`；被动回复失败也自动回退主动消息（`bind_req_target` 在入站时记下 req_id→Target）
+    - 主动也失败 → 落持久 outbox 队列（新模块 `src/outbox.rs`：`<data_dir>/outbox.json`，状态机 pending/attempting/sent/failed，学 Hermes delivery_ledger 的最小版：成功后删除、失败退回 pending、最多 3 次、重发加「♻️ 可能重复」标记、failed 24h 过期）；企微 run 循环每 5s 重投
+    - 附件发送失败也回退 `send_media_proactive`
+    - 忙时新消息已有「已作为中途补充注入」回执（原实现）
+    - +4 单测（outbox 3 + respond_route 1，总 244）
   - **企微审批卡片内容可见性**：`main_title.desc` 在企微客户端只显示约 20 字、3 个 4 字按钮被挤成图标+"…"。审批卡改用 `send_card_rich`：摘要（工具名+参数/规则/重放提示）放 `sub_title_text`（≤112 字、多行），按钮改短文案「允许 / 总是 / 拒绝」；审批文案里的超时秒数改为实际 `approval_timeout_secs()`（原写死 120 秒）；+1 单测（240）
 
 ## [0.5.14] - 2026-12-30
