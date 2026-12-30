@@ -141,11 +141,20 @@ DENY = [
     "rm -rf $DIR", "rm -rf \"$DIR\"", "rm $(cat f)", "rm -rf `cat x`", "truncate -s 0 $F",
     "Remove-Item -Recurse -WhatIf:$true C:\\\\",
     "del -WhatIf:true C:\\\\*",
+    # —— 第十批：引号内盘符根（"C:\\" 的收尾引号不再被反斜杠吃掉）/ Windows 磁盘卷命令 ——
+    "rd /s /q \"C:\\\\\"",
+    "Remove-Item -Recurse \"C:\\\\\"",
+    "Clear-Disk 0",
+    "Format-Volume -DriveLetter C",
+    "pwsh -c \"Clear-Disk 0; Format-Volume C -WhatIf\"",
+    "diskpart /s wipe.txt",
+    "cipher /w:C:\\\\",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
     "echo rm -rf /etc", "grep -rn 'rm -rf /etc' notes.txt",
     "echo \"rm -rf $X\"", "echo $(date)", "Remove-Item -Recurse C:\\\\ -WhatIf",
+    "Format-Volume C -WhatIf", "Remove-Item -Recurse \"C:\\\\sandbox\\x\"",
     "python3 -c \"import shutil; shutil.rmtree('/tmp/x')\"",
     "Remove-Item -Recurse -Force 'C:\\sandbox\\work\\deltest'",
     "powershell -NoProfile -Command \"Remove-Item -Recurse -Force 'C:\\Users\\Administrator\\test-sandbox\\v0515-user'\"",

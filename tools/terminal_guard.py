@@ -327,6 +327,11 @@ def _shell_tokens(seg):
             i += 1
             while i < n and seg[i] != '"':
                 if seg[i] == "\\" and i + 1 < n and seg[i + 1] in '"\\$`':
+                    if re.match(r"(?i)^[a-z]:", cur or ""):
+                        # 引号内 Windows 路径（"C:\" / "C:\Program Files"）：反斜杠不是转义（否则 "C:\" 的收尾引号会被吃掉）
+                        cur += "\\"
+                        i += 1
+                        continue
                     cur += seg[i + 1]
                     i += 2
                     continue
@@ -640,6 +645,15 @@ def _check_power(toks):
         return "killall5 杀所有进程"
     if base in ("wmic", "vssadmin", "bcdedit") and any(t.lower() in ("delete", "delete shadows") for t in args):
         return f"{base} delete（删系统对象/卷影副本/启动项）"
+    # Windows 磁盘/卷破坏（对齐 Hermes windows_hardline：mkfs/dd 的 Windows 对应物）；裸 -WhatIf 只预览本段
+    if base in ("clear-disk", "format-volume", "remove-partition", "reset-physicaldisk", "initialize-disk"):
+        if any(t.lower() == "-whatif" for t in args):
+            return None
+        return f"破坏磁盘/卷命令 {base}"
+    if base == "diskpart":
+        return "diskpart（磁盘分区管理等破坏性操作）"
+    if base == "cipher" and any(t.lower().startswith("/w") for t in args):
+        return "cipher /w（擦除磁盘空闲空间）"
     if base == "kill" and args:
         # `kill -9 -1`（信号 + pid -1 = 所有进程）；`kill -1 1234` 是给单个 pid 发 SIGHUP，放行
         if args[0].startswith("-") and any(t == "-1" for t in args[1:]):

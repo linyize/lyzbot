@@ -5,7 +5,11 @@
 ## [Unreleased]
 
 ### Changed
-- **整树检查点（shadow-style）+ 对齐 Hermes 最后 4 项（变量目标硬拒 / -WhatIf 精度 / 复杂度预算 / 超时提案）**：
+- **guard 第十批：引号内盘符根 + Windows 磁盘卷命令**：
+  - `_shell_tokens` 双引号内：drive 前缀 token（`"C:\"`）的反斜杠不再当转义 → 收尾引号不被吃掉（此前引号盘符根漏放行）
+  - `_check_power`：Windows 磁盘/卷破坏（对齐 Hermes windows_hardline 的 mkfs/dd 对应物）——`Clear-Disk`/`Format-Volume`/`Remove-Partition`/`Reset-PhysicalDisk`/`Initialize-Disk`/`diskpart`/`cipher /w` 全拒；同段裸 `-WhatIf` 只豁免该段（`pwsh -c "Clear-Disk 0; Format-Volume C -WhatIf"` 仍拒）
+  - 测试 +12（DENY 7 / ALLOW 2 等）
+- **整树检查点（shadow-style）+ 对齐 Hermes 其余 4 项（变量目标硬拒 / -WhatIf 精度 / 复杂度预算 / 超时提案）**：
   - `tools/shadow_checkpoint.py`：删除类 terminal 命令执行前对 cwd 整树做内容寻址检查点（`<data_dir>/checkpoints/`：objects 去重 + stat 缓存 + 排除目录对齐 Hermes + 20MB/200MB/2万文件上限 + 保留 20 份 + GC）；**动态删除（find -delete / xargs rm / $() 展开 / 脚本内循环）也能回滚**（此前只能 ask，救不回）
   - `src/checkpoint.rs`：`/rollback list` 同时列 pre-image 快照和整树检查点；`/rollback <ts>` 两者通吃；新 CLI `lyzbot checkpoint list|restore <ts>`
   - terminal.py：删除类命令加 `[整树检查点 <ts>]` 提示；terminal_undo 的逐路径 pre-image 快照保留（精确+便宜）
