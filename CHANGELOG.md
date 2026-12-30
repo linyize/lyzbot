@@ -6,9 +6,10 @@
 
 ### Security
 - **防误删系统文件（Windows 测试事故复盘后的加固）**：
-  - **新增 `tools/terminal_guard.py`**：`terminal` 命令执行前硬拒绝「删除/移动/改权限受保护系统路径」——POSIX: `/ /etc /usr /bin /sbin /lib* /boot /var /opt /dev /proc /sys /root /System /Library /Applications` 及 `$HOME`/`~` 本身；Windows: `SystemRoot`、`Program Files(×86)`、`ProgramData`、盘符根 `C:\`、`%USERPROFILE%`/`$env:USERPROFILE` 本身。覆盖直接删除命令（rm/rmdir/mv/chmod/chown/truncate/del/rd/Remove-Item…，跳过 sudo/env 包装与 `FOO=1` 赋值，识别 `/*`、`~/*`、`C:\*` 通配根）、解释器内嵌删除（`python -c "shutil.rmtree(...)"`、`node -e "fs.rmSync(...)"`、`powershell -Command "Remove-Item ..."`、`bash -c "rm -rf ..."`）、以及命令引用的 `.py/.ps1/.sh/.bat/.cmd/.js` 脚本**内容**（防「先写脚本再执行」绕过）；`echo`/`grep` 里的危险文本不误伤；显式 `LYZBOT_UNSAFE_ALLOW_DELETE=1` 可放行
+  - **抗混淆 + hardline 无旁路**（对齐 Hermes approval/detection 做法）：`terminal_guard` 对命令生成抗混淆变体后重扫——ANSI-C 引号 `$'…'` 展开、去引号（`'rm'`、`rm -rf "/"`、`/e''tc`）、去反斜杠转义（`\rm`）、行继续折叠（反斜杠+换行），以及组合；`command`/`sudo` 包装与 `bash -c` 内嵌递归照旧。受保护路径删除**硬拒且无旁路**：移除 `LYZBOT_UNSAFE_ALLOW_DELETE`（审批通过/auto-approve 也不会执行）；verify_terminal_guard.sh 增至 68 项断言（+10 条混淆用例、+2 条无旁路）
+  - **新增 `tools/terminal_guard.py`**：`terminal` 命令执行前硬拒绝「删除/移动/改权限受保护系统路径」——POSIX: `/ /etc /usr /bin /sbin /lib* /boot /var /opt /dev /proc /sys /root /System /Library /Applications` 及 `$HOME`/`~` 本身；Windows: `SystemRoot`、`Program Files(×86)`、`ProgramData`、盘符根 `C:\`、`%USERPROFILE%`/`$env:USERPROFILE` 本身。覆盖直接删除命令（rm/rmdir/mv/chmod/chown/truncate/del/rd/Remove-Item…，跳过 sudo/env 包装与 `FOO=1` 赋值，识别 `/*`、`~/*`、`C:\*` 通配根）、解释器内嵌删除（`python -c "shutil.rmtree(...)"`、`node -e "fs.rmSync(...)"`、`powershell -Command "Remove-Item ..."`、`bash -c "rm -rf ..."`）、以及命令引用的 `.py/.ps1/.sh/.bat/.cmd/.js` 脚本**内容**（防「先写脚本再执行」绕过）；`echo`/`grep` 里的危险文本不误伤
   - **`templates/hooks/approve/rules.py` 增强**：新增 4 类 ask 规则——受保护系统路径的操作（POSIX/Windows 各一条）、通配符删根/家目录、解释器内嵌删除（含 node `fs.rmSync` 等）；命令引用的脚本文件会读其内容过一遍系统路径类规则（`SCRIPT_RULES` 子集，脚本里正常 `os.remove(临时文件)` 不弹窗）
-  - **新回归脚本 `tests/verify_terminal_guard.sh`**（ci 自动纳入）：57 项断言——20 条应拒/14 条应放行命令、脚本内容拒绝与放行、显式开关、rules.py 的 ask/不表态/脚本内容命中
+  - **新回归脚本 `tests/verify_terminal_guard.sh`**（ci 自动纳入）：68 项断言——20 条应拒/14 条应放行命令、10 条抗混淆拒绝、2 条 hardline 无旁路、脚本内容拒绝与放行、rules.py 的 ask/不表态/脚本内容命中
   - 说明：审批钩子是"问一句"的策略层；`terminal_guard` 是执行前硬拒绝，即使无审批通道 / auto-approve / 误点确认也不会执行
 
 ### Fixed

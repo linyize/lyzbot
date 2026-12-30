@@ -65,9 +65,27 @@ ok_py = os.path.join(d, "ok.py")
 with open(ok_py, "w") as f:
     f.write("import os\nos.remove('/tmp/x')\nprint('ok')\n")
 check("guard 放行脚本里删 /tmp", not g.check_command(f"python3 {ok_py}", cwd=d), "")
-# 显式放行开关
+# 抗混淆：ANSI-C 引号 / 去引号 / 反斜杠转义 / 行继续折叠后重扫同样拒
+OBFUSCATED = [
+    "r$'m' -rf /etc",
+    "$'\\x72\\x6d' -rf /etc",
+    "'rm' -rf /etc",
+    '"rm" -rf "/"',
+    "\\rm -rf /etc",
+    "rm -rf /e''tc",
+    "r$'m' -rf /e''tc",
+    "rm -rf /etc\\\n",
+    "command rm -rf /etc",
+    "sudo bash -c 'rm -rf /etc'",
+]
+for c in OBFUSCATED:
+    r = g.check_command(c, cwd=cwd)
+    check(f"guard 抗混淆拒绝: {c!r}", bool(r), str(r))
+
+# hardline 无旁路：环境变量/审批均不能放行根/系统/家目录删除
 os.environ["LYZBOT_UNSAFE_ALLOW_DELETE"] = "1"
-check("LYZBOT_UNSAFE_ALLOW_DELETE=1 可放行", not g.check_command("rm -rf /etc", cwd=cwd), "")
+check("hardline 无 env 旁路（rm -rf /etc 仍拒）", bool(g.check_command("rm -rf /etc", cwd=cwd)), "")
+check("hardline 无 env 旁路（rm -rf ~ 仍拒）", bool(g.check_command("rm -rf ~", cwd=cwd)), "")
 os.environ.pop("LYZBOT_UNSAFE_ALLOW_DELETE", None)
 
 # smart approval 规则

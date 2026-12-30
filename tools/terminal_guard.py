@@ -9,7 +9,9 @@
   - 解释器内嵌删除（python -c / node -e / powershell -Command / bash -c 里的 rmtree/os.remove/Remove-Item/rm -rf…）
     且文本含受保护路径字面量
   - 命令引用的 .py/.ps1/.sh/.bat/.cmd/.js 脚本文件内容存在上述删除目标（防「先写脚本再执行」绕过）
-合法场景（删临时目录/工作区/测试沙盒/Downloads 子目录）不受影响；确有需要设 LYZBOT_UNSAFE_ALLOW_DELETE=1 显式放行。
+合法场景（删临时目录/工作区/测试沙盒/Downloads 子目录）不受影响。
+0.5.16 加强：抗混淆（ANSI-C $'…' 展开 / 去引号 / 去反斜杠 / 行继续折叠后重扫），
+且 hardline 无法绕过（无环境变量旁路，审批通过也不会执行）。
 """
 import ntpath
 import os
@@ -200,12 +202,54 @@ def _danger_in_text(text, cwd, depth=0):
     return None
 
 
+_ANSI_C = re.compile(r"\$'((?:[^\'\\]|\\.)*)'")
+_ESCAPED_WORD = re.compile(r"\\(?=[A-Za-z0-9$`\"'])")
+
+# 硬性底线（hardline）目标：根/系统目录/家目录的删除——任何情况都不执行（无 env 旁路）。
+# 其他受保护路径（/var /opt 等子路径）命中同样硬拒，理由文案区分。
+def _expand_ansi_c(s):
+    def rep(m):
+        try:
+            return bytes(m.group(1), "utf-8").decode("unicode_escape")
+        except Exception:
+            return m.group(0)
+
+    return _ANSI_C.sub(rep, s)
+
+
+def _variants(cmd):
+    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去引号 / 去反斜杠转义，及组合"""
+    ans = _expand_ansi_c(cmd)
+    out = [
+        cmd,
+        ans,
+        cmd.replace("\\\n", "").replace("\\\r\n", ""),
+        cmd.replace("'", "").replace('"', ""),
+        _ESCAPED_WORD.sub("", cmd),
+        ans.replace("'", "").replace('"', ""),
+        _ESCAPED_WORD.sub("", ans),
+    ]
+    seen, res = set(), []
+    for v in out:
+        if v and v not in seen:
+            seen.add(v)
+            res.append(v)
+    return res
+
+
+def _scan(text, cwd):
+    for v in _variants(text):
+        h = _danger_in_text(v, cwd)
+        if h:
+            return h
+    return None
+
+
 def check_command(cmd, cwd=""):
-    """返回拒绝理由（str）或 None。会读命令引用的脚本文件内容再查一层（防「先写脚本再执行」）。"""
-    if os.environ.get("LYZBOT_UNSAFE_ALLOW_DELETE", "").strip() in ("1", "true", "yes"):
-        return None
+    """返回拒绝理由（str）或 None。抗混淆重扫 + 读命令引用的脚本文件内容再查一层（防「先写脚本再执行」）。
+    不可被环境变量/审批旁路（hardline 永不豁免）。"""
     cwd = cwd or os.getcwd()
-    hit = _danger_in_text(cmd, cwd)
+    hit = _scan(cmd, cwd)
     if hit:
         return f"试图删除受保护系统路径（{hit}）"
     for sp in re.findall(r"[^\s'\"`;|&<>()]+\.(?:py|ps1|sh|bat|cmd|js)\b", cmd, flags=re.I):
@@ -215,7 +259,7 @@ def check_command(cmd, cwd=""):
                 if os.path.isfile(cand) and os.path.getsize(cand) <= 1024 * 1024:
                     with open(cand, "r", encoding="utf-8", errors="replace") as f:
                         body = f.read(200000)
-                    h2 = _danger_in_text(body, cwd)
+                    h2 = _scan(body, cwd)
                     if h2:
                         return f"脚本 {os.path.basename(cand)} 内容会删除受保护系统路径（{h2}）"
                     break

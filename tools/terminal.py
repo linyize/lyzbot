@@ -198,7 +198,7 @@ def main():
         if _deny:
             return {"type": "result", "ok": False, "text": (
                 f"⛔ terminal 已拒绝：{_deny}。删除请写明工作区/临时目录下的具体子目录；"
-                "确需删除系统路径时显式设置 LYZBOT_UNSAFE_ALLOW_DELETE=1")}
+                "受保护系统路径不可删（无旁路，审批通过也不会执行）")}
     except ImportError:
         pass
     except Exception:
