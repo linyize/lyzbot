@@ -5,6 +5,14 @@
 ## [Unreleased]
 
 ### Changed
+- **整树检查点（shadow-style）+ 对齐 Hermes 最后 4 项（变量目标硬拒 / -WhatIf 精度 / 复杂度预算 / 超时提案）**：
+  - `tools/shadow_checkpoint.py`：删除类 terminal 命令执行前对 cwd 整树做内容寻址检查点（`<data_dir>/checkpoints/`：objects 去重 + stat 缓存 + 排除目录对齐 Hermes + 20MB/200MB/2万文件上限 + 保留 20 份 + GC）；**动态删除（find -delete / xargs rm / $() 展开 / 脚本内循环）也能回滚**（此前只能 ask，救不回）
+  - `src/checkpoint.rs`：`/rollback list` 同时列 pre-image 快照和整树检查点；`/rollback <ts>` 两者通吃；新 CLI `lyzbot checkpoint list|restore <ts>`
+  - terminal.py：删除类命令加 `[整树检查点 <ts>]` 提示；terminal_undo 的逐路径 pre-image 快照保留（精确+便宜）
+  - guard 第九批：顶层命令 `rm -rf $DIR` / `rm $(cat f)` / ``rm `cat x` `` 等**未解析变量/命令替换目标硬拒**（脚本内容不硬拒，仍由 rules.py ask，不误伤管线脚本）；PowerShell `-WhatIf` 只认裸开关（`-WhatIf:true`/`-WhatIf:$true` 不再豁免，$true 是可写变量）
+  - 解析复杂度预算（对齐 Hermes parser_budget）：`_Budget` 按扫描输入长度记账（`_danger_in_text`/`_split_segments`/`_shell_tokens`/`_cmd_substs` 循环每 256 步），超预算 fail-closed 拒绝；实测 `$(`×20000 从 40s 降到 0.4s 拒绝
+  - 审批超时提案（对齐 Hermes expired_rules）：超时未答按会话记住规则键 30 分钟（≤8 条/会话），下一次同类审批卡片附「上次同类超时未答，选始终允许会记住」提示（超时请求本身不恢复执行）
+  - 测试：verify_terminal_guard.sh +12（变量目标 DENY / WhatIf / 预算 / 脚本动态 rm 放行）；新 tests/verify_checkpoint.sh（17 断言，含 Rust 恢复闭环）；approve 单测 expired_proposal
 - **guard 第八批（控制流/管道/进程替换/解包）+ 多轮 /rollback + 白名单 TTL + rules.py 三副本同步**：
   - `_check_control_flow`：`for VAR in <受保护路径/glob>; do rm …$VAR… done`、`ls/find <受保护> | while read f; do rm … done`、`find/ls <受保护> | xargs rm` 三类循环/管道删除 → 硬拒
   - 进程替换喂解释器：`bash/sh/source <(curl|wget …)` → 硬拒（fetch-exec 的进程替换版）

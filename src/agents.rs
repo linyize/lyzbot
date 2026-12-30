@@ -1509,9 +1509,15 @@ impl<'a> Agent<'a> {
                                     } else {
                                         ""
                                     };
+                                    let cur_rule_key = crate::approve::rule_key(
+                                        &name,
+                                        hook_ask.as_deref().unwrap_or(""),
+                                    );
+                                    let expired_line =
+                                        crate::approve::expired_proposal_note(session, &cur_rule_key);
                                     let prompt = format!(
-                                        "工具 {} 需要你确认后才会执行：\n{}{}{}",
-                                        name, brief, hook_line, replay_line
+                                        "工具 {} 需要你确认后才会执行：\n{}{}{}{}",
+                                        name, brief, hook_line, replay_line, expired_line
                                     );
                                     let decision = match self.approve {
                                         Some(ap) => ap.ask(&prompt).await,
@@ -1524,6 +1530,8 @@ impl<'a> Agent<'a> {
                                             false
                                         }
                                         crate::approve::AskOutcome::Timeout => {
+                                            // 超时未答 → 记下提案：下一次同类审批卡片提示「可始终允许」
+                                            crate::approve::record_expired_proposal(session, &cur_rule_key);
                                             deny_reason = format!(
                                                 "{} 秒内未收到用户确认（超时）",
                                                 crate::approve::approval_timeout_secs()
@@ -1985,11 +1993,17 @@ impl<'a> Agent<'a> {
                     } else {
                         ""
                     };
+                    let cur_rule_key = crate::approve::rule_key(
+                        &tc.name,
+                        hook_ask_reason.as_deref().unwrap_or(""),
+                    );
                     let decision = match self.approve {
                         Some(ap) => {
+                            let expired_line =
+                                crate::approve::expired_proposal_note(session, &cur_rule_key);
                             let prompt = format!(
-                                "工具 {} 需要你确认后才会执行：\n{}{}{}",
-                                tc.name, brief, hook_line, replay_line
+                                "工具 {} 需要你确认后才会执行：\n{}{}{}{}",
+                                tc.name, brief, hook_line, replay_line, expired_line
                             );
                             tracing::info!("等待审批: {}", tc.name);
                             ap.ask(&prompt).await
@@ -2016,7 +2030,11 @@ impl<'a> Agent<'a> {
                             tracing::info!("审批未通过（{}），拒绝执行: {}", other.reason_cn(), tc.name);
                             let tag = match other {
                                 crate::approve::AskOutcome::Denied => "denied",
-                                crate::approve::AskOutcome::Timeout => "timeout",
+                                crate::approve::AskOutcome::Timeout => {
+                                    // 超时未答 → 记下提案：下一次同类审批卡片提示「可始终允许」
+                                    crate::approve::record_expired_proposal(session, &cur_rule_key);
+                                    "timeout"
+                                }
                                 _ => "nochannel",
                             };
                             crate::audit::approval(session, &tc.name, &tc.arguments, tag, &other.reason_cn());

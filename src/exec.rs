@@ -139,9 +139,20 @@ pub fn session_command(
     if lower.starts_with("/rollback ") || lower.starts_with("/恢复文件 ") {
         let arg = t.split_once(' ').map(|(_, a)| a.trim()).unwrap_or("");
         if arg == "list" || arg == "列表" {
-            return Some(format!("📦 文件快照（新 → 旧）:\n{}", crate::snapshot::list_text()));
+            return Some(format!(
+                "📦 文件快照（新 → 旧）:\n{}\n\n🌳 整树检查点（新 → 旧）:\n{}",
+                crate::snapshot::list_text(),
+                crate::checkpoint::list_text()
+            ));
         }
         if !arg.is_empty() {
+            // 先找 pre-image 快照；找不到再看整树检查点
+            if crate::checkpoint::exists(arg) {
+                return Some(match crate::checkpoint::restore_ts(arg) {
+                    Ok(msg) => format!("✅ 已回滚到整树检查点 {arg}:\n{msg}"),
+                    Err(e) => format!("回滚检查点 {arg} 失败: {e}"),
+                });
+            }
             return Some(match crate::snapshot::restore_ts(arg) {
                 Ok(msg) => format!("✅ 已回滚到快照 {arg}:\n{msg}"),
                 Err(e) => format!("回滚 {arg} 失败: {e}"),
@@ -165,7 +176,7 @@ pub fn session_command(
         }),
         "/rollback" | "/恢复文件" => Some(match crate::snapshot::restore_latest() {
             Ok(Some(msg)) => format!("✅ 已回滚最近一次写文件快照:\n{msg}"),
-            Ok(None) => "没有可回滚的文件快照（写文件工具写入前会自动快照）".to_string(),
+            Ok(None) => "没有可回滚的写文件快照（写文件工具写入前会自动快照）；整树检查点见 /rollback list".to_string(),
             Err(e) => format!("回滚失败: {e}"),
         }),
         "/usage" => Some(match store.usage_for_session(session) {

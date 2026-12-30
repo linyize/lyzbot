@@ -214,7 +214,20 @@ def main():
         _snap_n = terminal_undo.snapshot_command(cmd, cwd)
     except Exception:
         _snap_n = 0
-    _snap_note = f"\n[已快照 {_snap_n} 个路径 → /rollback 可恢复]" if _snap_n else ""
+    # 整树检查点（shadow-style）：删除类命令对 cwd 整棵树做内容寻址检查点 → 动态删除也能 /rollback
+    _ck_ts = None
+    try:
+        import shadow_checkpoint
+        if shadow_checkpoint.looks_destructive(cmd):
+            _ck_ts = shadow_checkpoint.snapshot_tree(cwd)
+    except Exception:
+        _ck_ts = None
+    _snap_parts = []
+    if _snap_n:
+        _snap_parts.append(f"已快照 {_snap_n} 个路径")
+    if _ck_ts:
+        _snap_parts.append(f"整树检查点 {_ck_ts}")
+    _snap_note = ("\n[" + " / ".join(_snap_parts) + " → /rollback list 查看，/rollback <ts> 恢复]") if _snap_parts else ""
     snap = {} if WIN else load_snapshot()
     env = dict(os.environ)
     if snap.get("PATH"):

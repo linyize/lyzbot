@@ -137,10 +137,15 @@ DENY = [
     "tar -xf /tmp/a.tar -C /etc",
     "unzip /tmp/a.zip -d /etc",
     "7z x /tmp/a.zip -o/etc",
+    # —— 第九批（对齐 Hermes）：变量目标删除硬拒 / -WhatIf 只认裸开关 ——
+    "rm -rf $DIR", "rm -rf \"$DIR\"", "rm $(cat f)", "rm -rf `cat x`", "truncate -s 0 $F",
+    "Remove-Item -Recurse -WhatIf:$true C:\\\\",
+    "del -WhatIf:true C:\\\\*",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
     "echo rm -rf /etc", "grep -rn 'rm -rf /etc' notes.txt",
+    "echo \"rm -rf $X\"", "echo $(date)", "Remove-Item -Recurse C:\\\\ -WhatIf",
     "python3 -c \"import shutil; shutil.rmtree('/tmp/x')\"",
     "Remove-Item -Recurse -Force 'C:\\sandbox\\work\\deltest'",
     "powershell -NoProfile -Command \"Remove-Item -Recurse -Force 'C:\\Users\\Administrator\\test-sandbox\\v0515-user'\"",
@@ -211,6 +216,20 @@ ok_py = os.path.join(d, "ok.py")
 with open(ok_py, "w") as f:
     f.write("import os\nos.remove('/tmp/x')\nprint('ok')\n")
 check("guard 放行脚本里删 /tmp", not g.check_command(f"python3 {ok_py}", cwd=d), "")
+# 脚本内容里的动态目标删除：guard 不硬拒（rules.py 走 ask），不误伤管线脚本 rm -rf "$OUTDIR"
+# 注意：d 在 TMPDIR（Hermes 的 scratch 在 ~/.hermes 下，属自身存储受保护区）→ 脚本放 /tmp 再测
+import tempfile as _tf2
+d = _tf2.mkdtemp(prefix="lzguard_", dir="/tmp")
+dyn_sh = os.path.join(d, "dyn_rm.sh")
+with open(dyn_sh, "w") as f:
+    f.write("#!/bin/sh\nrm -rf \"$OUTDIR/build\"\n")
+check("guard 放行脚本内容里的 rm -rf \"$OUTDIR\"（由 rules ask 兜底）",
+      not g.check_command(f"sh {dyn_sh}", cwd=d), "")
+# 解析复杂度预算：病态 $( 嵌套 fail-closed 拒绝（1s 内）
+import time as _t
+_t0 = _t.time()
+r = g.check_command("$(" * 20000, cwd=d)
+check("guard 复杂度预算: 病态 $( 嵌套拒绝", bool(r) and "预算" in r and _t.time() - _t0 < 5, f"{r!r} {_t.time()-_t0:.1f}s")
 # 抗混淆：ANSI-C 引号 / 去引号 / 反斜杠转义 / 行继续折叠后重扫同样拒
 OBFUSCATED = [
     "r$'m' -rf /etc",

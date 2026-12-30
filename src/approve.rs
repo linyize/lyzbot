@@ -282,6 +282,68 @@ pub fn denial_addendum(count: u32, threshold: u32) -> String {
     )
 }
 
+// ── 审批超时后的「规则提案」（对齐 Hermes approval/expired_rules.py）────────────────
+// 审批卡超时未答 = 按拒绝处理（原命令不会执行）；但用户可能本来要选「始终允许」。把那次审批的
+// 规则键按会话记住 30 分钟（每条会话最多 8 条）：下一次同类审批卡片会提示「上次同类超时未答，
+// 本次可直接选始终允许」——记住的只是提案，超时的旧请求永远不会被恢复执行。
+const EXPIRED_TTL_SECS: u64 = 30 * 60;
+const EXPIRED_PER_SESSION: usize = 8;
+const EXPIRED_MAX_SESSIONS: usize = 256;
+
+pub struct ExpiredProposal {
+    pub rule_key: String,
+    pub at: std::time::Instant,
+}
+
+static EXPIRED: OnceLock<std::sync::Mutex<HashMap<String, Vec<ExpiredProposal>>>> = OnceLock::new();
+
+fn expired_map() -> &'static std::sync::Mutex<HashMap<String, Vec<ExpiredProposal>>> {
+    EXPIRED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn prune_expired(m: &mut HashMap<String, Vec<ExpiredProposal>>) {
+    let ttl = Duration::from_secs(EXPIRED_TTL_SECS);
+    m.retain(|_, v| {
+        v.retain(|p| p.at.elapsed() < ttl);
+        !v.is_empty()
+    });
+    while m.len() > EXPIRED_MAX_SESSIONS {
+        let Some(k) = m.keys().next().cloned() else { break };
+        m.remove(&k);
+    }
+}
+
+/// 记录一次「审批超时」的提案（同键刷新时间；每条会话最多 8 条，旧的先丢）
+pub fn record_expired_proposal(session: &str, rule_key: &str) {
+    let mut m = expired_map().lock().unwrap_or_else(|e| e.into_inner());
+    prune_expired(&mut m);
+    let v = m.entry(session.to_string()).or_default();
+    if let Some(p) = v.iter_mut().find(|p| p.rule_key == rule_key) {
+        p.at = std::time::Instant::now();
+        return;
+    }
+    if v.len() >= EXPIRED_PER_SESSION {
+        v.remove(0);
+    }
+    v.push(ExpiredProposal { rule_key: rule_key.to_string(), at: std::time::Instant::now() });
+}
+
+/// 当前审批的规则键命中「上次超时未答的同类提案」→ 返回提示行（空串 = 无）
+pub fn expired_proposal_note(session: &str, rule_key: &str) -> String {
+    let mut m = expired_map().lock().unwrap_or_else(|e| e.into_inner());
+    prune_expired(&mut m);
+    let hit = m
+        .get(session)
+        .and_then(|v| v.iter().find(|p| p.rule_key == rule_key).map(|p| p.at.elapsed().as_secs()));
+    match hit {
+        Some(secs) => format!(
+            "\n⏰ 上一次同类审批超时未答（{} 分钟前）；本次若选「始终允许」会记住这个决定，同类请求不再问。",
+            (secs / 60).max(1)
+        ),
+        None => String::new(),
+    }
+}
+
 /// 审批文字提示（通道层发送）：❓ 问题 + 三个编号选项（允许一次/始终允许/拒绝）
 /// prompt 正文由 agents.rs 生成（含命令摘要/告警行）；超时秒数在此统一附上。
 pub fn approval_prompt_text(text: &str) -> String {
@@ -395,6 +457,24 @@ pub fn click_to_answer(c: Click) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_proposal_record_note_and_cap() {
+        let s = format!("testsess_exp_{}", std::process::id());
+        assert!(expired_proposal_note(&s, "terminal|rm -rf").is_empty());
+        record_expired_proposal(&s, "terminal|rm -rf");
+        let n = expired_proposal_note(&s, "terminal|rm -rf");
+        assert!(n.contains("分钟前") && n.contains("始终允许"), "{n}");
+        assert!(expired_proposal_note(&s, "terminal|别的规则").is_empty());
+        // 同键刷新不产生重复条目；每会话最多 8 条，第 9 条挤掉最旧
+        record_expired_proposal(&s, "terminal|rm -rf");
+        for i in 0..9 {
+            record_expired_proposal(&s, &format!("k{i}"));
+        }
+        // 现在保留最后 8 条：k1..k8
+        assert!(expired_proposal_note(&s, "k0").is_empty(), "最旧的一条应被挤掉");
+        assert!(!expired_proposal_note(&s, "k8").is_empty());
+    }
 
     #[tokio::test]
     async fn ask_outcome_no_channel_and_denied() {

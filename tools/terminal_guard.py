@@ -85,13 +85,78 @@ _SUBPROC_OBJ = re.compile(
 )
 
 
-def _cmd_substs(text):
-    """抽出 $( … )（按配对括号）与 ` … ` 的正文（供递归分析）"""
+# ── 解析复杂度预算（对齐 Hermes approval/detection/parser_budget.py）────────────────
+# 病态引号/转义/嵌套结构会让扫描器多次重扫同一文本（超线性）→ 卡死。这里给每次 check_command
+# 设步数预算：各 O(n) 扫描函数按输入长度记账，超预算 → fail-closed 拒绝（无法完成审查就不执行）。
+class _BudgetExceeded(Exception):
+    pass
+
+
+class _Budget:
+    __slots__ = ("left",)
+
+    def __init__(self, limit):
+        self.left = limit
+
+    def spend(self, n):
+        self.left -= n
+        if self.left < 0:
+            raise _BudgetExceeded()
+
+
+_BUDGET = None
+# 严格模式（仅顶层命令行）：删除目标含未解析变量/命令替换 → 硬拒（脚本内容不走这里，仍由
+# hooks/approve/rules.py 走 ask，避免误伤管线脚本里合法的 rm -rf "$OUTDIR"）
+_STRICT_DYN = False
+_DYN_TARGET = re.compile(r"\$[({A-Za-z_@*#?0-9]|`|%[A-Za-z_]\w*%|![A-Za-z_]\w*!")
+# 顶层命令行：删除动词 + 未解析变量/命令替换目标（$()/反引号会被分段器切走，token 检查看不到 → 用正文正则兜）
+_DYN_DEL_RE = re.compile(
+    r"(?i)(?:^|[;&|\n])\s*(?:sudo\s+)?(?:rm|rmdir|unlink|shred|del|erase|rd|remove-item|ri|truncate)\b"
+    r"[^;\n]*?\s(?:\$\(|`|\$[A-Za-z_{(@*#?0-9]|%[A-Za-z_]\w*%|![A-Za-z_]\w*!)"
+)
+
+
+def _mask_prose(text):
+    """把「数据正文」（单引号整段、双引号里不含 $/` 的）遮成空格，供动态目标正则用—
+    避免 echo "rm $X" 这类引号正文误伤，同时保留 rm "$X" 这种真的会展开的目标"""
     out, i, n = [], 0, len(text)
     while i < n:
+        ch = text[i]
+        if ch in "'\"":
+            j = text.find(ch, i + 1)
+            if j == -1:
+                out.append(text[i:])
+                break
+            inner = text[i + 1:j]
+            if ch == "'" or ("$" not in inner and "`" not in inner):
+                out.append(ch + " " * len(inner) + ch)
+            else:
+                out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _charge(n):
+    b = _BUDGET
+    if b is not None:
+        b.spend(n)
+
+
+def _cmd_substs(text):
+    """抽出 $( … )（按配对括号）与 ` … ` 的正文（供递归分析）"""
+    _charge(len(text))
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if i & 255 == 0:
+            _charge(256)
         if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
             depth, j, in_s = 1, i + 2, None
             while j < n and depth:
+                if j & 255 == 0:
+                    _charge(256)
                 ch = text[j]
                 if in_s:
                     if ch == in_s:
@@ -238,6 +303,7 @@ def _base_name(tok):
 def _shell_tokens(seg):
     """真实 shell 分词：引号拼接（"/e''tc" → /etc）、引号内空白保留、反斜杠转义。
     Windows 路径（token 以 `C:` 开头）不把反斜杠当转义。"""
+    _charge(len(seg))
     toks, cur = [], None
     i, n = 0, len(seg)
     while i < n:
@@ -286,6 +352,7 @@ def _shell_tokens(seg):
 
 def _split_segments(text):
     """按 shell 操作符切段（引号内的 ; | & 不算分隔符；`$(` 也算边界）"""
+    _charge(len(text))
     segs, cur = [], []
     q = None
     i, n = 0, len(text)
@@ -352,7 +419,7 @@ def _cmd_index(toks):
     return None
 
 
-def _check_delete_targets(toks, cwd, home):
+def _check_delete_targets(toks, cwd, home, depth=0):
     ci = _cmd_index(toks)
     if ci is None:
         return None
@@ -360,12 +427,16 @@ def _check_delete_targets(toks, cwd, home):
     base = _base_name(verb)
     if base not in _DELETE_VERBS and verb.lower() not in ("remove-item", "ri"):
         return None
-    # PowerShell -WhatIf 预览不实际执行（-WhatIf:$false 是真的会删，不豁免）
-    if any(t.lower() in ("-whatif", "-whatif:true", "-whatif:$true") for t in toks[ci + 1:]):
+    # PowerShell -WhatIf 预览不实际执行——只认**裸 -WhatIf**（对齐 Hermes：`-WhatIf:<值>` 的值
+    # 可能是变量/false（$true 在 PowerShell 里也是可写变量），一律不豁免；且只对本段命令生效）
+    if any(t.lower() == "-whatif" for t in toks[ci + 1:]):
         return None
     for t in toks[ci + 1:]:
         if t.startswith("-") or _CMD_FLAG.match(t) or t in (".", "./"):
             continue
+        if _STRICT_DYN and depth == 0 and base in ("rm", "rmdir", "unlink", "shred", "del", "erase", "rd",
+                                    "remove-item", "ri", "deltree", "srm", "truncate") and _DYN_TARGET.search(t):
+            return f"删除目标含变量/命令替换（不可静态判定，且快照回滚盖不住）：{verb} {t}"
         cand = _norm(_wildcard_base(t), cwd)
         if _is_protected(cand, home):
             return f"{verb} {t} → {cand}"
@@ -665,7 +736,7 @@ def _check_segment(seg, cwd, home, depth=0):
     toks = _shell_tokens(seg)
     if not toks:
         return None
-    hit = _check_delete_targets(toks, cwd, home)
+    hit = _check_delete_targets(toks, cwd, home, depth)
     if hit:
         return hit
     hit = _check_find(toks, cwd, home)
@@ -745,6 +816,7 @@ def _danger_in_text(text, cwd, depth=0):
     """从一段命令/脚本文本里找删除受保护路径；返回命中的描述字符串或 None"""
     if not text:
         return None
+    _charge(len(text))
     home = _home()
     # 0) 直接的删除 API 调用：shutil.rmtree('/etc/x')、os.remove('C:\Windows\x')、[IO.Directory]::Delete(...)
     for m in _API_CALL.finditer(text):
@@ -781,6 +853,11 @@ def _danger_in_text(text, cwd, depth=0):
         h = _check_control_flow(text, cwd, home)
         if h:
             return h
+    # 0f) 顶层命令行：删除目标含未解析变量/命令替换（$()/反引号会被分段器切走 → 正文正则兜底）
+    if depth == 0 and _STRICT_DYN:
+        m = _DYN_DEL_RE.search(_mask_prose(text))
+        if m:
+            return f"删除目标含变量/命令替换（不可静态判定，且快照回滚盖不住）：{m.group(0).strip()[:80]}"
     # 1) 逐段检查直接命令（引号内的 ; | & 不算分隔符；命令位锚定 → echo/git commit 的引号正文不误伤）
     for seg in _split_segments(text):
         seg = seg.strip()
@@ -1079,20 +1156,31 @@ def check_command(cmd, cwd=""):
     cwd = cwd or os.getcwd()
     if len(cmd) > 100_000:
         return "命令过长（>100k 字符），无法完成安全审查（fail-closed 拒绝）"
-    hit = _scan(cmd, cwd)
-    if hit:
-        return f"危险命令被守卫拒绝（{hit}）"
-    for sp in _script_paths(cmd)[:8]:
-        cands = [sp] if re.match(r"(?i)(?:[a-z]:[\\/]|/|~|\\\\|\.)", sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
-        for cand in cands:
-            try:
-                if os.path.isfile(cand) and os.path.getsize(cand) <= 1024 * 1024:
-                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
-                        body = f.read(200000)
-                    h2 = _scan(body, cwd)
-                    if h2:
-                        return f"脚本 {os.path.basename(cand)} 内容会删除受保护系统路径（{h2}）"
-                    break
-            except OSError:
-                continue
-    return None
+    global _BUDGET, _STRICT_DYN
+    _BUDGET = _Budget(1_500_000 + 100 * len(cmd))
+    _STRICT_DYN = True
+    try:
+        hit = _scan(cmd, cwd)
+        if hit:
+            return f"危险命令被守卫拒绝（{hit}）"
+        _STRICT_DYN = False  # 脚本内容不做动态目标硬拒（rules.py 仍会 ask）
+        for sp in _script_paths(cmd)[:8]:
+            cands = [sp] if re.match(r"(?i)(?:[a-z]:[\\/]|/|~|\\\\|\.)", sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
+            for cand in cands:
+                try:
+                    if os.path.isfile(cand) and os.path.getsize(cand) <= 1024 * 1024:
+                        with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                            body = f.read(200000)
+                        _BUDGET.left += 100 * len(body)
+                        h2 = _scan(body, cwd)
+                        if h2:
+                            return f"脚本 {os.path.basename(cand)} 内容会删除受保护系统路径（{h2}）"
+                        break
+                except OSError:
+                    continue
+        return None
+    except _BudgetExceeded:
+        return "命令解析复杂度超出预算（病态嵌套/膨胀，无法完成安全审查）——fail-closed 拒绝"
+    finally:
+        _BUDGET = None
+        _STRICT_DYN = False

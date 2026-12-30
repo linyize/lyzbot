@@ -7,6 +7,7 @@ mod apply_patch;
 mod approve;
 mod audit;
 mod channel;
+mod checkpoint;
 mod compact;
 mod config;
 mod cron;
@@ -214,6 +215,14 @@ enum SnapshotCmd {
     Restore { ts: Option<String> },
 }
 
+#[derive(Subcommand)]
+enum CheckpointCmd {
+    /// 列出整树检查点（新 → 旧）
+    List,
+    /// 恢复指定检查点
+    Restore { ts: String },
+}
+
 #[derive(Parser)]
 #[command(
     name = "lyzbot",
@@ -284,6 +293,11 @@ enum Cmd {
     Snapshot {
         #[command(subcommand)]
         sub: SnapshotCmd,
+    },
+    /// 整树检查点（删除类 terminal 命令前的影子快照）：list 列出；restore <ts> 恢复
+    Checkpoint {
+        #[command(subcommand)]
+        sub: CheckpointCmd,
     },
     /// 查看 token 用量统计（按天+会话）
     Usage,
@@ -697,6 +711,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 None => println!("{text}"),
             }
         }
+        Cmd::Checkpoint { sub } => match sub {
+            CheckpointCmd::List => println!("{}", checkpoint::list_text()),
+            CheckpointCmd::Restore { ts } => println!("{}", checkpoint::restore_ts(&ts)?),
+        },
         Cmd::Snapshot { sub } => match sub {
             SnapshotCmd::List => println!("{}", snapshot::list_text()),
             SnapshotCmd::Restore { ts } => match ts {
