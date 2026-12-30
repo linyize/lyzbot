@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### Fixed
+- **Windows 测试报告（0.5.15）剩余缺陷修复**：
+  - **R1 `search_files` 内置实现支持正则 + `target=files` 修复**：此前内置只做字面量匹配（`^alpha$`、`a.*`、`alpha|foo` 全无匹配），`target=files` 误用 `which("find")` 判定可用性——Windows 自带同名 `find.exe`（文本查找），被当成 POSIX find 调用导致全部"无匹配"。修：引入 `regex-automata`（已在依赖树中，离线可用）做行匹配器（非法正则退回字面量）；`target=files` 恒走纯 Rust 实现；+1 单测（正则锚点/字符类/点星/或/非法退回/关键词/glob）
+  - **R2 cron `--script` 的 `.ps1` 支持**：`.sh` 跳过提示建议改写 `.ps1`，但 `.ps1` 此前按可执行文件直接跑报 `os error 193`。修：`script_prog` 抽出纯函数 `script_prog_on(path, is_windows, py)`，`.ps1` → Windows 用 `powershell -NoProfile -ExecutionPolicy Bypass -File <path>`（非 Windows → 跳过）；Windows `python_prog` 改为 `py -3` 优先（避开 WindowsApps 的 python3.exe 商店占位 stub）；脚本不存在先报「脚本不存在: <路径>」；+1 单测（平台矩阵）
+  - **R3 Dashboard `/api/logs` 在 Windows 读真实日志**：新增 `service::tail_unit_log`（按 unit 找 `<data_dir>/logs/<unit>.log` 及 `.out/.err/.log.1`、文件名含 unit 的最新 .log，读末尾 n 行，最多读 256KB）；Windows 分支返回实际日志尾部 + 标注文件路径；找不到时提示里给出预期路径；+1 单测
+  - **R4 旧式 `skills/<name>/SKILL.md` 查看键与列表名一致**：`skills_list` 显示目录名 `beta` 但 `skill_view beta` 报没有这个技能（只有 `SKILL` 能读）。修：`skills::locate` 在分类目录找不到 `<name>.md` 时检查 `<name>/SKILL.md`；原单测补 locate 断言
+  - **R6 `voice_asr` 缺依赖明确报错**：缺 ffmpeg 此前只报 `[WinError 2] 系统找不到指定的文件`；现在先 `shutil.which("ffmpeg")` 检查并给出安装提示（含本地 ASR 服务地址）；缺 `pilk` 时同样明确提示 `pip install pilk`
+  - **R5 工具描述平台中立**：`terminal.json` 描述补 Windows 差异（PowerShell、不保持 cwd/env、`%TEMP%\lyzbot_bg` 后台日志路径）；`write_text_file.json` 说明 Windows 无 `/tmp`、路径示例给两种平台
+  - **R9 `find_files` 深度**：递归上限 4→8 层并写进描述
+  - **R10 API `cron.last_run` 单位统一 Unix 秒**：`/api/cron` 之前直接暴露库内分钟计数（`29977027` 被按秒解析成 1970 年）；现在 `last_run` 为 Unix 秒（0=从未运行），另附 `last_run_min` 兼容旧消费方；`tools/cluster.py` 的 `fmt_ts_min` 同步改按秒格式化
 - **JSON 工具模板占位符自动展开**：模板 `command` 里的 `{PYTHON}` / `{LYZBOT_TOOLS}` 此前只由安装脚本替换，Linux 手动安装漏掉就报 `os error 2`。现在 `ToolRegistry::discover` 加载时统一展开：`{PYTHON}` → 探测到的 python 解释器（Windows `py -3` 会展开成两个数组元素）、`{LYZBOT_TOOLS}` → 该 JSON 所在目录；模板可原样复制进 tools/ 直接可用。+1 单测（245）
 - **`lyzbot status` 通道显示漏个人微信**：微信 ClawBot 凭据在 `<data_dir>/weixin_session.json` 而非 config.toml，status 此前显示「未配置任何通道」。现在凭据文件存在时显示 `weixin（登录凭据）`
 

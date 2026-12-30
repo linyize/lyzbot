@@ -3655,6 +3655,9 @@ async fn exec_cron_job(
             script_out = "（script 名非法，需为 scripts/ 下相对名，已忽略）".to_string();
         } else {
             let path = config::data_dir().join("scripts").join(name);
+            if !path.is_file() {
+                script_out = format!("（脚本不存在: {}）", path.display());
+            } else {
             match agents::script_prog(&path) {
                 None => {
                     // Windows 上 .sh 不可用：跳过并提示，不再跑一个必然失败的占位命令
@@ -3680,6 +3683,7 @@ async fn exec_cron_job(
                         Err(e) => script_out = format!("（脚本执行失败: {e}）"),
                     }
                 }
+            }
             }
         }
     }

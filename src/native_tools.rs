@@ -50,7 +50,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "find_files".into(),
-            description: "按文件名关键词或扩展名搜索本地文件，返回绝对路径列表（每行带文件大小）。用于需要找某个 txt/md/图片等文件时。".into(),
+            description: "按文件名关键词或扩展名搜索本地文件，返回绝对路径列表（每行带文件大小）。用于需要找某个 txt/md/图片等文件时。最多递归 8 层子目录（更深的文件找不到，需要时对更深目录直接用 search_files target=files 或 terminal）。".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -69,7 +69,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_files".into(),
-            description: "搜索文件内容（正则/字面量，rg -n）或按文件名关键词找文件（target=files）。".into(),
+            description: "搜索文件内容（正则/字面量，rg -n；无 rg 时内置实现同样支持正则，非法正则退回字面量）或按文件名关键词找文件（target=files，支持 glob 参数）。".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -363,7 +363,7 @@ fn find_files(args: &Value) -> Result<String, String> {
                 let fname = e.file_name().to_string_lossy().to_string();
                 let Ok(ft) = e.file_type() else { continue };
                 if ft.is_dir() {
-                    if lvl < 4 && !fname.starts_with('.') && !SKIP.contains(&fname.as_str()) {
+                    if lvl < 8 && !fname.starts_with('.') && !SKIP.contains(&fname.as_str()) {
                         subdirs.push((e.path(), lvl + 1));
                     }
                     continue;
@@ -423,42 +423,20 @@ async fn search_files(args: &Value) -> Result<String, String> {
     let limit = iarg(args, "limit").filter(|n| *n > 0).unwrap_or(50).min(200) as usize;
     let glob = args.get("glob").and_then(|v| v.as_str());
     let rg = which("rg");
-    // 外部工具齐不齐：内容模式看 grep，文件名模式看 find（Windows 标准环境两者都没有）
-    let need_files = target == "files";
-    let have_ext = rg.is_some()
-        || if need_files { which("find").is_some() } else { which("grep").is_some() };
-    if !have_ext {
-        // 纯 Rust 回退（Windows 无 rg/grep/find 时也能用）
+    // target=files 恒走纯 Rust 实现：Windows 自带同名 find.exe（文本查找工具）不是 POSIX find，
+    // 不能靠 which("find") 判断可用性；内容模式 rg 优先，否则纯 Rust（同样支持正则/字面量）
+    if target == "files" || rg.is_none() {
         let lines = native_search(&path, pattern, &target, glob);
         return Ok(format_search_lines(lines, limit));
     }
-    let (prog, pargs): (String, Vec<String>) = if target == "files" {
-        match (&rg, glob) {
-            (Some(rg), None) => (
-                rg.clone(),
-                vec!["--files".into(), "--glob".into(), format!("*{pattern}*"), path.clone()],
-            ),
-            (Some(rg), Some(g)) => (
-                rg.clone(),
-                vec!["--files".into(), "--glob".into(), g.to_string(), path.clone()],
-            ),
-            (None, _) => (
-                "find".to_string(),
-                vec![path.clone(), "-name".into(), format!("*{pattern}*")],
-            ),
-        }
-    } else if let Some(rg) = &rg {
+    let (prog, pargs): (String, Vec<String>) = {
+        let rg = rg.expect("上面已保证 rg 存在");
         let mut a: Vec<String> = vec!["-n".into(), "--no-heading".into(), pattern.to_string(), path.clone()];
         if let Some(g) = glob {
             a.push("--glob".into());
             a.push(g.to_string());
         }
-        (rg.clone(), a)
-    } else {
-        (
-            "grep".to_string(),
-            vec!["-rn".into(), pattern.to_string(), path.clone()],
-        )
+        (rg, a)
     };
     let out = tokio::process::Command::new(&prog)
         .args(&pargs)
@@ -470,17 +448,7 @@ async fn search_files(args: &Value) -> Result<String, String> {
         .await
         .map_err(|e| format!("{prog} 启动失败: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
-    if target == "files" && rg.is_some() && glob.is_none() {
-        let pl = pattern.to_lowercase();
-        lines.retain(|l| {
-            l.rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_lowercase()
-                .contains(&pl)
-        });
-    }
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
         return Ok("（无匹配）".to_string());
     }
@@ -517,11 +485,34 @@ fn glob_match(pat: &str, s: &str) -> bool {
     m(&p, &sc)
 }
 
-/// 纯 Rust 搜索（不依赖 rg/grep/find）：跳过隐藏项与 .git；内容模式按行子串匹配
+/// 行匹配器：pattern 能编译成正则就按正则（与 rg/grep 语义一致），非法正则退回字面量
+enum LineMatcher {
+    Regex(regex_automata::meta::Regex),
+    Literal(String),
+}
+
+impl LineMatcher {
+    fn new(pattern: &str) -> Self {
+        match regex_automata::meta::Regex::new(pattern) {
+            Ok(re) => Self::Regex(re),
+            Err(_) => Self::Literal(pattern.to_string()),
+        }
+    }
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(line.as_bytes()),
+            Self::Literal(s) => line.contains(s),
+        }
+    }
+}
+
+/// 纯 Rust 搜索（不依赖 rg/grep/find）：跳过隐藏项与 .git；内容模式按行匹配（正则优先，非法则字面量）
 fn native_search(root: &str, pattern: &str, target: &str, glob: Option<&str>) -> Vec<String> {
+    let matcher = if target == "files" { None } else { Some(LineMatcher::new(pattern)) };
     fn walk(
         dir: &std::path::Path,
         pattern: &str,
+        matcher: Option<&LineMatcher>,
         target: &str,
         glob: Option<&str>,
         out: &mut Vec<String>,
@@ -547,7 +538,7 @@ fn native_search(root: &str, pattern: &str, target: &str, glob: Option<&str>) ->
                 Err(_) => continue,
             };
             if ft.is_dir() {
-                walk(&p, pattern, target, glob, out, depth + 1);
+                walk(&p, pattern, matcher, target, glob, out, depth + 1);
                 continue;
             }
             if !ft.is_file() {
@@ -570,7 +561,11 @@ fn native_search(root: &str, pattern: &str, target: &str, glob: Option<&str>) ->
                 }
                 if let Ok(txt) = std::fs::read_to_string(&p) {
                     for (i, line) in txt.lines().enumerate() {
-                        if line.contains(pattern) {
+                        let hit = match matcher {
+                            Some(m) => m.is_match(line),
+                            None => line.contains(pattern),
+                        };
+                        if hit {
                             out.push(format!("{ps}:{}:{line}", i + 1));
                             if out.len() > 5000 {
                                 return;
@@ -582,7 +577,7 @@ fn native_search(root: &str, pattern: &str, target: &str, glob: Option<&str>) ->
         }
     }
     let mut out = Vec::new();
-    walk(std::path::Path::new(root), pattern, target, glob, &mut out, 0);
+    walk(std::path::Path::new(root), pattern, matcher.as_ref(), target, glob, &mut out, 0);
     out
 }
 
@@ -1226,6 +1221,30 @@ mod tests {
         assert!(glob_match("s?b/*.txt", "sub/b.txt")); // ? 匹配单字符
         assert!(!glob_match("s??x/*.txt", "sub/b.txt"));
         assert_eq!(format_search_lines(vec![], 10), "（无匹配）");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_search_matches_regex_like_rg() {
+        // 0.5.15 Windows 回归：内置实现此前只做字面量匹配，正则全部无匹配
+        let d = tmpdir("nsre");
+        std::fs::write(d.join("sample.txt"), "alpha\nbeta\nfoo bar\n").unwrap();
+        std::fs::write(d.join("other.txt"), "alphabet\n").unwrap();
+        let dir = d.to_string_lossy().to_string();
+        let hits = |pat: &str| native_search(&dir, pat, "content", Some("*.txt"));
+        assert_eq!(hits("^alpha$").len(), 1, "锚点");
+        assert!(hits("^alpha$")[0].contains("sample.txt:1:alpha"));
+        assert_eq!(hits("al[p]ha").len(), 2, "字符类（alpha 与 alphabet 行）");
+        assert_eq!(hits("a.*").len(), 4, "点星");
+        assert_eq!(hits("alpha|foo").len(), 3, "或");
+        // 非法正则退回字面量
+        assert_eq!(hits("foo (").len(), 0, "非法正则按字面量无匹配");
+        // target=files：关键词 / glob
+        let f = native_search(&dir, "sample", "files", None);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].ends_with("sample.txt"));
+        let g = native_search(&dir, "tx", "files", Some("*.txt"));
+        assert_eq!(g.len(), 2, "{g:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

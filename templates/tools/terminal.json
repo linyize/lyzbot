@@ -1,6 +1,6 @@
 {
   "name": "terminal",
-  "description": "执行一条 shell 命令（POSIX: bash/zsh -lc；Windows: powershell -NoProfile -Command），返回 stdout+stderr 合并输出（默认 30s 超时，上限 600s，输出过长裁剪中段）。POSIX 下会话状态跨调用保持（同 Hermes）：cd 切换的目录与 export 的变量下次调用沿用（显式 cwd 参数可覆盖）。background=true 时后台执行（脱离会话），返回 pid+日志文件路径（POSIX: /tmp/lyzbot_bg/<id>.log），稍后可用 tail/ps 查进度。Windows 下命令请用 PowerShell 语法。",
+  "description": "执行一条 shell 命令（POSIX: bash/zsh -lc；Windows: powershell -NoProfile -Command），返回 stdout+stderr 合并输出（默认 30s 超时，上限 600s，输出过长裁剪中段）。POSIX 下会话状态跨调用保持（同 Hermes）：cd 切换的目录与 export 的变量下次调用沿用（显式 cwd 参数可覆盖）；Windows 不保持（命令内自行 Set-Location / 设环境变量）。background=true 时后台执行（脱离会话），返回 pid+日志文件路径（POSIX: /tmp/lyzbot_bg/<id>.log；Windows: %TEMP%\\lyzbot_bg\\<id>.log），稍后可用 tail/ps 或 Get-Content 查进度。Windows 下命令请用 PowerShell 语法。",
   "input_schema": {
     "type": "object",
     "properties": {

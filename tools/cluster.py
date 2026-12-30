@@ -106,15 +106,15 @@ def truncate(text: str, limit: int = MAX_CHARS) -> str:
     )
 
 
-def fmt_ts_min(m) -> str:
-    """cron last_run 存的是分钟数（unix 秒 / 60）"""
+def fmt_ts_min(sec) -> str:
+    """cron last_run：dashboard API 暴露 Unix 秒（0=从未运行）"""
     try:
-        m = int(m)
+        m = int(sec)
     except (TypeError, ValueError):
         return "—"
     if m <= 0:
         return "—"
-    return fmt_ts(m * 60)
+    return fmt_ts(m)
 
 
 def fmt_ts(ts) -> str:

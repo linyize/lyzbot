@@ -869,7 +869,7 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/memory" => api_memory(ctx, q),
         "/api/subagents" => api_subagents(ctx, q),
         "/api/profiles" => api_profiles(ctx),
-        "/api/logs" => api_logs(q),
+        "/api/logs" => api_logs(ctx, q),
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
         p if p.starts_with("/api/sessions/") && p.ends_with("/messages") => {
@@ -1251,7 +1251,10 @@ fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
                 rows.push(json!({
                     "id": id, "cron": expr,
                     "prompt": prompt.chars().take(200).collect::<String>(),
-                    "target": target, "enabled": enabled != 0, "script": script, "last_run": last_run
+                    "target": target, "enabled": enabled != 0, "script": script,
+                    // last_run 统一暴露 Unix 秒（0=从未运行）；last_run_min 保留库内分钟计数兼容旧消费方
+                    "last_run": if last_run > 0 { last_run * 60 } else { 0 },
+                    "last_run_min": last_run
                 }));
             }
         }
@@ -1314,7 +1317,7 @@ fn api_subagents(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     Resp::json(&json!({"subagents": rows}))
 }
 
-fn api_logs(q: &[(String, String)]) -> Resp {
+fn api_logs(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let unit = query_get(q, "unit").unwrap_or("wecom");
     if !LOG_UNITS.contains(&unit) {
         return Resp::err(400, &format!("unit 只允许 {}", LOG_UNITS.join("/")));
@@ -1322,12 +1325,22 @@ fn api_logs(q: &[(String, String)]) -> Resp {
     let lines: usize = query_get(q, "lines").and_then(|v| v.parse().ok()).unwrap_or(120).clamp(1, 1000);
     #[cfg(windows)]
     {
-        let _ = lines;
+        // Windows 没有 journalctl：读启动器重定向的日志文件（<data_dir>/logs/<unit>.log，见 INSTALL-windows §5）
+        let dir = prof_dir(ctx, &prof_param(ctx, q)).unwrap_or_else(crate::config::data_dir);
+        if let Some((p, t)) = crate::service::tail_unit_log(&dir, unit, lines) {
+            return Resp::text(
+                200,
+                "text/plain; charset=utf-8",
+                format!("（日志文件: {}）\n{t}", p.display()),
+            );
+        }
         return Resp::text(
             200,
             "text/plain; charset=utf-8",
-            "（Windows 没有 journalctl：日志请查看运行 lyzbot 的终端窗口/服务输出；用 channel 日志请在终端里看 stderr）"
-                .to_string(),
+            format!(
+                "（未找到 Windows 日志文件 {}：Windows 没有 journalctl，日志来自启动器重定向（INSTALL-windows.md §5 的 launch-*.ps1 把 `lyzbot {unit}` 输出写入 logs/{unit}.log）；若你是手工在终端里跑的，日志在终端窗口里）",
+                dir.join("logs").join(format!("{unit}.log")).display()
+            ),
         );
     }
     #[cfg(not(windows))]

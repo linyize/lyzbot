@@ -1,12 +1,12 @@
 {
   "name": "write_text_file",
-  "description": "创建一个文本文件并写入内容（仅允许临时目录或主目录下）。生成文件后可用 send_media 发送。",
+  "description": "创建一个文本文件并写入内容（仅允许临时目录或主目录下；Windows 为 %TEMP% 或用户目录，无 /tmp）。生成文件后可用 send_media 发送。",
   "input_schema": {
     "type": "object",
     "properties": {
       "path": {
         "type": "string",
-        "description": "绝对路径，如 /tmp/test.md"
+        "description": "绝对路径，如 POSIX: /tmp/test.md；Windows: C:\\Users\\<你>\\test.md"
       },
       "content": {
         "type": "string",

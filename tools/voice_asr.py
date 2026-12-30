@@ -8,6 +8,7 @@
 import base64  # noqa: F401
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,11 @@ def _transcribe_wav(wav_bytes: bytes) -> str:
 def transcribe(path: str) -> str:
     if not os.path.isfile(path):
         raise RuntimeError(f"文件不存在: {path}")
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError(
+            "voice_asr 需要 ffmpeg 但未找到：请先安装 ffmpeg 并确保在 PATH 中"
+            "（Windows 可用 winget install Gyan.FFmpeg；另转写还需本地 ASR 服务 127.0.0.1:8090）"
+        )
     with open(path, "rb") as f:
         head = f.read(16)
     tmpdir = tempfile.mkdtemp(prefix="lyz_asr_")
@@ -64,7 +70,10 @@ def transcribe(path: str) -> str:
         if b"#!SILK_V3" in head or b"#!SILK" in head:
             # QQ 语音是 SILK V3（可能带 1 字节 0x02 前缀）→ pilk 解出 24k PCM → ffmpeg 16k wav
             pcm = os.path.join(tmpdir, "a.pcm")
-            import pilk
+            try:
+                import pilk
+            except ImportError as e:
+                raise RuntimeError(f"QQ/微信 SILK 语音需要 Python 包 pilk 但未安装：pip install pilk（{e}）")
             pilk.decode(path, pcm, pcm_rate=24000)
             subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",

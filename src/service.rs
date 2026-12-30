@@ -526,6 +526,59 @@ fn status_linux(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// 按 unit 名找日志文件并取最后 n 行（Windows 无 journalctl，日志由启动器重定向到
+/// `<data_dir>/logs/<unit>.log`，也可能 `.out.log` / `.err.log` / 轮转的 `.log.1`）。
+/// 返回 (文件路径, 末尾文本)；找不到文件返回 None。
+pub fn tail_unit_log(data_dir: &std::path::Path, unit: &str, lines: usize) -> Option<(PathBuf, String)> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let ldir = data_dir.join("logs");
+    for n in [format!("{unit}.log"), format!("{unit}.out.log"), format!("{unit}.err.log"), format!("{unit}.log.1"), format!("{unit}.out.log.1"), format!("{unit}.err.log.1")] {
+        cands.push(ldir.join(n));
+    }
+    cands.push(data_dir.join(format!("{unit}.log")));
+    // 兜底：logs/ 下任意文件名含 unit 且 .log 结尾的（取最新修改的）
+    if let Ok(rd) = std::fs::read_dir(&ldir) {
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.to_lowercase().contains(&unit.to_lowercase()) && name.to_lowercase().ends_with(".log") {
+                let mt = e.metadata().and_then(|m| m.modified()).ok();
+                if let Some(mt) = mt {
+                    if best.as_ref().map(|(t, _)| mt > *t).unwrap_or(true) {
+                        best = Some((mt, e.path()));
+                    }
+                }
+            }
+        }
+        if let Some((_, p)) = best {
+            cands.push(p);
+        }
+    }
+    let f = cands.into_iter().find(|p| p.is_file())?;
+    let txt = read_tail(&f, lines)?;
+    Some((f, txt))
+}
+
+fn read_tail(p: &std::path::Path, lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
+    // 只读文件尾（最多 256KB），避免大日志整读
+    const CAP: u64 = 256 * 1024;
+    let start = len.saturating_sub(CAP);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let s = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = s.lines().collect();
+    let skip = all.len().saturating_sub(lines);
+    let mut out = all[skip..].join("\n");
+    if start > 0 {
+        out = format!("…[日志过长，仅显示末尾 {lines} 行]\n{out}");
+    }
+    Some(out)
+}
+
 pub fn logs(name: &str, lines: usize) -> Result<()> {
     if is_linux() {
         let unit = unit_for(name);
@@ -677,5 +730,22 @@ mod tests {
         uniq.sort();
         uniq.dedup();
         assert_eq!(segs.len(), uniq.len());
+    }
+    #[test]
+    fn tail_unit_log_reads_windows_style_log_file() {
+        let d = std::env::temp_dir().join(format!("lyzbot_tailtest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("logs")).unwrap();
+        // 无日志 → None
+        assert!(tail_unit_log(&d, "wecom", 10).is_none());
+        // logs/wecom.log 存在 → 取最后 n 行
+        let lines: Vec<String> = (1..=200).map(|i| format!("line {i}")).collect();
+        std::fs::write(d.join("logs").join("wecom.log"), lines.join("\n")).unwrap();
+        let (p, t) = tail_unit_log(&d, "wecom", 5).unwrap();
+        assert!(p.ends_with("wecom.log"), "{}", p.display());
+        assert_eq!(t, "line 196\nline 197\nline 198\nline 199\nline 200");
+        // 兜底：文件名含 unit 的其他 .log
+        std::fs::write(d.join("logs").join("wecom-extra.log"), "hello-extra\n").unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

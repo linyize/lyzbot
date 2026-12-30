@@ -99,6 +99,11 @@ pub fn locate(dir: &Path, name: &str) -> Option<(PathBuf, String)> {
         if f.is_file() {
             return Some((f, c));
         }
+        // 旧式嵌套布局 skills/<name>/SKILL.md：索引里显示的名字是目录名，按目录名应能取到
+        let sk = p.join("SKILL.md");
+        if sk.is_file() && c == name {
+            return Some((sk, c));
+        }
     }
     None
 }
@@ -1437,6 +1442,10 @@ mod tests {
         let b = idx.iter().find(|s| s.name == "beta").expect("应命名为 beta");
         assert_eq!(b.category, "beta");
         assert_eq!(b.description, "nested beta skill");
+        // 列表名与查看键一致：locate("beta") 应能定位到 skills/beta/SKILL.md
+        let (f, cat) = locate(&dir, "beta").expect("locate 应能找到旧式嵌套技能");
+        assert!(f.ends_with("beta/SKILL.md") || f.ends_with("beta\\SKILL.md"), "{}", f.display());
+        assert_eq!(cat, "beta");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

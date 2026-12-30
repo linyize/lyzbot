@@ -4302,9 +4302,16 @@ pub fn python_prog() -> (String, Vec<String>) {
             return (p, vec![]);
         }
     }
-    let mut cands: Vec<(&str, Vec<String>)> = vec![("python3", vec![]), ("python", vec![])];
+    // Windows：py -3（官方 py launcher）优先——WindowsApps 里的 python3.exe/python.exe
+    // 常是应用商店占位 stub，命中后会打印「Python was not found」而不是报错
     #[cfg(windows)]
-    cands.push(("py", vec!["-3".to_string()]));
+    let cands: Vec<(&str, Vec<String>)> = vec![
+        ("py", vec!["-3".to_string()]),
+        ("python", vec![]),
+        ("python3", vec![]),
+    ];
+    #[cfg(not(windows))]
+    let cands: Vec<(&str, Vec<String>)> = vec![("python3", vec![]), ("python", vec![])];
     for (prog, prefix) in cands {
         if crate::native_tools::which(prog).is_some() {
             return (prog.to_string(), prefix);
@@ -4320,29 +4327,52 @@ pub fn python_prog() -> (String, Vec<String>) {
     }
 }
 
-/// 脚本解释器选择：.py → python3（Windows: python/py -3）；.sh → bash（Windows 不支持 → None）；
+/// 脚本解释器选择（纯逻辑，便于测试）：.py → python（Windows 探测到 py -3 时用 launcher）；
+/// .sh → bash（Windows 不支持 → None，改写 .py 或 .ps1）；
+/// .ps1 → Windows 用 powershell -NoProfile -ExecutionPolicy Bypass -File（非 Windows → None）；
 /// 其他扩展名当可执行文件直接跑。供 hooks / cron 脚本 / 压缩插件统一使用。
-pub fn script_prog(path: &std::path::Path) -> Option<(String, Vec<String>)> {
+pub fn script_prog_on(
+    path: &std::path::Path,
+    windows: bool,
+    py: &(String, Vec<String>),
+) -> Option<(String, Vec<String>)> {
     let p = path.to_string_lossy().to_string();
     match path.extension().and_then(|s| s.to_str()) {
         Some("py") => {
-            let (interp, mut args) = python_prog();
+            let (interp, mut args) = py.clone();
             args.push(p);
             Some((interp, args))
         }
         Some("sh") => {
-            #[cfg(windows)]
-            {
-                let _ = p;
+            if windows {
                 None
-            }
-            #[cfg(not(windows))]
-            {
+            } else {
                 Some(("bash".to_string(), vec![p]))
+            }
+        }
+        Some("ps1") => {
+            if windows {
+                Some((
+                    "powershell".to_string(),
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
+                        "-File".to_string(),
+                        p,
+                    ],
+                ))
+            } else {
+                None
             }
         }
         _ => Some((p, vec![])),
     }
+}
+
+/// 脚本解释器选择：按本机平台与探测到的 python 走 script_prog_on
+pub fn script_prog(path: &std::path::Path) -> Option<(String, Vec<String>)> {
+    script_prog_on(path, cfg!(windows), &python_prog())
 }
 
 /// 跨平台限时运行子进程（替代 Linux 的 `timeout` 命令）：超时 kill；成功返回 trim 后 stdout
@@ -6170,4 +6200,27 @@ elif "ALLOWME" in cmd:
         assert!(out.contains("有记录的会话 2 个") && out.contains("qq:c2c:u1") && out.contains("local"), "{out}");
         let _ = std::fs::remove_file(&p);
     }
+    #[test]
+    fn script_prog_platform_matrix() {
+        use std::path::Path;
+        let py = ("py".to_string(), vec!["-3".to_string()]);
+        // .py：解释器 + 前缀参数 + 路径
+        let g = script_prog_on(Path::new("C:/x/daily.py"), true, &py).unwrap();
+        assert_eq!(g.0, "py");
+        assert_eq!(g.1, vec!["-3", "C:/x/daily.py"]);
+        let l = script_prog_on(Path::new("/x/daily.py"), false, &("python3".into(), vec![])).unwrap();
+        assert_eq!(l, ("python3".to_string(), vec!["/x/daily.py".to_string()]));
+        // .sh：Windows 不支持 → None；Linux → bash
+        assert!(script_prog_on(Path::new("C:/x/a.sh"), true, &py).is_none());
+        assert_eq!(script_prog_on(Path::new("/x/a.sh"), false, &py).unwrap().0, "bash");
+        // .ps1：Windows → powershell -NoProfile -ExecutionPolicy Bypass -File；非 Windows → None
+        let ps = script_prog_on(Path::new("C:/x/a.ps1"), true, &py).unwrap();
+        assert_eq!(ps.0, "powershell");
+        assert_eq!(ps.1, vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/x/a.ps1"]);
+        assert!(script_prog_on(Path::new("/x/a.ps1"), false, &py).is_none());
+        // 其他扩展名当可执行文件直接跑
+        let e = script_prog_on(Path::new("/x/run.sh.ex"), false, &py).unwrap();
+        assert_eq!(e, ("/x/run.sh.ex".to_string(), vec![]));
+    }
 }
+

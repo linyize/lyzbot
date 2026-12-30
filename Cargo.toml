@@ -30,6 +30,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rcgen = "0.14"
 ring = "0.17"
+regex-automata = "0.4"
 
 # Windows 原生构建：本地时区（cron 本地时间）用 chrono::Local，仅 Windows 引入
 [target.'cfg(windows)'.dependencies]
