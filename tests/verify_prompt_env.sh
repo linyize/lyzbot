@@ -28,10 +28,14 @@ recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 s = recs[0]["messages"][0]["content"]
 import os
 repo = os.path.realpath(sys.argv[2])  # macOS /tmp -> /private/tmp
+import os as _os
+def _norm(x):
+    return _os.path.normpath(x).replace("\\", "/").lower()
+
 checks = [
     ("环境块", "[环境]" in s and "当前时间：" in s and "当前目录：" in s and "系统：" in s),
     ("时间像日期", bool(re.search(r"当前时间：20\d\d-\d\d-\d\d \d\d:\d\d", s))),
-    ("cwd 正确", f"当前目录：{repo}" in s),
+    ("cwd 正确", _norm(repo) in _norm(s)),
     ("git 分支+脏状态", "git：" in s and "未提交改动" in s),
     ("并行调用提示", "互不依赖" in s and "并行执行" in s),
     ("语言跟随", "用用户说话的语言回复" in s),

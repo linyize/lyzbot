@@ -905,7 +905,7 @@ impl WeixinClient {
         if data.is_empty() {
             bail!("附件为空: {path}");
         }
-        let name = path.rsplit('/').next().unwrap_or("file").to_string();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
         let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         let (media_type, kind) = match ext.as_str() {
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => (1u32, "image"),

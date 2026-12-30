@@ -336,7 +336,7 @@ impl WecomClient {
         if total_chunks > 100 {
             return Err(anyhow!("企微分片上限 100，需 {total_chunks} 片"));
         }
-        let filename = path.rsplit('/').next().unwrap_or("file").to_string();
+        let filename = path.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
         let init = self
             .call(
                 "aibot_upload_media_init",

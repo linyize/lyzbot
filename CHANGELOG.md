@@ -11,6 +11,12 @@
   - 测试跨平台：`bg_manage_list_and_kill` 不再依赖 `setsid`；新增 `tests/_compat.sh`（`timeout`→`gtimeout`/perl alarm、`prepend_line` 替代 GNU `sed -i '1i'`、`mins_ago_hm` 替代 GNU `date -d`），`verify_batch16/17/18/19/6/sandbox_execpolicy/im_behaviors/update/prompt_env/compact_plugin` 接入；`wc -l` 输出 trim（macOS 带前导空格）；`verify_update.sh` 的 `zip` 显式 `.zip`；`verify_prompt_env.sh` 按 `realpath` 比较 cwd（`/tmp`→`/private/tmp`）；`$VAR` 后紧跟全角标点处补花括号
   - Python 工具尊重 `LYZBOT_PROFILE` / `LYZBOT_HOME`：新增 `tools/_paths.py`（`data_dir()`/`config_path()`，与 Rust 侧一致），接入 `vision_analyze` / `web_fetch` / `execute_code` / `tts` / `browser`
   - `web_fetch` 渲染降级解释器探测：`.venv-browser`（bin/python 或 Windows Scripts/python.exe）→ 当前 `sys.executable`；`INSTALL-macos.md` 同步为 `.venv-browser` 推荐做法
+- **Windows 环境测试报告修复**（0.5.13 工作区在 Windows 11 实测）：
+  - 微信/企微/QQ 文件消息附件名：`path.rsplit('/')` 在 Windows 路径上取不到文件名（对端收到整条 `C:\...` 路径）→ 改 `rsplit(['/', '\\'])`（三通道同修）
+  - `search_files` 在 Windows 不可用：`which()` 在 Windows 按 `PATHEXT` 补 `.exe` 等后缀（找不到 `rg.exe`）；且新增纯 Rust 回退（目录遍历 + 行子串 / 文件名 / 简易 glob），`rg`/`grep`/`find` 都没有时也能用（+1 单测）
+  - Python 解释器统一解析 `python_prog()`：`LYZBOT_PYTHON` → `python3` → `python` → Windows `py -3`，`script_prog`（hooks / 审批 / 压缩插件 / cron 脚本共用）改为复用它，不再在 Windows 上硬编码 `python`
+  - 子代理 `verify` 命令：Windows 改用 `powershell -NoProfile -Command`（原先硬编码 `sh -c`，无 Git Bash 时直接失败）
+  - 测试脚本：`verify_update.sh` 支持 Windows 资产名（`lyzbot-windows-<arch>-9.9.9.zip` + `lyzbot.exe`）；`verify_prompt_env.sh` 的 cwd 断言按路径分隔符归一后比较
 
 ## [0.5.14] - 2026-12-30
 

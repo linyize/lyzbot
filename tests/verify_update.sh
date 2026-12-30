@@ -16,23 +16,25 @@ ck(){ if eval "$2"; then echo "✅ $1"; pass=$((pass+1)); else echo "❌ $1"; fa
 $B init >/dev/null 2>&1
 
 # 按平台+架构造「新版 9.9.9」假二进制 + 对应资产
-if [ "$(uname -s)" = Darwin ]; then
-  ASSET="lyzbot-macos-universal-9.9.9.zip"; DIRN="lyzbot-macos-universal"
-else
-  case "$(uname -m)" in
-    aarch64|arm64) ARCH=arm64 ;;
-    *) ARCH=x64 ;;
-  esac
-  ASSET="lyzbot-linux-$ARCH-9.9.9.tar.gz"; DIRN="lyzbot-linux-$ARCH"
-fi
+BINNAME="lyzbot"
+case "$(uname -s)" in
+  Darwin)
+    ASSET="lyzbot-macos-universal-9.9.9.zip"; DIRN="lyzbot-macos-universal" ;;
+  MINGW*|MSYS*|CYGWIN*)
+    case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
+    ASSET="lyzbot-windows-$ARCH-9.9.9.zip"; DIRN="lyzbot-windows-$ARCH"; BINNAME="lyzbot.exe" ;;
+  *)
+    case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
+    ASSET="lyzbot-linux-$ARCH-9.9.9.tar.gz"; DIRN="lyzbot-linux-$ARCH" ;;
+esac
 mkdir -p "$T/new/$DIRN"
-cat > "$T/new/$DIRN/lyzbot" <<'EOF'
+cat > "$T/new/$DIRN/$BINNAME" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--version" ]; then echo "lyzbot 9.9.9 (git deadbeef)"; else echo fake; fi
 EOF
-chmod +x "$T/new/$DIRN/lyzbot"
+chmod +x "$T/new/$DIRN/$BINNAME"
 ASSETFILE="$T/asset"
-if [ "$(uname -s)" = Darwin ]; then
+if [ "$(uname -s)" = Darwin ] || [ "$BINNAME" = "lyzbot.exe" ]; then
   # macOS 的 Info-ZIP 会给无扩展名输出自动追加 .zip，所以显式带后缀
   ASSETFILE="$T/asset.zip"
   (cd "$T/new" && zip -qr "$ASSETFILE" "$DIRN")

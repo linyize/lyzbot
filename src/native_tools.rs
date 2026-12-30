@@ -238,17 +238,32 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// PATH 里找可执行文件（对应 Python shutil.which）
+/// PATH 里找可执行文件（对应 Python shutil.which）。Windows 下按 PATHEXT 补 .exe 等后缀
 pub fn which(prog: &str) -> Option<String> {
     if prog.contains('/') || prog.contains('\\') {
         let p = Path::new(prog);
         return if is_executable(p) { Some(prog.to_string()) } else { None };
     }
     let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let pe = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let mut v = vec![String::new()];
+        v.extend(
+            pe.split(';')
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty()),
+        );
+        v
+    };
+    #[cfg(not(windows))]
+    let exts: Vec<String> = vec![String::new()];
     for d in std::env::split_paths(&path) {
-        let c = d.join(prog);
-        if is_executable(&c) {
-            return Some(c.to_string_lossy().to_string());
+        for ext in &exts {
+            let c = d.join(format!("{prog}{ext}"));
+            if is_executable(&c) {
+                return Some(c.to_string_lossy().to_string());
+            }
         }
     }
     None
@@ -408,6 +423,15 @@ async fn search_files(args: &Value) -> Result<String, String> {
     let limit = iarg(args, "limit").filter(|n| *n > 0).unwrap_or(50).min(200) as usize;
     let glob = args.get("glob").and_then(|v| v.as_str());
     let rg = which("rg");
+    // 外部工具齐不齐：内容模式看 grep，文件名模式看 find（Windows 标准环境两者都没有）
+    let need_files = target == "files";
+    let have_ext = rg.is_some()
+        || if need_files { which("find").is_some() } else { which("grep").is_some() };
+    if !have_ext {
+        // 纯 Rust 回退（Windows 无 rg/grep/find 时也能用）
+        let lines = native_search(&path, pattern, &target, glob);
+        return Ok(format_search_lines(lines, limit));
+    }
     let (prog, pargs): (String, Vec<String>) = if target == "files" {
         match (&rg, glob) {
             (Some(rg), None) => (
@@ -460,12 +484,106 @@ async fn search_files(args: &Value) -> Result<String, String> {
     if lines.is_empty() {
         return Ok("（无匹配）".to_string());
     }
+    Ok(format_search_lines(
+        lines.iter().map(|s| s.to_string()).collect(),
+        limit,
+    ))
+}
+
+fn format_search_lines(lines: Vec<String>, limit: usize) -> String {
+    if lines.is_empty() {
+        return "（无匹配）".to_string();
+    }
     let extra = if lines.len() > limit {
         format!("\n…[共 {} 条，仅显示前 {limit}]", lines.len())
     } else {
         String::new()
     };
-    Ok(format!("{}{extra}", lines[..limit.min(lines.len())].join("\n")))
+    format!("{}{extra}", lines[..limit.min(lines.len())].join("\n"))
+}
+
+/// 简易通配符匹配（* / ?），大小写敏感
+fn glob_match(pat: &str, s: &str) -> bool {
+    fn m(p: &[char], s: &[char]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some('*') => (0..=s.len()).any(|i| m(&p[1..], &s[i..])),
+            Some('?') => !s.is_empty() && m(&p[1..], &s[1..]),
+            Some(c) => !s.is_empty() && s[0] == *c && m(&p[1..], &s[1..]),
+        }
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let sc: Vec<char> = s.chars().collect();
+    m(&p, &sc)
+}
+
+/// 纯 Rust 搜索（不依赖 rg/grep/find）：跳过隐藏项与 .git；内容模式按行子串匹配
+fn native_search(root: &str, pattern: &str, target: &str, glob: Option<&str>) -> Vec<String> {
+    fn walk(
+        dir: &std::path::Path,
+        pattern: &str,
+        target: &str,
+        glob: Option<&str>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > 40 || out.len() > 5000 {
+            return;
+        }
+        let rd = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            let ft = match e.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                walk(&p, pattern, target, glob, out, depth + 1);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ps = p.to_string_lossy().to_string();
+            if target == "files" {
+                let hit = match glob {
+                    Some(g) => glob_match(g, &name),
+                    None => name.to_lowercase().contains(&pattern.to_lowercase()),
+                };
+                if hit {
+                    out.push(ps);
+                }
+            } else {
+                if let Some(g) = glob {
+                    if !glob_match(g, &name) {
+                        continue;
+                    }
+                }
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    for (i, line) in txt.lines().enumerate() {
+                        if line.contains(pattern) {
+                            out.push(format!("{ps}:{}:{line}", i + 1));
+                            if out.len() > 5000 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(std::path::Path::new(root), pattern, target, glob, &mut out, 0);
+    out
 }
 
 // ───────────────────────── web_search ─────────────────────────
@@ -1083,6 +1201,31 @@ mod tests {
         assert_eq!(out, "（无匹配）");
         let e = search_files(&json!({"pattern": ""})).await.unwrap_err();
         assert!(e.contains("pattern 不能为空"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_search_and_glob_fallback() {
+        // Windows 无 rg/grep/find 时的纯 Rust 回退：内容/文件名/glob 三种模式
+        let d = tmpdir("ns");
+        std::fs::write(d.join("a.py"), "x = needle_q\n").unwrap();
+        std::fs::create_dir_all(d.join("sub dir")).unwrap();
+        std::fs::write(d.join("sub dir").join("b.txt"), "needle_q here\n").unwrap();
+        std::fs::write(d.join(".hidden.py"), "needle_q\n").unwrap(); // 隐藏项跳过
+        let dir = d.to_string_lossy().to_string();
+        let c = native_search(&dir, "needle_q", "content", Some("*.py"));
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].ends_with("a.py:1:x = needle_q"), "{c:?}");
+        let f = native_search(&dir, "b.txt", "files", None);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].ends_with("b.txt"), "{f:?}");
+        let g = native_search(&dir, "x", "files", Some("*.txt"));
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].ends_with("b.txt"), "{g:?}");
+        assert!(glob_match("*.py", "a.py") && !glob_match("*.py", "a.txt"));
+        assert!(glob_match("s?b/*.txt", "sub/b.txt")); // ? 匹配单字符
+        assert!(!glob_match("s??x/*.txt", "sub/b.txt"));
+        assert_eq!(format_search_lines(vec![], 10), "（无匹配）");
         let _ = std::fs::remove_dir_all(&d);
     }
 

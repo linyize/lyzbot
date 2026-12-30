@@ -84,11 +84,22 @@ async fn apply_verify(mut text: String, verify: Option<&str>) -> String {
 }
 
 async fn run_verify_cmd(cmd: &str) -> (Option<i32>, String) {
-    let fut = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(std::process::Stdio::null())
-        .output();
+    // Windows 没有 sh：走 powershell（-NoProfile -Command）；POSIX 走 sh -c
+    let fut = {
+        #[cfg(windows)]
+        let mut c = {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args(["-NoProfile", "-Command", cmd]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut c = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(cmd);
+            c
+        };
+        c.stdin(std::process::Stdio::null()).output()
+    };
     match tokio::time::timeout(std::time::Duration::from_secs(60), fut).await {
         Ok(Ok(o)) => {
             let mut s = String::from_utf8_lossy(&o.stdout).to_string();
@@ -4282,17 +4293,42 @@ fn run_hooks_in(dir: &std::path::Path) -> Vec<(String, String)> {
     run_hooks_in_ctx(dir, None, &[])
 }
 
-/// 脚本解释器选择：.py → python3（Windows: python）；.sh → bash（Windows 不支持 → None）；
+/// Python 解释器探测（hooks / 审批 / 压缩插件 / cron 脚本共用）：
+/// 优先环境变量 LYZBOT_PYTHON；否则依次找 python3、python、Windows 的 py -3（返回 (prog, 前置参数)）
+pub fn python_prog() -> (String, Vec<String>) {
+    if let Ok(p) = std::env::var("LYZBOT_PYTHON") {
+        let p = p.trim().to_string();
+        if !p.is_empty() {
+            return (p, vec![]);
+        }
+    }
+    let mut cands: Vec<(&str, Vec<String>)> = vec![("python3", vec![]), ("python", vec![])];
+    #[cfg(windows)]
+    cands.push(("py", vec!["-3".to_string()]));
+    for (prog, prefix) in cands {
+        if crate::native_tools::which(prog).is_some() {
+            return (prog.to_string(), prefix);
+        }
+    }
+    #[cfg(windows)]
+    {
+        ("python".to_string(), vec![])
+    }
+    #[cfg(not(windows))]
+    {
+        ("python3".to_string(), vec![])
+    }
+}
+
+/// 脚本解释器选择：.py → python3（Windows: python/py -3）；.sh → bash（Windows 不支持 → None）；
 /// 其他扩展名当可执行文件直接跑。供 hooks / cron 脚本 / 压缩插件统一使用。
 pub fn script_prog(path: &std::path::Path) -> Option<(String, Vec<String>)> {
     let p = path.to_string_lossy().to_string();
     match path.extension().and_then(|s| s.to_str()) {
         Some("py") => {
-            #[cfg(windows)]
-            let interp = "python";
-            #[cfg(not(windows))]
-            let interp = "python3";
-            Some((interp.to_string(), vec![p]))
+            let (interp, mut args) = python_prog();
+            args.push(p);
+            Some((interp, args))
         }
         Some("sh") => {
             #[cfg(windows)]

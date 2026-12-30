@@ -332,7 +332,7 @@ impl QqClient {
             Target::Group(gid) => format!("{}/v2/groups/{gid}", self.cfg.api_base()),
         };
         // 二进制直传必须带 file_name，否则 QQ 端显示的文件名是随机/未命名
-        let file_name = path.rsplit('/').next().unwrap_or("file").to_string();
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
         let file_info = if data.len() > self.cfg.chunked_upload_threshold_bytes() {
             self.chunked_upload(&base, path, file_type, &file_name).await?
         } else {
