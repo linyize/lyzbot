@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### Changed
+- **guard 第七批：关闭实测漏点（路径归一 / 参数展开 / 命令替换 / parallel / find -exec 包 shell / subprocess argv）**：
+  - `_norm`：posix `normpath` 保留的 `//etc` 折叠成 `/etc`（`//` 前导斜杠）
+  - `${VAR:-/etc}` / `${VAR-/etc}` 默认值展开变体（`_expand_param_defaults`，进 `_variants`）
+  - `$( … )` / `` `…` `` 命令替换正文递归 `_danger_in_text`（`echo $(rm -rf /etc)` 现在拒）；只读的 `echo $(date)` 不误伤
+  - `subprocess.run([...])` / `os.system('...')` / `os.exec*` 子进程 API：argv/命令串拼回命令行递归分析（`['rm','-rf','/etc']` 拒）
+  - `parallel` 加入 `_WRAPPERS`（带值选项表），`parallel rm -rf /etc` 拒
+  - `_check_find`：`-exec sh -c 'rm -rf "$1"'` 这类包一层 shell 的删除（受保护根仍拒）
+  - rules.py `_P_FIND_ANY` 同步放宽：`-exec` 行内任何位置出现 rm/rmdir/unlink/shred/rmtree → ask（任意路径）
+  - verify_terminal_guard.sh：DENY +10 / ALLOW +5 / rules ASK +1
 - **审批/防护对齐 Hermes 最后一批（floors / denial breaker / threat_patterns / 动态目标 / 配置篡改）**：
   - **floors**：config `approve_deny = ["curl * | sh*", …]`（命令文本按 `*`/`?` 通配匹配）在审批链最前一律拒，沙箱档、工具白名单、规则白名单都放不过去（`smart_approve` 开头，理由带 `floors：`）
   - **denial breaker**：同一会话连续 N 次「smart 智能复核 DENY」→ 拒绝消息追加 ⛔ 熔断提示（别再换写法重试）；阈值 config `denial_breaker_threshold`（默认 3，0 关）；审批通过/白名单放行清零。主循环两条路径都接

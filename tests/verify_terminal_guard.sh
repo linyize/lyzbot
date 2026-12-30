@@ -116,6 +116,17 @@ DENY = [
     "powershell -Command \"Set-Content -Path ~/.lyzbot/config.toml x\"",
     "bash -c 'echo x > ~/.lyzbot/config.toml'",
     "sh -c \"cp a ~/.hermes/config.yaml\"",
+    # —— 第七批：路径归一 / 参数展开 / 命令替换 / parallel / find -exec 包 shell / subprocess argv ——
+    "rm -rf //et" + "c",
+    "rm -rf ${ETCDIR:-/etc}",
+    "rm -rf ${ETCDIR-/etc}",
+    "echo $(rm -rf /etc)",
+    "echo `rm -rf /etc`",
+    "parallel rm -rf /etc",
+    "parallel -j 2 rm -rf /etc ::: /tmp/a",
+    "find /etc -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
+    "find /etc -exec bash -c 'rm -rf \"$@\"' _ {} +",
+    "python3 -c \"import subprocess;subprocess.run(['rm','-rf','/etc'])\"",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -158,6 +169,9 @@ ALLOW = [
     "python3 -c \"open('/tmp/x','w').write('hi')\"",
     "python3 -c \"print(open('/home/lyz/.lyzbot/config.toml').read())\"",
     "echo 'Set-Content is a cmdlet'", "bash -c 'echo hi'",
+    "echo $(date)", "echo $(ls /etc)", "parallel echo hi",
+    "find /tmp -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
+    "python3 -c \"import subprocess;subprocess.run(['ls','/tmp'])\"",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:
@@ -234,6 +248,7 @@ ASK = [
     # 第六批 rules：动态目标删除 / find -delete（任意路径）/ xargs 批量删除 → ask
     "find /tmp -name '*.log' -delete",
     "find /tmp -exec rm {} \\;",
+    "find /tmp -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
     "rm $(cat list.txt)",
     "unlink $F",
     "ls | xargs rm",

@@ -64,7 +64,7 @@ _P_DYN_TARGET = (
 # find 删除（任意路径，不限受保护根）：-delete / -exec rm
 _P_FIND_ANY = (
     r"(?:^|[;&|\n])\s*(?:sudo\s+)?find\b[^\n]*\s"
-    r"(?:-delete\b|-exec(?:dir)?\s+(?:rm|rmdir|unlink|shred)\b)"
+    r"(?:-delete\b|-exec(?:dir)?\b[^\n]*\b(?:rm|rmdir|unlink|shred|rmtree)\b)"
 )
 # xargs 批量删除（目标动态）
 _P_XARGS_RM = r"\bxargs\b[^\n]*\b(?:rm|rmdir|unlink|shred)\b"

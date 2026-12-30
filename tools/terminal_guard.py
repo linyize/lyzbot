@@ -54,9 +54,10 @@ _WIN_PATH = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\)")
 _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)|%(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)%")
 _WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout",
              "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen", "eval",
-             "cmd", "powershell", "pwsh"}
+             "parallel", "cmd", "powershell", "pwsh"}
 # 各启动器的「带值选项」（选项后跟一个值词，不能把值词当命令位）
 _WRAPPER_VALUE_OPTS = {
+    "parallel": {"-j", "-S", "-a", "--arg-file", "-N", "-L", "-n", "-P", "-d", "-E", "--joblog", "--results", "--colsep", "--tmpdir", "-I"},
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "-D", "-R"},
     "doas": {"-u", "-C"},
     "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
@@ -77,6 +78,47 @@ _DEL_INLINE = re.compile(
     r"fs\.(?:rmSync|rm|unlink|rmdir|unlinkSync|rmdirSync)|Remove-Item\b|"
     r"\[IO\.Directory\]::Delete|Directory\.Delete\b|\brm\s+-[a-z]*[rf][a-z]*\s|\brd\s+/s|\bdel\s+/[sq])"
 )
+# 子进程 API（argv 列表 / 命令字符串）
+_SUBPROC_OBJ = re.compile(
+    r"(?i)\b(?:subprocess\.(?:run|call|check_call|check_output|Popen)|os\.(?:system|popen)|os\.exec[a-z]*)\s*\(\s*"
+    r"(\[[^\]\n]{1,600}\]|['\"][^'\"\n]{1,600}['\"])"
+)
+
+
+def _cmd_substs(text):
+    """抽出 $( … )（按配对括号）与 ` … ` 的正文（供递归分析）"""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+            depth, j, in_s = 1, i + 2, None
+            while j < n and depth:
+                ch = text[j]
+                if in_s:
+                    if ch == in_s:
+                        in_s = None
+                elif ch in "'\"":
+                    in_s = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                out.append(text[i + 2:j - 1])
+                i = j
+                continue
+            i += 2
+            continue
+        if text[i] == "`":
+            j = text.find("`", i + 1)
+            if j != -1:
+                out.append(text[i + 1:j])
+                i = j + 1
+                continue
+        i += 1
+    return out
+
+
 # 解释器内嵌写入（自身配置篡改）：Set-Content / Out-File / write_text / open(...,'w')
 _WRITE_INLINE = re.compile(
     r"(?i)(?:Set-Content|Add-Content|Out-File|write_text|write_bytes|\.open\s*\(|\(\s*['\"][^'\"\n]+['\"]\s*,\s*['\"]?[^'\")\n]*[wax+][^'\")\n]*['\"]?\s*\))"
@@ -135,6 +177,8 @@ def _norm(p, cwd):
         p = os.path.normpath(p)
     except Exception:
         pass
+    if p.startswith("//"):  # posixpath.normpath 保留两个前导斜杠（//etc）→ 折叠成单斜杠
+        p = "/" + p.lstrip("/")
     return p
 
 
@@ -346,9 +390,15 @@ def _check_find(toks, cwd, home):
         if t == "-delete":
             has_del = True
             break
-        if t in ("-exec", "-execdir") and i + 1 < len(rest) and _base_name(rest[i + 1]) in _DELETE_VERBS:
-            has_del = True
-            break
+        if t in ("-exec", "-execdir") and i + 1 < len(rest):
+            if _base_name(rest[i + 1]) in _DELETE_VERBS:
+                has_del = True
+                break
+            # sh -c 'rm -rf "$1"' / python3 -c '…rmtree…'：-exec 再包一层 shell 的删除
+            tail = " ".join(rest[i + 1:])
+            if _INTERP.search(tail) and (_DEL_INLINE.search(tail) or re.search(r"(?i)(?:^|\s)(?:rm|rmdir|unlink|shred)\s", tail)):
+                has_del = True
+                break
     if not has_del:
         return None
     for r in roots:
@@ -637,6 +687,23 @@ def _danger_in_text(text, cwd, depth=0):
         cand = _norm(_wildcard_base(p), cwd)
         if _is_protected(cand, home):
             return f"内联代码写入受保护路径 {p} → {cand}"
+    # 0c) 命令替换 $( … ) / `…`：把里面的命令当命令递归分析（对齐 Hermes：echo $(rm …)）
+    if depth < 2 and ("$(" in text or "`" in text):
+        for inner in _cmd_substs(text):
+            if inner and len(inner) <= 2000:
+                h = _danger_in_text(inner, cwd, depth + 1)
+                if h:
+                    return f"命令替换 {h}"
+    # 0d) 子进程 API：subprocess.run([...]) / os.system('...') —— 参数拼回命令行再分析
+    if depth < 2:
+        for m in _SUBPROC_OBJ.finditer(text):
+            arg = m.group(1)
+            parts = re.findall(r"'([^']*)'|\"([^\"]*)\"", arg)
+            cmdline = " ".join((a or b) for a, b in parts).strip()
+            if cmdline and cmdline != text:
+                h = _danger_in_text(cmdline, cwd, depth + 1)
+                if h:
+                    return f"子进程调用 {h}"
     # 1) 逐段检查直接命令（引号内的 ; | & 不算分隔符；命令位锚定 → echo/git commit 的引号正文不误伤）
     for seg in _split_segments(text):
         seg = seg.strip()
@@ -706,6 +773,16 @@ def _expand_braces(s):
 
 _SUBST_LIT = re.compile(r"\$\(\s*(?:echo|printf)\s+([^()$`]+?)\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`")
 
+# ${VAR:-/etc} / ${VAR-/etc} → 默认值（shell 在变量为空/未设时使用这个值）
+_PARAM_DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^}$`]{1,200})\}")
+
+
+def _expand_param_defaults(s):
+    try:
+        return _PARAM_DEFAULT.sub(lambda m: m.group(1), s)
+    except Exception:
+        return s
+
 _INVISIBLE = frozenset(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad\u180e\u2061\u2062\u2063\u2064"))
 
 
@@ -761,6 +838,8 @@ def _variants(cmd):
         lc,
         sub,
         _expand_cmd_subst(ans),
+        _expand_param_defaults(cmd),
+        _expand_param_defaults(ans),
         inv,
         tag,
         _strip_invisible(ans),
