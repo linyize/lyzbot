@@ -32,6 +32,14 @@
     - **自身/凭据保护（P2）**：`terminal_guard.py` 增 `_store_roots`：`~/.lyzbot`（自身数据/会话/快照）、`~/.hermes`、`~/.ssh ~/.gnupg ~/.aws ~/.kube ~/.docker ~/.config/gh`、shell rc（`.bashrc/.zshrc/.profile/.bash_profile/.zprofile`）→ 删除/原地改/重定向一律硬拒（对齐 Hermes hermes_store+file_safety）；`tools/patch_file.py` 补上与 write_text_file 相同的 SENSITIVE 目录拒绝
     - **远程/下载执行/命令替换（P3）**：`_check_ssh`（ssh/mosh 远程命令递归扫描 + 远端 git 强推/reset --hard/clean -f 拒）、`_check_fetch_exec`（同命令 curl/wget 写文件后执行该文件）、`_expand_cmd_subst`（`$(echo PATH)` / 反引号 字面量替换变体）
     - 单测 +1（snapshot 目录恢复）；verify_terminal_guard 137 → 161 断言；新增 `tests/verify_terminal_undo.sh` 20 项端到端（含 terminal.py rm 后 /rollback 恢复）
+  - **第五批对齐（git 自毁 / base64 / 隐形字符 / sudo -S / 包装器取值）**：
+    - `_check_git`：`git filter-branch`/`filter-repo`/`reflog expire`/`update-ref -d`/`gc --prune=now` 硬拒；`_git_subcommand` 正确跳过 `-C/-c/--git-dir/--work-tree` 全局选项（对齐 Hermes git_options + self_repo_guard）
+    - `_check_base64`：命令含 `base64 -d|--decode` 时把可解码的 base64 块解出来递归扫（`echo cm0g… | base64 -d | bash` 命中）
+    - 隐形字符变体（对齐 Hermes variation_selectors）：零宽 / variation selector / U+E0000 tag 字符——剥离变体（`rm -rf /etc\u200b` 命中）+ tag 字符 ASCII 解码
+    - `_check_sudo_stdin`：`sudo -S`/`--stdin` 硬拒（Hermes hardline 同款；`sudo -s` 交互 shell 不误伤）
+    - `_cmd_index` 升级为按启动器取值的选项表（sudo -u/-g、env -u、timeout <dur>、nice -n、xargs -I 等）：`sudo -u bob rm -rf /etc`、`timeout 10 rm -rf /etc` 现在能正确识别命令位（此前会误落到值词上漏检）
+    - hook rules.py git 规则支持前置 `-C/-c/--git-dir/--work-tree` 并加 filter-branch/filter-repo/reflog expire
+    - verify_terminal_guard 161 → 189 断言
 
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：

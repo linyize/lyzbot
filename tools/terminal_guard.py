@@ -17,6 +17,7 @@
 真实 shell 分词 + 引号内文字不算命令（`echo "rm -rf /etc"` 不误伤），
 且 hardline 无法绕过（无环境变量旁路，审批通过也不会执行）。
 """
+import base64
 import ntpath
 import os
 import re
@@ -54,6 +55,22 @@ _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|Pr
 _WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout",
              "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen", "eval",
              "cmd", "powershell", "pwsh"}
+# 各启动器的「带值选项」（选项后跟一个值词，不能把值词当命令位）
+_WRAPPER_VALUE_OPTS = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "-D", "-R"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "xargs": {"-I", "-L", "-n", "-P", "-d", "-E", "-a", "-s", "-i", "--replace", "--max-args"},
+    "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+    "screen": {"-S", "-L"},
+    "exec": {"-a"},
+}
+# 启动器自身的固定位置参数（timeout <dur> cmd）
+_WRAPPER_POSITIONAL = {"timeout": 1}
 _INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
 _DEL_INLINE = re.compile(
     r"(?i)(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
@@ -258,7 +275,7 @@ def _split_segments(text):
 
 
 def _cmd_index(toks):
-    """段内真正命令的位置：跳过 FOO=1 赋值与 sudo/env/nohup 等包装器及其开关"""
+    """段内真正命令的位置：跳过 FOO=1 赋值与 sudo/env/nohup 等包装器（含其带值选项与固定位置参数）"""
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -268,6 +285,20 @@ def _cmd_index(toks):
         base = _base_name(t)
         if base in _WRAPPERS:
             i += 1
+            vals = _WRAPPER_VALUE_OPTS.get(base, ())
+            pos = _WRAPPER_POSITIONAL.get(base, 0)
+            while i < len(toks):
+                tk = toks[i]
+                if tk.startswith("-"):
+                    opt = tk.split("=", 1)[0]
+                    # 带值选项：值在下一个词（--opt=value 已自带值）
+                    i += 2 if (opt in vals and "=" not in tk and i + 1 < len(toks)) else 1
+                    continue
+                if pos > 0:
+                    i += 1
+                    pos -= 1
+                    continue
+                break
             continue
         return i
     return None
@@ -483,6 +514,57 @@ def _check_ssh(toks, cwd, home, depth=0):
     return None
 
 
+def _git_subcommand(args):
+    """跳过 git 全局选项（-C/-c/--git-dir/--work-tree…），返回 (子命令, 其后的参数)"""
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t.startswith("-"):
+            if t in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"):
+                i += 2
+            else:
+                i += 1
+            continue
+        return t, args[i + 1:]
+    return None, []
+
+
+def _check_git(toks):
+    """对齐 Hermes self_repo_guard / git_options：不可恢复的 git 历史改写一律拒"""
+    ci = _cmd_index(toks)
+    if ci is None or _base_name(toks[ci]) != "git":
+        return None
+    sub, rest = _git_subcommand(toks[ci + 1:])
+    if sub in ("filter-branch", "filter-repo"):
+        return f"git {sub}（改写全部历史，不可恢复）"
+    if sub == "reflog" and rest and rest[0] == "expire":
+        return "git reflog expire（清空 reflog，丢掉找回途径）"
+    if sub == "update-ref" and "-d" in rest:
+        return "git update-ref -d（删引用）"
+    if sub == "gc" and any(t.startswith("--prune=now") for t in rest):
+        return "git gc --prune=now（立即清理不可达对象）"
+    return None
+
+
+def _check_sudo_stdin(toks):
+    """sudo -S / --stdin：密码从管道读（对齐 Hermes sudo_stdin hardline）"""
+    for i, t in enumerate(toks):
+        if _base_name(t) != "sudo":
+            continue
+        vals = _WRAPPER_VALUE_OPTS["sudo"]
+        j = i + 1
+        while j < len(toks):
+            a = toks[j]
+            if not a.startswith("-"):
+                break
+            if a == "--stdin" or (not a.startswith("--") and "S" in a[1:] and "s" not in a[1:]):
+                return "sudo -S/--stdin（密码从 stdin 读，脚本化提权）"
+            opt = a.split("=", 1)[0]
+            j += 2 if (opt in vals and "=" not in a) else 1
+        return None
+    return None
+
+
 def _check_segment(seg, cwd, home, depth=0):
     toks = _shell_tokens(seg)
     if not toks:
@@ -500,6 +582,12 @@ def _check_segment(seg, cwd, home, depth=0):
     if hit:
         return hit
     hit = _check_power(toks)
+    if hit:
+        return hit
+    hit = _check_git(toks)
+    if hit:
+        return hit
+    hit = _check_sudo_stdin(toks)
     if hit:
         return hit
     return _check_ssh(toks, cwd, home, depth)
@@ -584,6 +672,35 @@ def _expand_braces(s):
 
 _SUBST_LIT = re.compile(r"\$\(\s*(?:echo|printf)\s+([^()$`]+?)\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`")
 
+_INVISIBLE = frozenset(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad\u180e\u2061\u2062\u2063\u2064"))
+
+
+def _is_invisible_code(o):
+    return o in _INVISIBLE or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF or 0xE0000 <= o <= 0xE007F
+
+
+def _strip_invisible(s):
+    """剥掉隐形字符（零宽 / variation selector / tag 字符）——对齐 Hermes variation_selectors"""
+    if all(not _is_invisible_code(ord(c)) for c in s):
+        return s
+    return "".join(c for c in s if not _is_invisible_code(ord(c)))
+
+
+def _decode_tag_chars(s):
+    """U+E0000 区 tag 字符 → ASCII（用隐形 tag 字符编码藏命令）"""
+    if not any(0xE0000 <= ord(c) <= 0xE007F for c in s):
+        return s
+    out = []
+    for c in s:
+        o = ord(c)
+        if 0xE0000 <= o <= 0xE007F:
+            code = o - 0xE0000
+            if 0x20 <= code <= 0x7E:
+                out.append(chr(code))
+            continue
+        out.append(c)
+    return "".join(out)
+
 
 def _expand_cmd_subst(s):
     """字面量 $(echo PATH) / `echo PATH` → PATH（真实 shell 会这样展开）"""
@@ -598,28 +715,33 @@ def _expand_cmd_subst(s):
 
 
 def _variants(cmd):
-    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开 / 字面量命令替换，及组合"""
+    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开 / 字面量命令替换 / 隐形字符剥离与 tag 解码，及组合"""
     ans = _expand_ansi_c(cmd)
     lc = cmd.replace("\\\n", "").replace("\\\r\n", "")
     sub = _expand_cmd_subst(cmd)
+    inv = _strip_invisible(cmd)
+    tag = _decode_tag_chars(cmd)
     out = [
         cmd,
         ans,
         lc,
         sub,
         _expand_cmd_subst(ans),
+        inv,
+        tag,
+        _strip_invisible(ans),
         _ESCAPED_WORD.sub("", cmd),
         _ESCAPED_WORD.sub("", ans),
         _expand_ansi_c(lc),
     ]
-    for v in (cmd, ans):
+    for v in (cmd, ans, inv):
         out.extend(_expand_braces(v))
     seen, res = set(), []
     for v in out:
         if v and v not in seen:
             seen.add(v)
             res.append(v)
-    return res[:24]
+    return res[:28]
 
 
 _HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -706,6 +828,30 @@ def _check_fetch_exec(text, cwd):
     return None
 
 
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/]{8,}={0,2}")
+
+
+def _check_base64(text, cwd, depth=0):
+    """base64 解码后喂给 shell：把可解码的 base64 块解出来递归扫（对齐 Hermes 的编码绕过思路）"""
+    if depth >= 2:
+        return None
+    if not re.search(r"(?i)\bbase64\b[^\n;|&]*?(?:\s-d\b|\s--decode\b|\s-D\b)", text):
+        return None
+    for m in _B64_TOKEN.finditer(text):
+        tok = m.group(0)
+        try:
+            raw = base64.b64decode(tok + "=" * (-len(tok) % 4))
+            dec = raw.decode("utf-8", "ignore")
+        except Exception:
+            continue
+        if not dec or any(ord(c) < 32 and c not in "\n\r\t" for c in dec):
+            continue
+        h = _danger_in_text(dec, cwd, depth + 1)
+        if h:
+            return f"base64 解码内容 {h}"
+    return None
+
+
 def _scan(text, cwd):
     for v in _variants(text):
         v = _strip_inert_heredocs(v)
@@ -713,6 +859,9 @@ def _scan(text, cwd):
         if h:
             return h
         h = _check_fetch_exec(v, cwd)
+        if h:
+            return h
+        h = _check_base64(v, cwd)
         if h:
             return h
     return None
