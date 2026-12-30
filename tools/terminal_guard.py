@@ -37,7 +37,7 @@ _CMD_FLAG = re.compile(r"(?i)^/(?:[sfqiy])$|^/(?:a[rhs]*)$")
 _WIN_PATH = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\)")
 _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)|%(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)%")
 _WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout",
-             "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen"}
+             "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen", "eval"}
 _INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
 _DEL_INLINE = re.compile(
     r"(?i)(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
@@ -387,6 +387,26 @@ _API_CALL = re.compile(
 )
 
 
+def _check_power(toks):
+    """关机/重启/杀所有进程（对齐 Hermes hardline）"""
+    ci = _cmd_index(toks)
+    if ci is None:
+        return None
+    base = _base_name(toks[ci])
+    if base in ("shutdown", "reboot", "halt", "poweroff"):
+        return f"关机/重启系统命令 {base}"
+    args = toks[ci + 1:]
+    if base == "init" and any(t in ("0", "6") for t in args):
+        return "init 0/6 关机/重启"
+    if base == "killall5":
+        return "killall5 杀所有进程"
+    if base == "kill" and args:
+        # `kill -9 -1`（信号 + pid -1 = 所有进程）；`kill -1 1234` 是给单个 pid 发 SIGHUP，放行
+        if args[0].startswith("-") and any(t == "-1" for t in args[1:]):
+            return "kill 杀所有进程（-1）"
+    return None
+
+
 def _check_segment(seg, cwd, home):
     toks = _shell_tokens(seg)
     if not toks:
@@ -400,7 +420,10 @@ def _check_segment(seg, cwd, home):
     hit = _check_redirects(seg, cwd, home)
     if hit:
         return hit
-    return _check_inplace_writes(toks, cwd, home)
+    hit = _check_inplace_writes(toks, cwd, home)
+    if hit:
+        return hit
+    return _check_power(toks)
 
 
 def _danger_in_text(text, cwd, depth=0):
@@ -433,6 +456,13 @@ def _danger_in_text(text, cwd, depth=0):
                 cand = _norm(_wildcard_base(lit), cwd)
                 if _is_protected(cand, home):
                     return f"内嵌删除 {lit} → {cand}"
+    # 2b) shell 载荷：eval "…" / source "…"（引号内是代码不是数据）
+    if depth < 2 and re.search(r"(?i)\b(?:eval|source)\b|(?:^|\s)\.\s+\S", text):
+        for m in re.finditer(r'"([^"\n]{1,400})"|\'([^\'\n]{1,400})\'', text):
+            lit = m.group(1) or m.group(2)
+            h = _danger_in_text(lit, cwd, depth + 1)
+            if h:
+                return f"内嵌删除 {h}"
     return None
 
 
@@ -450,8 +480,24 @@ def _expand_ansi_c(s):
     return _ANSI_C.sub(rep, s)
 
 
+def _expand_braces(s):
+    """brace 展开（对齐 Hermes variation_selectors）：{etc,usr} → 各组合（限 16 个）"""
+    m = re.search(r"\{([^{}\s]{1,80})\}", s)
+    if not m:
+        return [s]
+    alts = m.group(1).split(",")
+    if len(alts) < 2 or len(alts) > 8:
+        return [s]
+    out = []
+    for a in alts:
+        out.extend(_expand_braces(s[:m.start()] + a + s[m.end():]))
+        if len(out) >= 16:
+            break
+    return out[:16]
+
+
 def _variants(cmd):
-    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义，及组合"""
+    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义 / brace 展开，及组合"""
     ans = _expand_ansi_c(cmd)
     lc = cmd.replace("\\\n", "").replace("\\\r\n", "")
     out = [
@@ -462,16 +508,51 @@ def _variants(cmd):
         _ESCAPED_WORD.sub("", ans),
         _expand_ansi_c(lc),
     ]
+    for v in (cmd, ans):
+        out.extend(_expand_braces(v))
     seen, res = set(), []
     for v in out:
         if v and v not in seen:
             seen.add(v)
             res.append(v)
-    return res
+    return res[:24]
+
+
+_HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HEREDOC_FEEDER = re.compile(
+    r"(?i)\b(?:python3?|py|node|perl|ruby|bash|sh|zsh|dash|ksh|powershell|pwsh|eval)\b"
+)
+
+
+def _strip_inert_heredocs(text):
+    """剥离惰性 heredoc 正文（喂给解释器/shell 的 heredoc 是代码，保留扫描）"""
+    if "<<" not in text:
+        return text
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        m = _HEREDOC_OPEN.search(line)
+        i += 1
+        if not m:
+            continue
+        tag = m.group(2)
+        head = line[:m.start()]
+        body_start = i
+        while i < len(lines) and lines[i].strip() != tag:
+            i += 1
+        if _HEREDOC_FEEDER.search(head):
+            out.extend(lines[body_start:i])  # 解释器执行：保留
+        if i < len(lines):
+            out.append(lines[i])  # 终止行
+            i += 1
+    return "\n".join(out)
 
 
 def _scan(text, cwd):
     for v in _variants(text):
+        v = _strip_inert_heredocs(v)
         h = _danger_in_text(v, cwd)
         if h:
             return h
@@ -498,9 +579,11 @@ def check_command(cmd, cwd=""):
     """返回拒绝理由（str）或 None。抗混淆重扫 + 读命令引用的脚本文件内容再查一层（防「先写脚本再执行」）。
     不可被环境变量/审批旁路（hardline 永不豁免）。"""
     cwd = cwd or os.getcwd()
+    if len(cmd) > 100_000:
+        return "命令过长（>100k 字符），无法完成安全审查（fail-closed 拒绝）"
     hit = _scan(cmd, cwd)
     if hit:
-        return f"试图删除/修改受保护系统路径（{hit}）"
+        return f"危险命令被守卫拒绝（{hit}）"
     for sp in _script_paths(cmd)[:8]:
         cands = [sp] if re.match(r"(?i)(?:[a-z]:[\\/]|/|~|\\\\|\.)", sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
         for cand in cands:

@@ -198,11 +198,12 @@ def main():
         if _deny:
             return {"type": "result", "ok": False, "text": (
                 f"⛔ terminal 已拒绝：{_deny}。删除请写明工作区/临时目录下的具体子目录；"
-                "受保护系统路径不可删（无旁路，审批通过也不会执行）")}
+                "受保护系统路径不可删/改（无旁路，审批通过也不会执行）")}
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as _e:  # fail-closed：守卫自身出错也不放行（对齐 Hermes：无法审查就拒绝）
+        return {"type": "result", "ok": False, "text": (
+            f"⛔ terminal 已拒绝：安全守卫内部错误，无法完成审查（fail-closed）：{_e}")}
     snap = {} if WIN else load_snapshot()
     env = dict(os.environ)
     if snap.get("PATH"):

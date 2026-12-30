@@ -16,6 +16,12 @@
     - 真实 shell 分词（引号拼接 `"/e''tc"`→/etc、引号内空白、反斜杠转义、Windows `C:\…` 保留反斜杠）+ 引号感知切段（引号内 `; | &` 不算分隔符）；去掉「整串去引号」变体（`echo "a; rm -rf /etc"`、`git commit -m "rm -rf /"` 不再误报，引号正文只作数据）；`rules.py` 的重定向规则改在引号屏蔽文本上匹配
     - `rules.py` 同步加 find -delete / 原地改写 / tee 规则（+ SCRIPT_RULES），`dd of=` 扩展到系统路径
     - verify_terminal_guard.sh 68 → 105 项断言
+  - **再对齐一批（Hermes 剩余项）**：
+    - `eval` / `source` / `.` 载荷递归扫描（`eval "rm -rf /etc"`、`eval rm -rf /etc`，eval 也进 `_WRAPPERS`）
+    - brace 展开变体（`{etc,usr}`，对齐 `variation_selectors`，限 16 组合、总变体 ≤24）
+    - 惰性 heredoc 正文剥离（`cat > notes.md <<EOF … rm -rf /etc … EOF` 不再误拒；喂给 python/bash 等的 heredoc 是代码，照原样扫描）
+    - 关机/重启/杀所有进程硬拒（`shutdown/reboot/halt/poweroff/init 0|6/killall5/kill -9 -1`；`kill -1 <pid>` 单进程放行）
+    - fail-closed：命令 >100k 字符直接拒；守卫内部异常也拒（`tools/terminal.py` 不再 `except Exception: pass`）
 
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：

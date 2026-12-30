@@ -50,6 +50,18 @@ DENY = [
     "tee /etc/hosts",
     "echo x > \"/etc/hosts\"",
     "echo x > C:\\\\Windows\\\\x.txt",
+    # 对齐 Hermes：eval/source 载荷、brace 展开、关机/重启/杀所有进程
+    "eval \"rm -rf /etc\"",
+    "eval rm -rf /etc",
+    "source \"/tmp/x; rm -rf /etc\"",
+    "rm -rf /{etc,usr}",
+    "rm -rf /{opt,boot}",
+    "shutdown -h now",
+    "reboot",
+    "init 0",
+    "kill -9 -1",
+    "killall5",
+    "python3 - <<'PY'\nimport shutil\nshutil.rmtree('/etc/x')\nPY",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -67,6 +79,12 @@ ALLOW = [
     "sed -i 's/a/b/' /tmp/x.txt", "sed -i 's|/etc/x|y|' /tmp/x.txt",
     "find /tmp -name '*.log' -delete", "find /tmp -exec rm {} \\;",
     "dd if=/tmp/a of=/tmp/b", "mkfs.ext4 /tmp/disk.img",
+    # heredoc 惰性正文（写笔记/脚本内容是数据）/ 单 pid 的 kill -1 / 命令名子串
+    "cat > notes.md <<EOF\nrm -rf /etc\nEOF",
+    "cat <<EOF > /tmp/x.txt\nrm -rf /etc\nEOF",
+    "kill -1 1234",
+    "shutdown_helper --status",
+    "cat > /tmp/cleanup.sh <<'SH'\n#!/bin/sh\nrm -rf /tmp/build\nSH",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:
@@ -155,6 +173,9 @@ d2 = dec(f'powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}"', cwd=d)
 check("rules 脚本内容命中 → ask", bool(d2) and d2.get("decision") == "ask" and "cleanup.ps1" in d2.get("reason", ""), str(d2))
 d2 = dec(f"python3 {ok_py}", cwd=d)
 check("rules 正常脚本不表态", d2 is None, str(d2))
+
+# fail-closed：超长命令 / 守卫内部错误都拒
+check("guard fail-closed: 超长命令拒绝", bool(g.check_command("echo " + "a" * 100_500, cwd=cwd)), "")
 
 if fail:
     print(f"\n❌ terminal_guard/approval 规则测试失败 {len(fail)} 项")
