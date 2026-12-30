@@ -586,6 +586,33 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// 白名单 TTL 过期判断（对齐 Hermes allowlist TTL）：ts 早于 now − ttl_days×86400 即过期；
+    /// ttl_days None/0 = 永不过期；ts<=0 视为不过期
+    pub fn allowlist_expired(ts: i64, ttl_days: Option<u64>) -> bool {
+        match ttl_days {
+            Some(d) if d > 0 && ts > 0 => now().saturating_sub(ts) > (d as i64) * 86_400,
+            _ => false,
+        }
+    }
+
+    /// 带 TTL 的工具白名单检查（过期条目视为不在白名单）
+    pub fn approve_is_allowed_ttl(&self, tool: &str, ttl_days: Option<u64>) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let ts: Option<i64> = c
+            .query_row("SELECT ts FROM approve_allow WHERE tool=?1", [tool], |r| r.get(0))
+            .ok();
+        Ok(ts.map(|t| !Self::allowlist_expired(t, ttl_days)).unwrap_or(false))
+    }
+
+    /// 带 TTL 的规则白名单检查（过期条目视为不在白名单）
+    pub fn approve_rule_is_allowed_ttl(&self, key: &str, ttl_days: Option<u64>) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let ts: Option<i64> = c
+            .query_row("SELECT ts FROM approve_rule_allow WHERE key=?1", [key], |r| r.get(0))
+            .ok();
+        Ok(ts.map(|t| !Self::allowlist_expired(t, ttl_days)).unwrap_or(false))
+    }
+
     // ---------- 审批「始终允许」规则白名单（key = tool|归一化原因；对齐 Hermes permanent_allowlist） ----------
 
     pub fn approve_rule_add(&self, key: &str, reason: &str) -> Result<()> {
@@ -1239,6 +1266,30 @@ mod tests {
         let p = std::env::temp_dir().join(format!("lyzbot_store_test_{tag}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         (Store::open(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn allowlist_ttl_expiry() {
+        assert!(!Store::allowlist_expired(0, Some(1))); // ts<=0 = 不过期
+        assert!(!Store::allowlist_expired(now(), Some(1)));
+        assert!(Store::allowlist_expired(now() - 2 * 86_400, Some(1)));
+        assert!(!Store::allowlist_expired(now() - 2 * 86_400, None));
+        assert!(!Store::allowlist_expired(now() - 2 * 86_400, Some(0)));
+        // 带 TTL 查询：刚加的允许；把 ts 改老后过期
+        let (st, p) = tmp_store("ttl");
+        st.approve_allow_add("terminal").unwrap();
+        st.approve_rule_add("terminal|r1", "r1").unwrap();
+        assert!(st.approve_is_allowed_ttl("terminal", Some(30)).unwrap());
+        assert!(st.approve_rule_is_allowed_ttl("terminal|r1", Some(30)).unwrap());
+        {
+            let c = st.conn.lock().unwrap();
+            c.execute("UPDATE approve_allow SET ts=?1 WHERE tool='terminal'", [now() - 40 * 86_400]).unwrap();
+            c.execute("UPDATE approve_rule_allow SET ts=?1 WHERE key='terminal|r1'", [now() - 40 * 86_400]).unwrap();
+        }
+        assert!(!st.approve_is_allowed_ttl("terminal", Some(30)).unwrap(), "过期后不再放行");
+        assert!(!st.approve_rule_is_allowed_ttl("terminal|r1", Some(30)).unwrap());
+        assert!(st.approve_is_allowed_ttl("terminal", None).unwrap(), "无 TTL 仍放行");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

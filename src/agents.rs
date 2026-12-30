@@ -1485,7 +1485,7 @@ impl<'a> Agent<'a> {
                                 let mut rule_hit = false;
                                 if let Some(r) = hook_ask.clone() {
                                     let k = crate::approve::rule_key(&name, &r);
-                                    if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                                    if self.store.approve_rule_is_allowed_ttl(&k, self.cfg.approve_ttl_days).unwrap_or(false) {
                                         tracing::info!("规则白名单放行 {name}：{k}");
                                         hook_ask = None;
                                         rule_hit = true;
@@ -1495,7 +1495,7 @@ impl<'a> Agent<'a> {
                                     || hook_ask.is_some()
                                     || (!hook_allow
                                         && d.needs_approval
-                                        && !self.store.approve_is_allowed(&name).unwrap_or(false));
+                                        && !self.store.approve_is_allowed_ttl(&name, self.cfg.approve_ttl_days).unwrap_or(false));
                                 let mut deny_reason = String::from("用户未确认");
                                 let mut approval_tag: &'static str = "none";
                                 let allow = if need_ask {
@@ -1557,7 +1557,7 @@ impl<'a> Agent<'a> {
                                     } else if rule_hit {
                                         approval_tag = "allowlist";
                                     } else if d.needs_approval
-                                        && self.store.approve_is_allowed(&name).unwrap_or(false)
+                                        && self.store.approve_is_allowed_ttl(&name, self.cfg.approve_ttl_days).unwrap_or(false)
                                     {
                                         approval_tag = "allowlist";
                                     }
@@ -1953,7 +1953,7 @@ impl<'a> Agent<'a> {
                 let mut rule_hit = false;
                 if let Some(r) = hook_ask_reason.clone() {
                     let k = crate::approve::rule_key(&tc.name, &r);
-                    if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                    if self.store.approve_rule_is_allowed_ttl(&k, self.cfg.approve_ttl_days).unwrap_or(false) {
                         tracing::info!("规则白名单放行 {}：{}", tc.name, k);
                         hook_ask_reason = None;
                         rule_hit = true;
@@ -1966,7 +1966,7 @@ impl<'a> Agent<'a> {
                     .defs
                     .iter()
                     .any(|d| d.name == tc.name && d.needs_approval);
-                let allowed_always = needs_approval && self.store.approve_is_allowed(&tc.name).unwrap_or(false);
+                let allowed_always = needs_approval && self.store.approve_is_allowed_ttl(&tc.name, self.cfg.approve_ttl_days).unwrap_or(false);
                 if needs_approval && allowed_always {
                     tracing::info!("在始终允许名单内，跳过审批: {}", tc.name);
                 }
@@ -2337,7 +2337,7 @@ impl<'a> Agent<'a> {
             let Some(d) = self.tools.defs.iter().find(|d| d.name == tc.name) else {
                 return false;
             };
-            if d.needs_approval && !self.store.approve_is_allowed(&tc.name).unwrap_or(false) {
+            if d.needs_approval && !self.store.approve_is_allowed_ttl(&tc.name, self.cfg.approve_ttl_days).unwrap_or(false) {
                 return false;
             }
             if tc.name == "terminal" {
@@ -2801,7 +2801,7 @@ impl<'a> Agent<'a> {
                 let Some(d) = self.tools.defs.iter().find(|d| d.name == tc.name) else {
                     return false;
                 };
-                if d.needs_approval && !self.store.approve_is_allowed(&tc.name).unwrap_or(false) {
+                if d.needs_approval && !self.store.approve_is_allowed_ttl(&tc.name, self.cfg.approve_ttl_days).unwrap_or(false) {
                     return false;
                 }
                 if tc.name == "terminal" {
@@ -2879,7 +2879,7 @@ impl<'a> Agent<'a> {
                                 smart_approve(self.cfg, &tc.name, &tc.arguments)
                             {
                                 let k = crate::approve::rule_key(&tc.name, &r);
-                                if self.store.approve_rule_is_allowed(&k).unwrap_or(false) {
+                                if self.store.approve_rule_is_allowed_ttl(&k, self.cfg.approve_ttl_days).unwrap_or(false) {
                                     tracing::info!("规则白名单放行(子代理) {}：{}", tc.name, k);
                                     hook_allow = true;
                                 }
@@ -2887,7 +2887,7 @@ impl<'a> Agent<'a> {
                         }
                         if !hook_allow
                             && d.needs_approval
-                            && !self.store.approve_is_allowed(&tc.name).unwrap_or(false)
+                            && !self.store.approve_is_allowed_ttl(&tc.name, self.cfg.approve_ttl_days).unwrap_or(false)
                         {
                             format!("ERROR: 子代理不能调用需要审批的工具 {}（请改用其他方式或汇报）", tc.name)
                         } else {
@@ -5681,6 +5681,7 @@ mod tests {
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
+            approve_ttl_days: None,
             retain_tool_outputs: None,
             idle_tool_clear_minutes: None,
             away_summary_hours: None,

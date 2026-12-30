@@ -135,6 +135,19 @@ pub fn session_command(
     };
     let lower = t.to_ascii_lowercase();
     let cap = cfg.goal_max_rounds.unwrap_or(crate::goals::DEFAULT_MAX_ROUNDS);
+    // /rollback list | /rollback <ts>：多轮快照（列表 / 回滚到指定时间戳）
+    if lower.starts_with("/rollback ") || lower.starts_with("/恢复文件 ") {
+        let arg = t.split_once(' ').map(|(_, a)| a.trim()).unwrap_or("");
+        if arg == "list" || arg == "列表" {
+            return Some(format!("📦 文件快照（新 → 旧）:\n{}", crate::snapshot::list_text()));
+        }
+        if !arg.is_empty() {
+            return Some(match crate::snapshot::restore_ts(arg) {
+                Ok(msg) => format!("✅ 已回滚到快照 {arg}:\n{msg}"),
+                Err(e) => format!("回滚 {arg} 失败: {e}"),
+            });
+        }
+    }
     match lower.as_str() {
         "/new" | "/reset" | "/clear" | "新对话" | "清空对话" | "重新开始" => {
             Some(match store.clear_session(session) {
@@ -451,7 +464,7 @@ fn help_text() -> String {
         "可用指令：",
         "/new — 清空本会话上下文，开新对话（也认 /reset 新对话）",
         "/undo — 撤销上一轮对话",
-        "/rollback — 把文件回滚到最近一次快照（写文件工具 & terminal 的 rm/mv/sed -i/重定向 执行前自动快照）",
+        "/rollback — 把文件回滚到最近一次快照（写文件工具 & terminal 的 rm/mv/sed -i/重定向/脚本内删除 执行前自动快照）；/rollback list 列快照；/rollback <ts> 回滚到指定快照",
         "/retry — 重发上一条消息",
         "/stop — 中断正在执行的任务（也认 停/停止）",
         "/restart — 重启 lyzbot 服务（也认 /重启）",
@@ -689,6 +702,7 @@ mod tests {
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
+            approve_ttl_days: None,
             retain_tool_outputs: None,
             idle_tool_clear_minutes: None,
             away_summary_hours: None,

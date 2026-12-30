@@ -5,6 +5,14 @@
 ## [Unreleased]
 
 ### Changed
+- **guard 第八批（控制流/管道/进程替换/解包）+ 多轮 /rollback + 白名单 TTL + rules.py 三副本同步**：
+  - `_check_control_flow`：`for VAR in <受保护路径/glob>; do rm …$VAR… done`、`ls/find <受保护> | while read f; do rm … done`、`find/ls <受保护> | xargs rm` 三类循环/管道删除 → 硬拒
+  - 进程替换喂解释器：`bash/sh/source <(curl|wget …)` → 硬拒（fetch-exec 的进程替换版）
+  - 解包写入受保护目录：`tar -C`、`unzip -d`、`7z -o<dir>`、`cpio -D` 指向受保护路径 → 硬拒
+  - `/rollback list`（列所有快照，新→旧）、`/rollback <ts>`（回滚到指定快照）——多轮快照不用再出终端敲 `lyzbot snapshot restore --ts`
+  - 白名单 TTL：config `approve_ttl_days`（0/缺省=永不过期），超时的工具白名单/规则白名单自动失效重问；`store::approve_is_allowed_ttl` / `approve_rule_is_allowed_ttl`，9 个调用点全接
+  - rules.py `git … clean` 正则修复（`-\w*f\w*` 现在能匹配 `-fdx`）；三份线上副本同步为本模板（旧版备份 `rules.py.bak.<时间>`）
+  - 测试：verify_terminal_guard.sh DENY +9 / ALLOW +7；store::allowlist_ttl_expiry 单测
 - **guard 第七批：关闭实测漏点（路径归一 / 参数展开 / 命令替换 / parallel / find -exec 包 shell / subprocess argv）**：
   - `_norm`：posix `normpath` 保留的 `//etc` 折叠成 `/etc`（`//` 前导斜杠）
   - `${VAR:-/etc}` / `${VAR-/etc}` 默认值展开变体（`_expand_param_defaults`，进 `_variants`）

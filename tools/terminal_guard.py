@@ -465,6 +465,26 @@ def _check_inplace_writes(toks, cwd, home):
             if _is_protected(cand, home):
                 return f"{base} → 覆盖受保护路径 {cand}"
         return None
+    if base in ("tar", "bsdtar", "unzip", "7z", "7za", "cpio"):
+        # 解包/解压到受保护目录（覆盖式写入）
+        dest = None
+        for i, t in enumerate(args):
+            low = t.lower()
+            if base in ("tar", "bsdtar") and t == "-C" and i + 1 < len(args):
+                dest = args[i + 1]
+            elif base == "unzip" and t == "-d" and i + 1 < len(args):
+                dest = args[i + 1]
+            elif base in ("7z", "7za") and low.startswith("-o"):
+                dest = t[2:].strip('"\'') or (args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("-") else None)
+            elif base == "cpio" and t == "-D" and i + 1 < len(args):
+                dest = args[i + 1]
+            elif base in ("tar", "bsdtar") and low.startswith("-c") and "=" in t:
+                pass
+        if dest:
+            cand = _norm(_wildcard_base(dest), cwd)
+            if _is_protected(cand, home):
+                return f"{base} 解包到受保护路径 {dest} → {cand}"
+        return None
     if base in ("set-content", "add-content", "out-file"):
         # PowerShell 写文件（自身配置篡改）
         for t in args:
@@ -669,6 +689,58 @@ def _check_segment(seg, cwd, home, depth=0):
     return _check_ssh(toks, cwd, home, depth)
 
 
+_SHELLS = r"(?:bash|sh|zsh|dash|ksh|pwsh|powershell|python3?|py|node|perl|ruby|eval|source)"
+_DEL_WORD = r"(?:rm|rmdir|unlink|shred|mv|truncate)"
+
+
+def _check_control_flow(text, cwd, home):
+    """shell 控制流 / 管道 / 进程替换里的删除（受保护路径为源时）"""
+    if not text or len(text) > 200_000:
+        return None
+    # a) for VAR in <含受保护路径的词…>; do … $VAR … 删除 … done
+    for m in re.finditer(r"(?is)\bfor\s+([A-Za-z_]\w*)\s+in\s+([^\n;|&]+)", text):
+        var, words = m.group(1), m.group(2)
+        prot = None
+        for w in words.split():
+            w2 = w.strip("'\"")
+            if not w2:
+                continue
+            cand = _norm(_wildcard_base(w2), cwd)
+            if _is_protected(cand, home):
+                prot = (w2, cand)
+                break
+        if not prot:
+            continue
+        rest = text[m.end():]
+        dn = rest.find("done")
+        body = rest[:dn] if dn != -1 else rest[:2000]
+        if re.search(r"(?i)\b" + _DEL_WORD + r"\b[^\n;|&]*\$\{?" + re.escape(var) + r"\b", body):
+            return f"循环删除：for {var} in {prot[0]} … {prot[1]}"
+    # b) find/ls <受保护根> … | xargs rm / | while read … rm
+    for m in re.finditer(r"(?is)(?:^|[;&|\n])\s*(?:find|ls)\s+([^\n|]*)\|([^\n]*)", text):
+        fargs, after = m.group(1), m.group(2)
+        root_hit = None
+        for w in fargs.split():
+            if w.startswith("-") or w.startswith("(") or w.startswith("!"):
+                continue
+            cand = _norm(_wildcard_base(w.strip("'\"")), cwd)
+            if _is_protected(cand, home):
+                root_hit = (w, cand)
+                break
+        if not root_hit:
+            continue
+        if re.search(r"(?i)\bxargs\b[^\n]*\b" + _DEL_WORD + r"\b", after):
+            return f"find {root_hit[0]} | xargs 删除 → {root_hit[1]}"
+        if re.search(r"(?i)\bwhile\s+read\b[^\n]*", after) and re.search(
+            r"(?i)\b" + _DEL_WORD + r"\b", after
+        ):
+            return f"find {root_hit[0]} | while read … 删除 → {root_hit[1]}"
+    # d) 进程替换喂解释器：bash <(curl …) / source <(wget …)
+    if re.search(r"(?i)\b" + _SHELLS + r"\b[^\n]*<\(\s*(?:curl|wget)\b", text):
+        return "进程替换执行远端内容（<( curl/wget )）"
+    return None
+
+
 def _danger_in_text(text, cwd, depth=0):
     """从一段命令/脚本文本里找删除受保护路径；返回命中的描述字符串或 None"""
     if not text:
@@ -704,6 +776,11 @@ def _danger_in_text(text, cwd, depth=0):
                 h = _danger_in_text(cmdline, cwd, depth + 1)
                 if h:
                     return f"子进程调用 {h}"
+    # 0e) shell 控制流 / 管道 / 进程替换（for … in <受保护> … rm $var / find <根> | xargs rm / bash <(curl …)）
+    if depth < 2:
+        h = _check_control_flow(text, cwd, home)
+        if h:
+            return h
     # 1) 逐段检查直接命令（引号内的 ; | & 不算分隔符；命令位锚定 → echo/git commit 的引号正文不误伤）
     for seg in _split_segments(text):
         seg = seg.strip()

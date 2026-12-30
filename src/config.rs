@@ -83,6 +83,10 @@ pub struct Config {
     /// 拒绝消息追加「停止重试」熔断提示；默认 3，0 关闭
     #[serde(default)]
     pub denial_breaker_threshold: Option<u32>,
+    /// 审批白名单 TTL（天，学 Hermes allowlist TTL）：「始终允许」的工具/规则白名单超时后失效、重新要审批；
+    /// 缺省 / 0 = 永不过期
+    #[serde(default)]
+    pub approve_ttl_days: Option<u64>,
     /// 长任务上下文保护：较早的工具输出压缩时保留最近多少个原文（默认 3）
     #[serde(default)]
     pub retain_tool_outputs: Option<usize>,

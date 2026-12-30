@@ -87,7 +87,7 @@ RULES = [
     (r"\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b", "下载脚本直接执行"),
     (r"\bchmod\s+-[a-zA-Z]*R[a-zA-Z]*\b|\bchown\s+-[a-zA-Z]*R[a-zA-Z]*\b", "递归改权限/属主"),
     (r"(^|[;&|]\s*)sudo\b", "sudo 提权"),
-    (r"\bgit\b(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)\S+)*\s+(?:push\s+(?:-\w*f\w*|--force)\b|reset\s+--hard\b|clean\s+-\w*f\b|filter-branch\b|filter-repo\b|reflog\s+expire\b)", "git 强推/硬重置/强制清理/改写历史"),
+    (r"\bgit\b(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)\S+)*\s+(?:push\s+(?:-\w*f\w*|--force)\b|reset\s+--hard\b|clean\s+-\w*f\w*\b|filter-branch\b|filter-repo\b|reflog\s+expire\b)", "git 强推/硬重置/强制清理/改写历史"),
     (_P_FIND_DEL, "find 在系统路径上删除（-delete / -exec rm）"),
     (_P_INPLACE, "原地改写系统文件（sed -i / perl -pi）"),
     (_P_TEE, "tee 写入系统路径"),
