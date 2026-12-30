@@ -42,6 +42,20 @@ _P_WILDROOT = (
     r"\b(?:rm|Remove-Item|ri|del|erase|rmdir|rd)\b[^|;\n]*\s"
     r"(?:/-?\*|\*\.\*|[A-Za-z]:\\\*|\$env:USERPROFILE\\\*|~/\*|(?:\s|^)\./\*)\s*(?:$|[;&|\n'\"])"
 )
+# 系统受保护路径（POSIX，供 find / 原地改 / tee 规则复用）
+_ROOTS = (
+    r"(?:/(?:etc|usr|bin|sbin|lib[0-9]*|boot|var|opt|dev|proc|sys|root|System|Library|Applications)(?:[/\s'\"*]|$)"
+    r"|~(?=[/\s'\"]|$)|\$HOME\b|\$\{HOME\}|/(?=[\s*]|$))"
+)
+# find … -delete / -exec rm：受保护根上
+_P_FIND_DEL = r"(?:^|[;&|\n])\s*(?:sudo\s+)?" + r"find\b[^\n]*?" + _ROOTS + r"[^\n]*\s(?:-delete\b|-exec(?:dir)?\s+(?:rm|rmdir|unlink|shred)\b)"
+# 原地改系统文件：sed -i / perl -pi / ruby -i
+_P_INPLACE = (
+    r"(?:^|[;&|\n])\s*(?:sudo\s+)?(?:sed|gsed|perl|ruby)\b[^\n;|&]*\s(?:-[A-Za-z]*i|--in-place)"
+    r"[^\n;|&]*" + _ROOTS
+)
+# tee 写受保护路径
+_P_TEE = r"(?:^|[;&|\n])\s*(?:sudo\s+)?tee\b[^\n;|&]*\s" + _ROOTS
 # 解释器内嵌删除
 _P_INTERP = (
     r"\b(?:python3?|py|node|perl|ruby|powershell|pwsh)\b[^|;&\n]*\s"
@@ -53,7 +67,7 @@ _P_INTERP = (
 
 RULES = [
     (r"\brm\s+(-[\w-]+\s+)*-[\w]*[rf][\w]*", "递归/强制删除（rm -rf）"),
-    (r"\bdd\b[^;|&]*\bof=/dev/", "dd 直接写设备"),
+    (r"\bdd\b[^;|&]*\bof=/dev/|\bdd\b[^;|&]*\bof=/(?:etc|usr|boot|var|opt|proc|sys|root)/", "dd 直接写设备/系统路径"),
     (r"\b(mkfs(\.\w+)?|fdisk|parted|wipefs|losetup)\b", "磁盘格式化/分区操作"),
     (r"\b(shutdown|reboot|poweroff|halt|init\s+[06])\b", "关机/重启"),
     (r"\bkill\s+-9\b|\bkillall\b|\bpkill\b.*-9", "强制杀进程"),
@@ -62,7 +76,9 @@ RULES = [
     (r"\bchmod\s+-[a-zA-Z]*R[a-zA-Z]*\b|\bchown\s+-[a-zA-Z]*R[a-zA-Z]*\b", "递归改权限/属主"),
     (r"(^|[;&|]\s*)sudo\b", "sudo 提权"),
     (r"\bgit\s+(push\s+(-\w*f\w*|--force)\b|reset\s+--hard\b|clean\s+-\w*f)", "git 强推/硬重置/强制清理"),
-    (r">\s*/dev/sd|>\s*/etc/|>\s*/usr/|>\s*/boot/|>\s*/var/lib/", "重定向覆盖系统路径"),
+    (_P_FIND_DEL, "find 在系统路径上删除（-delete / -exec rm）"),
+    (_P_INPLACE, "原地改写系统文件（sed -i / perl -pi）"),
+    (_P_TEE, "tee 写入系统路径"),
     (r"\bmv\b[^;|&]*\s(/etc|/usr|/var|/boot)/", "移动/覆盖系统目录"),
     (r"\bmkfs|\bformat\b", "格式化"),
     (r"\b(?:mkfs|wipefs)\b", "格式化"),
@@ -90,6 +106,8 @@ SCRIPT_RULES = [
     (re.compile("(?i)" + _P_WIN), "操作/删除受保护系统路径（Windows/Program Files/用户目录等）"),
     (re.compile("(?i)" + _P_WILDROOT), "通配符删除根目录/家目录（/*、C:\\*、~/*）"),
     (re.compile(r"(?i)\b(shutil\.rmtree|rmtree\s*\()\s*\(?\s*['\"](/(?:etc|usr|bin|sbin|lib|boot|var|opt|dev|proc|sys|root|home)\b|[A-Za-z]:\\\\?(?:Windows|Program Files|ProgramData)\b)"), "脚本里 rmtree 系统目录"),
+    (re.compile(_P_FIND_DEL), "脚本里 find 删除系统路径"),
+    (re.compile(_P_INPLACE), "脚本里原地改写系统文件（sed -i / perl -pi）"),
 ]
 
 
@@ -105,6 +123,12 @@ def _check(text, rules):
 
 
 desc = _check(cmd, RULES)
+if not desc:
+    # 重定向覆盖系统路径：只查引号外文本（`echo "x > /etc/y"` 是数据不弹窗）
+    _masked = re.sub(r'"[^"\n]*"|\'[^\'\n]*\'', " ", cmd)
+    desc = _check(_masked, [(
+        r">>?\s*(?:/(?:etc|usr|boot|var|opt|proc|sys|root)(?:[/\s]|$)|/dev/(?!null|zero|stdout|stderr|tty|fd))",
+        "重定向覆盖系统路径")])
 if desc:
     print(json.dumps({"decision": "ask", "reason": f"命中危险规则：{desc}"}, ensure_ascii=False))
     sys.exit(0)

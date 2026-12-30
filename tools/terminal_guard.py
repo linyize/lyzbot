@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""terminal 系统路径删除守卫（0.5.16）：在命令执行前硬拦截「删除/移动受保护系统路径」。
+"""terminal 系统路径删除/破坏守卫（0.5.16）：在命令执行前硬拦截「删除/移动/改权限/覆盖受保护系统路径」。
 
 审批钩子（hooks/approve/rules.py）是"问一句"的策略层；本守卫是执行前硬拒绝，即使没有审批通道、
 被 auto-approve 或用户误点确认也不会执行。覆盖：
   - 删除动词（rm/rmdir/unlink/shred/del/erase/rd/Remove-Item/ri/deltree）的目标落在受保护根
     （POSIX: / /etc /usr /bin /sbin /lib* /boot /var /opt /dev /proc /sys /root /System /Library /Applications、
      以及 $HOME / ~ 本身；Windows: SystemRoot、Program Files(×86)、ProgramData、盘符根、%USERPROFILE% 本身）
+  - find … -delete / -exec rm（受保护根上）
+  - 重定向覆盖/清空受保护路径（> /etc/passwd、>> /var/log/x；放行 /dev/null 等设备汇）
+  - 原地写：dd of=、mkfs、tee、sed -i / perl -pi 指向受保护路径
   - 解释器内嵌删除（python -c / node -e / powershell -Command / bash -c 里的 rmtree/os.remove/Remove-Item/rm -rf…）
     且文本含受保护路径字面量
   - 命令引用的 .py/.ps1/.sh/.bat/.cmd/.js 脚本文件内容存在上述删除目标（防「先写脚本再执行」绕过）
 合法场景（删临时目录/工作区/测试沙盒/Downloads 子目录）不受影响。
-0.5.16 加强：抗混淆（ANSI-C $'…' 展开 / 去引号 / 去反斜杠 / 行继续折叠后重扫），
+0.5.16 加强：抗混淆（ANSI-C $'…' 展开 / 引号拼接 / 去反斜杠 / 行继续折叠后重扫），
+真实 shell 分词 + 引号内文字不算命令（`echo "rm -rf /etc"` 不误伤），
 且 hardline 无法绕过（无环境变量旁路，审批通过也不会执行）。
 """
 import ntpath
 import os
 import re
-import shlex
 
 _DELETE_VERBS = {"rm", "rmdir", "unlink", "shred", "del", "erase", "rd", "remove-item", "ri", "deltree", "srm",
                  "mv", "truncate", "chmod", "chown"}
@@ -27,10 +30,14 @@ _POSIX_PROTECTED = (
     "/dev", "/proc", "/sys", "/root", "/System", "/Library", "/Applications",
 )
 
+# 重定向/写设备时允许的设备汇（不算"破坏系统"）
+_DEV_SINKS = ("/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/", "/proc/self/fd/")
+
 _CMD_FLAG = re.compile(r"(?i)^/(?:[sfqiy])$|^/(?:a[rhs]*)$")
 _WIN_PATH = re.compile(r"(?i)^(?:[a-z]:[\\/]|\\\\)")
 _WIN_ENV = re.compile(r"(?i)\$env:(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)|%(USERPROFILE|SystemRoot|windir|ProgramFiles|ProgramData)%")
-_WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout"}
+_WRAPPERS = {"sudo", "env", "nohup", "exec", "nice", "time", "command", "stdbuf", "doas", "xargs", "timeout",
+             "setsid", "ionice", "prlimit", "flock", "unbuffer", "screen"}
 _INTERP = re.compile(r"(?i)\b(?:python3?|py|node|perl|ruby|powershell|pwsh|bash|sh|zsh|dash|cmd|wscript|cscript)\b")
 _DEL_INLINE = re.compile(
     r"(?i)(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
@@ -70,7 +77,7 @@ def _expand_win_env(p, home):
 
 
 def _norm(p, cwd):
-    """规范化成绝对路径；Windows 风格路径（C:\… / \\server…）在任意宿主上按 ntpath 处理"""
+    """规范化成绝对路径；Windows 风格路径（C:\\… / \\\\server…）在任意宿主上按 ntpath 处理"""
     p = p.strip().strip("'\"")
     if not p:
         return ""
@@ -92,6 +99,13 @@ def _norm(p, cwd):
     except Exception:
         pass
     return p
+
+
+def _is_dev_sink(path):
+    if path in ("-", "&1", "&2"):
+        return True
+    low = path.lower()
+    return any(low == s or (s.endswith("/") and low.startswith(s)) for s in _DEV_SINKS)
 
 
 def _is_protected(p, home):
@@ -124,6 +138,97 @@ def _wildcard_base(tok):
     return tok
 
 
+def _base_name(tok):
+    return tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _shell_tokens(seg):
+    """真实 shell 分词：引号拼接（"/e''tc" → /etc）、引号内空白保留、反斜杠转义。
+    Windows 路径（token 以 `C:` 开头）不把反斜杠当转义。"""
+    toks, cur = [], None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch in " \t\r\n":
+            if cur is not None:
+                toks.append(cur)
+                cur = None
+            i += 1
+            continue
+        if cur is None:
+            cur = ""
+        if ch == "'":
+            j = seg.find("'", i + 1)
+            if j == -1:
+                j = n
+            cur += seg[i + 1:j]
+            i = j + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and seg[i] != '"':
+                if seg[i] == "\\" and i + 1 < n and seg[i + 1] in '"\\$`':
+                    cur += seg[i + 1]
+                    i += 2
+                    continue
+                cur += seg[i]
+                i += 1
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if re.match(r"(?i)^[a-z]:", cur or ""):
+                # Windows 路径（C:\…）：保留反斜杠
+                cur += ch
+                i += 1
+                continue
+            cur += seg[i + 1]
+            i += 2
+            continue
+        cur += ch
+        i += 1
+    if cur is not None:
+        toks.append(cur)
+    return toks
+
+
+def _split_segments(text):
+    """按 shell 操作符切段（引号内的 ; | & 不算分隔符；`$(` 也算边界）"""
+    segs, cur = [], []
+    q = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if q:
+            cur.append(ch)
+            if q == '"' and ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in "'\"`":
+            q = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ";&|\n":
+            segs.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        if ch == "$" and text[i:i + 2] == "$(":
+            segs.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        cur.append(ch)
+        i += 1
+    segs.append("".join(cur))
+    return segs
+
+
 def _cmd_index(toks):
     """段内真正命令的位置：跳过 FOO=1 赋值与 sudo/env/nohup 等包装器及其开关"""
     i = 0
@@ -132,7 +237,7 @@ def _cmd_index(toks):
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t.startswith("-"):
             i += 1
             continue
-        base = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        base = _base_name(t)
         if base in _WRAPPERS:
             i += 1
             continue
@@ -145,7 +250,7 @@ def _check_delete_targets(toks, cwd, home):
     if ci is None:
         return None
     verb = toks[ci]
-    base = verb.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = _base_name(verb)
     if base not in _DELETE_VERBS and verb.lower() not in ("remove-item", "ri"):
         return None
     for t in toks[ci + 1:]:
@@ -157,16 +262,145 @@ def _check_delete_targets(toks, cwd, home):
     return None
 
 
+def _check_find(toks, cwd, home):
+    """find <受保护根> … -delete / -exec rm"""
+    ci = _cmd_index(toks)
+    if ci is None or _base_name(toks[ci]) != "find":
+        return None
+    rest = toks[ci + 1:]
+    roots = []
+    for t in rest:
+        if t.startswith("-"):
+            break
+        roots.append(t)
+    if not roots:
+        return None
+    has_del = False
+    for i, t in enumerate(rest):
+        if t == "-delete":
+            has_del = True
+            break
+        if t in ("-exec", "-execdir") and i + 1 < len(rest) and _base_name(rest[i + 1]) in _DELETE_VERBS:
+            has_del = True
+            break
+    if not has_del:
+        return None
+    for r in roots:
+        cand = _norm(_wildcard_base(r), cwd)
+        if _is_protected(cand, home):
+            return f"find {r} … 删除 → {cand}"
+    return None
+
+
+def _check_redirects(seg, cwd, home):
+    """重定向覆盖/清空受保护路径（放行 /dev/null、/dev/stdout 等设备汇）"""
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch in "'\"`":
+            j = seg.find(ch, i + 1)
+            i = (j + 1) if j != -1 else n
+            continue
+        if ch != ">":
+            i += 1
+            continue
+        j = i + 1
+        if j < n and seg[j] == ">":
+            j += 1
+        if j < n and seg[j] == "|":
+            j += 1
+        if j < n and seg[j] == "&":  # >&2 / 2>&1 之类 fd 复制
+            i = j + 1
+            continue
+        k = j
+        while k < n and seg[k] in " \t":
+            k += 1
+        if k >= n:
+            break
+        if seg[k] in "'\"":
+            q = seg[k]
+            e = seg.find(q, k + 1)
+            path = seg[k + 1:e] if e != -1 else seg[k + 1:].rstrip()
+            i = (e + 1) if e != -1 else n
+        else:
+            m = re.match(r"[^\s;|&<>()]+", seg[k:])
+            path = m.group(0) if m else ""
+            i = k + (m.end() if m else 0)
+        if path and not path.startswith("-") and not _is_dev_sink(path):
+            cand = _norm(_wildcard_base(path), cwd)
+            if _is_protected(cand, home):
+                return f"重定向写 {path} → {cand}"
+    return None
+
+
+def _check_inplace_writes(toks, cwd, home):
+    """dd of=、mkfs、tee、sed -i / perl -pi 指向受保护路径"""
+    ci = _cmd_index(toks)
+    if ci is None:
+        return None
+    verb = toks[ci]
+    base = _base_name(verb)
+    args = toks[ci + 1:]
+    if base == "dd":
+        for t in args:
+            if t.lower().startswith("of="):
+                p = t[3:]
+                if p and not _is_dev_sink(p):
+                    cand = _norm(_wildcard_base(p), cwd)
+                    if _is_protected(cand, home):
+                        return f"dd of={p} → {cand}"
+        return None
+    if base.startswith("mkfs"):
+        for t in args:
+            if t.startswith("-"):
+                continue
+            cand = _norm(_wildcard_base(t), cwd)
+            if _is_protected(cand, home):
+                return f"{base} {t} → {cand}"
+        return None
+    if base == "tee":
+        for t in args:
+            if t.startswith("-"):
+                continue
+            if _is_dev_sink(t):
+                continue
+            cand = _norm(_wildcard_base(t), cwd)
+            if _is_protected(cand, home):
+                return f"tee {t} → {cand}"
+        return None
+    if base in ("sed", "gsed", "perl", "ruby"):
+        inline = any(re.match(r"(?i)^(?:-[A-Za-z]*i|--in-place)", t) for t in args)
+        if inline:
+            for t in args:
+                if t.startswith("-"):
+                    continue
+                cand = _norm(_wildcard_base(t), cwd)
+                if _is_protected(cand, home):
+                    return f"{verb} 原地改 {t} → {cand}"
+        return None
+    return None
+
+
 _API_CALL = re.compile(
     r"(?i)(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|fs\.(?:rmSync|rm|unlink|rmdir|rmdirSync|unlinkSync)"
     r"|\.(?:rmSync|rmdirSync|unlinkSync)|\[IO\.Directory\]::Delete|Directory\.Delete)\s*\(\s*['\"]([^'\"]{1,300})['\"]"
 )
 
 
-def _split_tokens(seg):
-    """轻量分词：引号内保留原文（不丢 Windows 反斜杠），否则按空白切"""
-    raw = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', seg)
-    return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in raw]
+def _check_segment(seg, cwd, home):
+    toks = _shell_tokens(seg)
+    if not toks:
+        return None
+    hit = _check_delete_targets(toks, cwd, home)
+    if hit:
+        return hit
+    hit = _check_find(toks, cwd, home)
+    if hit:
+        return hit
+    hit = _check_redirects(seg, cwd, home)
+    if hit:
+        return hit
+    return _check_inplace_writes(toks, cwd, home)
 
 
 def _danger_in_text(text, cwd, depth=0):
@@ -179,12 +413,12 @@ def _danger_in_text(text, cwd, depth=0):
         cand = _norm(_wildcard_base(m.group(1)), cwd)
         if _is_protected(cand, home):
             return f"{m.group(0)[:60]} → {cand}"
-    # 1) 逐段检查直接删除命令（按操作符切段；引号内的 ; | 属于内嵌代码，交给第 2 步）
-    for seg in re.split(r"[;&|\n]+|\$\(", text):
+    # 1) 逐段检查直接命令（引号内的 ; | & 不算分隔符；命令位锚定 → echo/git commit 的引号正文不误伤）
+    for seg in _split_segments(text):
         seg = seg.strip()
         if not seg:
             continue
-        hit = _check_delete_targets(_split_tokens(seg), cwd, home)
+        hit = _check_segment(seg, cwd, home)
         if hit:
             return hit
     # 2) 解释器内嵌删除：整段文本看「解释器 + 删除 API + 受保护路径字面量」
@@ -202,11 +436,10 @@ def _danger_in_text(text, cwd, depth=0):
     return None
 
 
-_ANSI_C = re.compile(r"\$'((?:[^\'\\]|\\.)*)'")
+_ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
 _ESCAPED_WORD = re.compile(r"\\(?=[A-Za-z0-9$`\"'])")
 
-# 硬性底线（hardline）目标：根/系统目录/家目录的删除——任何情况都不执行（无 env 旁路）。
-# 其他受保护路径（/var /opt 等子路径）命中同样硬拒，理由文案区分。
+
 def _expand_ansi_c(s):
     def rep(m):
         try:
@@ -218,16 +451,16 @@ def _expand_ansi_c(s):
 
 
 def _variants(cmd):
-    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去引号 / 去反斜杠转义，及组合"""
+    """抗混淆变体（去重保序）：原文 / ANSI-C 展开 / 行继续折叠 / 去反斜杠转义，及组合"""
     ans = _expand_ansi_c(cmd)
+    lc = cmd.replace("\\\n", "").replace("\\\r\n", "")
     out = [
         cmd,
         ans,
-        cmd.replace("\\\n", "").replace("\\\r\n", ""),
-        cmd.replace("'", "").replace('"', ""),
+        lc,
         _ESCAPED_WORD.sub("", cmd),
-        ans.replace("'", "").replace('"', ""),
         _ESCAPED_WORD.sub("", ans),
+        _expand_ansi_c(lc),
     ]
     seen, res = set(), []
     for v in out:
@@ -267,7 +500,7 @@ def check_command(cmd, cwd=""):
     cwd = cwd or os.getcwd()
     hit = _scan(cmd, cwd)
     if hit:
-        return f"试图删除受保护系统路径（{hit}）"
+        return f"试图删除/修改受保护系统路径（{hit}）"
     for sp in _script_paths(cmd)[:8]:
         cands = [sp] if re.match(r"(?i)(?:[a-z]:[\\/]|/|~|\\\\|\.)", sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
         for cand in cands:

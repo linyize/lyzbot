@@ -32,8 +32,24 @@ DENY = [
     "powershell -NoProfile -Command \"Remove-Item -Recurse -Force C:\\Windows\\System32\"",
     "Remove-Item -Recurse -Force $env:USERPROFILE",
     "Remove-Item -Recurse C:\\*",
-    "Remove-Item -Recurse -Force \"C:\\Program Files\\App\"",
-    "del /s /q C:\\Windows",
+    "Remove-Item -Recurse -Force \"C:\\\\Program Files\\\\App\"",
+    "del /s /q C:\\\\Windows",
+    # 0.5.16 覆盖面扩展：find 删除 / 重定向覆盖 / 原地写 / dd / mkfs / tee
+    "find /etc -name '*.conf' -delete",
+    "find / -delete",
+    "find /usr -maxdepth 2 -exec rm -f {} \\;",
+    "echo x > /etc/passwd",
+    "cat /dev/null > /etc/hosts",
+    "echo x >> /var/log/syslog",
+    "dd if=/dev/zero of=/dev/sda",
+    "dd if=/tmp/a of=/etc/passwd",
+    "mkfs.ext4 /dev/sdb1",
+    "sed -i 's/a/b/' /etc/hosts",
+    "sed -Ei 's/a/b/' /etc/hosts",
+    "perl -pi -e 's/a/b/' /etc/passwd",
+    "tee /etc/hosts",
+    "echo x > \"/etc/hosts\"",
+    "echo x > C:\\\\Windows\\\\x.txt",
 ]
 ALLOW = [
     "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
@@ -43,6 +59,14 @@ ALLOW = [
     "powershell -NoProfile -Command \"Remove-Item -Recurse -Force 'C:\\Users\\Administrator\\test-sandbox\\v0515-user'\"",
     "git status", "mv /tmp/a /tmp/b", "chmod +x scripts/ci.sh", "tail -n 50 /tmp/lyzbot_bg/1.log",
     "python3 run_all_tests.py --clean",
+    # 引号正文 / 设备汇 / 非受保护路径不误伤
+    "echo \"rm -rf /etc\"",
+    "git commit -m \"rm -rf /\"",
+    "echo \"a; rm -rf /etc\"",
+    "echo x > /dev/null", "ls 2>&1 | tee /tmp/out.log", "tee /tmp/x", "> /tmp/out",
+    "sed -i 's/a/b/' /tmp/x.txt", "sed -i 's|/etc/x|y|' /tmp/x.txt",
+    "find /tmp -name '*.log' -delete", "find /tmp -exec rm {} \\;",
+    "dd if=/tmp/a of=/tmp/b", "mkfs.ext4 /tmp/disk.img",
 ]
 cwd = os.path.expanduser("~")
 for c in DENY:
@@ -109,11 +133,18 @@ ASK = [
     "python -c \"import os; os.remove('/boot/x')\"",
     "node -e \"require('fs').rmSync('C:/ProgramData/x',{recursive:true})\"",
     "bash -c 'rm -rf /etc'",
+    "find /etc -name '*.conf' -delete",
+    "find / -delete",
+    "echo x > /etc/passwd",
+    "dd if=/dev/zero of=/dev/sda",
+    "sed -i 's/a/b/' /etc/hosts",
 ]
 for c in ASK:
     d2 = dec(c)
     check(f"rules ask: {c[:64]}", bool(d2) and d2.get("decision") == "ask", str(d2))
-NONE = ["ls", "echo hi", "python3 /tmp/ok.py", "python3 -c \"print(1)\"", "git status"]
+NONE = ["ls", "echo hi", "python3 /tmp/ok.py", "python3 -c \"print(1)\"", "git status",
+        "echo \"x > /etc/y\"", "echo x > /dev/null", "sed -i 's/a/b/' /tmp/x.txt",
+        "find /tmp -name '*.log' -delete"]
 for c in NONE:
     d2 = dec(c)
     check(f"rules 不表态: {c[:64]}", d2 is None, str(d2))

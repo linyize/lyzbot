@@ -11,6 +11,11 @@
   - **`templates/hooks/approve/rules.py` 增强**：新增 4 类 ask 规则——受保护系统路径的操作（POSIX/Windows 各一条）、通配符删根/家目录、解释器内嵌删除（含 node `fs.rmSync` 等）；命令引用的脚本文件会读其内容过一遍系统路径类规则（`SCRIPT_RULES` 子集，脚本里正常 `os.remove(临时文件)` 不弹窗）
   - **新回归脚本 `tests/verify_terminal_guard.sh`**（ci 自动纳入）：68 项断言——20 条应拒/14 条应放行命令、10 条抗混淆拒绝、2 条 hardline 无旁路、脚本内容拒绝与放行、rules.py 的 ask/不表态/脚本内容命中
   - 说明：审批钩子是"问一句"的策略层；`terminal_guard` 是执行前硬拒绝，即使无审批通道 / auto-approve / 误点确认也不会执行
+  - **覆盖面扩展 + 降误报（对照 Hermes approval/detection 补齐）**：
+    - 新增硬拒/ask 类别：`find <受保护根> … -delete / -exec rm`；重定向覆盖/清空受保护路径（`> /etc/passwd`、`>> /var/log/x`，`/dev/null` `/dev/stdout` 等设备汇放行）；原地写（`sed -i`、`perl -pi`、`ruby -i`）；`dd of=`、`mkfs*`、`tee` 指向受保护路径；`_WRAPPERS` 扩到 setsid/ionice/prlimit/flock/unbuffer/screen
+    - 真实 shell 分词（引号拼接 `"/e''tc"`→/etc、引号内空白、反斜杠转义、Windows `C:\…` 保留反斜杠）+ 引号感知切段（引号内 `; | &` 不算分隔符）；去掉「整串去引号」变体（`echo "a; rm -rf /etc"`、`git commit -m "rm -rf /"` 不再误报，引号正文只作数据）；`rules.py` 的重定向规则改在引号屏蔽文本上匹配
+    - `rules.py` 同步加 find -delete / 原地改写 / tee 规则（+ SCRIPT_RULES），`dd of=` 扩展到系统路径
+    - verify_terminal_guard.sh 68 → 105 项断言
 
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：
