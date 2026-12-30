@@ -5,7 +5,14 @@
 #
 # 当前策略：只对 terminal 命令里的危险模式表态 "ask"（弹确认卡片，带理由）；其余不干涉。
 # 想更严格可把 "ask" 改 "deny"（直接拒绝）；想放行某些危险操作可加 allow 规则。
-import sys, json, re
+#
+# 0.5.16 起加强：
+#   1) 受保护系统路径的删除/移动/改权限（/etc /usr /boot ~ 根、C:\Windows、Program Files、
+#      $env:USERPROFILE、/* 或 C:\* 通配根）→ ask
+#   2) 解释器内嵌删除（python -c "shutil.rmtree(...)"、node -e "fs.rmSync(...)"）→ ask
+#   3) 命令里引用的 .py/.ps1/.sh/.bat/.cmd/.js 脚本文件，读其内容过一遍同样的危险规则 → ask
+#      （只看命令行文本会被"先写脚本再执行"绕过）
+import sys, json, re, os
 
 req = json.loads(sys.stdin.read() or "{}")
 tool = req.get("tool", "")
@@ -14,8 +21,38 @@ if tool != "terminal":
     sys.exit(0)
 cmd = args.get("command", "") or ""
 
+# 系统受保护路径删除/改动（POSIX）
+_P_SYS = (
+    r"\b(?:rm|rmdir|unlink|shred|truncate|mv|chmod|chown)\b[^;|&\n]*\s"
+    r"(?:/(?:etc|usr|bin|sbin|lib|lib32|lib64|boot|var|opt|dev|proc|sys|root|home|System|Library|Applications)(?:/|\s|\*|$|['\"])"
+    r"|\s/\*(?:\s|$|['\"])"
+    r"|\s~(?:\s|/|\*|$|['\"])"
+    r"|(?:\s|^)\$HOME(?:\s|/|\*|$))"
+)
+# 系统受保护路径删除（Windows）
+_P_WIN = (
+    r"\b(?:Remove-Item|ri|del|erase|rmdir|rd)\b[^|;\n]*\s"
+    r"(?:[A-Za-z]:\\?(?:windows|program files(?: \(x86\))?|programdata)(?:\\|\s|\*|$|['\"])"
+    r"|\$env:(?:SystemRoot|windir|USERPROFILE|ProgramFiles|ProgramFiles\(x86\)|ProgramData)\b"
+    r"|%(?:SystemRoot|windir|USERPROFILE|ProgramFiles|ProgramData)%"
+    r"|[A-Za-z]:\\\*(?:\s|$))"
+)
+# 通配符删根/家目录
+_P_WILDROOT = (
+    r"\b(?:rm|Remove-Item|ri|del|erase|rmdir|rd)\b[^|;\n]*\s"
+    r"(?:/-?\*|\*\.\*|[A-Za-z]:\\\*|\$env:USERPROFILE\\\*|~/\*|(?:\s|^)\./\*)\s*(?:$|[;&|\n'\"])"
+)
+# 解释器内嵌删除
+_P_INTERP = (
+    r"\b(?:python3?|py|node|perl|ruby|powershell|pwsh)\b[^|;&\n]*\s"
+    r"(?:-c|-e|--eval|-Command|-EncodedCommand)\b[^|&\n]*"
+    r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmtree\s*\(|\.unlink\s*\(|"
+    r"fs\.(?:rmSync|rm|unlink|rmdir|rmdirSync|unlinkSync)|\.(?:rmSync|rmdirSync|unlinkSync)|Remove-Item\b|\[IO\.Directory\]::Delete|"
+    r"Directory\.Delete)"
+)
+
 RULES = [
-    (r"\brm\s+(-\w+\s+)*-\w*[rf]\w*", "递归/强制删除（rm -rf）"),
+    (r"\brm\s+(-[\w-]+\s+)*-[\w]*[rf][\w]*", "递归/强制删除（rm -rf）"),
     (r"\bdd\b[^;|&]*\bof=/dev/", "dd 直接写设备"),
     (r"\b(mkfs(\.\w+)?|fdisk|parted|wipefs|losetup)\b", "磁盘格式化/分区操作"),
     (r"\b(shutdown|reboot|poweroff|halt|init\s+[06])\b", "关机/重启"),
@@ -28,6 +65,12 @@ RULES = [
     (r">\s*/dev/sd|>\s*/etc/|>\s*/usr/|>\s*/boot/|>\s*/var/lib/", "重定向覆盖系统路径"),
     (r"\bmv\b[^;|&]*\s(/etc|/usr|/var|/boot)/", "移动/覆盖系统目录"),
     (r"\bmkfs|\bformat\b", "格式化"),
+    (r"\b(?:mkfs|wipefs)\b", "格式化"),
+    # —— 受保护系统路径 / 间接删除 ——
+    (_P_SYS, "操作/删除受保护系统路径（/etc /usr /boot ~ / 等）"),
+    (r"(?i)" + _P_WIN, "操作/删除受保护系统路径（Windows/Program Files/用户目录等）"),
+    (r"(?i)" + _P_WILDROOT, "通配符删除根目录/家目录（/*、C:\\*、~/*）"),
+    ("(?i)" + _P_INTERP, "解释器内嵌删除（python -c 里 rmtree/os.remove 等）"),
     # —— Windows（PowerShell / cmd）——
     (r"(?i)\bRemove-Item\b[^|;]*\s-(?:Recurse|r)\b", "递归删除（Remove-Item -Recurse）"),
     (r"(?i)\b(?:Remove-Item|del|erase)\b[^|;]*\s-Force\b", "强制删除（Remove-Item -Force）"),
@@ -39,8 +82,52 @@ RULES = [
     (r"(?i)\bInvoke-Expression\b|\biex\b\s|-EncodedCommand\b", "动态执行/编码命令（Invoke-Expression/-EncodedCommand）"),
     (r"(?i)\b(?:Stop-Computer|Restart-Computer)\b|\bshutdown\s+/[rs]\b", "关机/重启（Windows）"),
 ]
-for pat, desc in RULES:
-    if re.search(pat, cmd):
-        print(json.dumps({"decision": "ask", "reason": f"命中危险规则：{desc}"}, ensure_ascii=False))
-        sys.exit(0)
+
+# 脚本内容审查用的规则子集：只看「删/改系统受保护路径」「通配符删根」「删注册表/服务/磁盘」
+# （脚本里合法地 os.unlink(临时文件) 这类不在此列，避免日常任务被反复弹窗）
+SCRIPT_RULES = [
+    (re.compile(_P_SYS), "操作/删除受保护系统路径（/etc /usr /boot ~ / 等）"),
+    (re.compile("(?i)" + _P_WIN), "操作/删除受保护系统路径（Windows/Program Files/用户目录等）"),
+    (re.compile("(?i)" + _P_WILDROOT), "通配符删除根目录/家目录（/*、C:\\*、~/*）"),
+    (re.compile(r"(?i)\b(shutil\.rmtree|rmtree\s*\()\s*\(?\s*['\"](/(?:etc|usr|bin|sbin|lib|boot|var|opt|dev|proc|sys|root|home)\b|[A-Za-z]:\\\\?(?:Windows|Program Files|ProgramData)\b)"), "脚本里 rmtree 系统目录"),
+]
+
+
+def _check(text, rules):
+    for pat, desc in rules:
+        try:
+            hit = re.search(pat, text) if isinstance(pat, str) else pat.search(text)
+        except re.error:
+            continue
+        if hit:
+            return desc
+    return None
+
+
+desc = _check(cmd, RULES)
+if desc:
+    print(json.dumps({"decision": "ask", "reason": f"命中危险规则：{desc}"}, ensure_ascii=False))
+    sys.exit(0)
+
+# 命令里引用的脚本文件（.py/.ps1/.sh/.bat/.cmd/.js）：读内容过系统路径类规则
+SCRIPTS = re.findall(r"[^\s'\"`;|&<>()]+\.(?:py|ps1|sh|bat|cmd|js)\b", cmd, flags=re.I)
+if SCRIPTS:
+    cwd = args.get("cwd") or os.getcwd()
+    for sp in SCRIPTS[:8]:
+        cands = [sp] if os.path.isabs(sp) else [os.path.join(cwd, sp), os.path.join(os.getcwd(), sp)]
+        for cand in cands:
+            try:
+                if os.path.isfile(cand) and os.path.getsize(cand) <= 1024 * 1024:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                        body = f.read(200000)
+                    d2 = _check(body, SCRIPT_RULES)
+                    if d2:
+                        print(json.dumps({"decision": "ask",
+                                          "reason": f"脚本内容命中危险规则（{os.path.basename(cand)}）：{d2}"},
+                                         ensure_ascii=False))
+                        sys.exit(0)
+                    break
+            except OSError:
+                continue
+
 sys.exit(0)

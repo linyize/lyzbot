@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# terminal 系统路径删除守卫 + smart approval 规则（0.5.16）：
+#   - tools/terminal_guard.py：删/改受保护系统路径（含内嵌删除、脚本内容、Windows 风格路径）硬拒绝
+#   - templates/hooks/approve/rules.py：同类命令 + 脚本内容 → ask
+set -u
+R="$(cd "$(dirname "$0")/.." && pwd)"
+python3 - "$R" <<'PY'
+import json, os, subprocess, sys, tempfile
+
+R = sys.argv[1]
+fail = []
+
+
+def check(label, cond, detail=""):
+    if cond:
+        print(f"✅ {label}")
+    else:
+        print(f"❌ {label} {detail}")
+        fail.append(label)
+
+
+sys.path.insert(0, os.path.join(R, "tools"))
+import terminal_guard as g  # noqa: E402
+
+DENY = [
+    "rm -rf /etc", "rm -rf /usr/bin", "rm -rf /", "rm -rf /*", "rm -rf ~", "rm -rf $HOME", "rm -rf ~/*",
+    "sudo rm -rf /boot", "FOO=1 rm -r /var", "rm -rf /etc/nginx", "mv /etc/hosts /tmp/h", "chmod -R 000 /etc",
+    "python3 -c \"import shutil; shutil.rmtree('/etc/x')\"",
+    "bash -c 'rm -rf /usr/local'",
+    "python -c \"import os; os.remove('/boot/x')\"",
+    "node -e \"require('fs').rmSync('C:/ProgramData/x',{recursive:true})\"",
+    "powershell -NoProfile -Command \"Remove-Item -Recurse -Force C:\\Windows\\System32\"",
+    "Remove-Item -Recurse -Force $env:USERPROFILE",
+    "Remove-Item -Recurse C:\\*",
+    "Remove-Item -Recurse -Force \"C:\\Program Files\\App\"",
+    "del /s /q C:\\Windows",
+]
+ALLOW = [
+    "rm -rf /tmp/foo/bar", "rm -rf ~/Downloads/tmp", "rm -rf ./build", "rm -rf build/*",
+    "echo rm -rf /etc", "grep -rn 'rm -rf /etc' notes.txt",
+    "python3 -c \"import shutil; shutil.rmtree('/tmp/x')\"",
+    "Remove-Item -Recurse -Force 'C:\\sandbox\\work\\deltest'",
+    "powershell -NoProfile -Command \"Remove-Item -Recurse -Force 'C:\\Users\\Administrator\\test-sandbox\\v0515-user'\"",
+    "git status", "mv /tmp/a /tmp/b", "chmod +x scripts/ci.sh", "tail -n 50 /tmp/lyzbot_bg/1.log",
+    "python3 run_all_tests.py --clean",
+]
+cwd = os.path.expanduser("~")
+for c in DENY:
+    r = g.check_command(c, cwd=cwd)
+    check(f"guard 拒绝: {c[:64]}", bool(r), str(r))
+for c in ALLOW:
+    r = g.check_command(c, cwd=cwd)
+    check(f"guard 放行: {c[:64]}", not r, str(r))
+
+# 脚本内容（先写脚本再执行）
+d = tempfile.mkdtemp(prefix="lzguard_")
+bad_sh = os.path.join(d, "cleanup.sh")
+with open(bad_sh, "w") as f:
+    f.write("#!/bin/sh\nrm -rf /etc/nginx\n")
+r = g.check_command(f"sh {bad_sh}", cwd=d)
+check("guard 拒绝脚本内容里的系统路径删除", bool(r) and "cleanup.sh" in (r or ""), str(r))
+r2 = g.check_command("sh cleanup.sh", cwd=d)  # 相对名 + cwd
+check("guard 拒绝相对路径脚本", bool(r2), str(r2))
+ok_py = os.path.join(d, "ok.py")
+with open(ok_py, "w") as f:
+    f.write("import os\nos.remove('/tmp/x')\nprint('ok')\n")
+check("guard 放行脚本里删 /tmp", not g.check_command(f"python3 {ok_py}", cwd=d), "")
+# 显式放行开关
+os.environ["LYZBOT_UNSAFE_ALLOW_DELETE"] = "1"
+check("LYZBOT_UNSAFE_ALLOW_DELETE=1 可放行", not g.check_command("rm -rf /etc", cwd=cwd), "")
+os.environ.pop("LYZBOT_UNSAFE_ALLOW_DELETE", None)
+
+# smart approval 规则
+RULES = os.path.join(R, "templates", "hooks", "approve", "rules.py")
+
+
+def dec(cmd, cwd=None):
+    args = {"command": cmd}
+    if cwd:
+        args["cwd"] = cwd
+    p = subprocess.run(["python3", RULES], input=json.dumps({"tool": "terminal", "arguments": args}),
+                       capture_output=True, text=True)
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+
+ASK = [
+    "rm -rf /etc", "mv /boot/x /tmp", "Remove-Item -Recurse C:\\*",
+    "Remove-Item -Recurse -Force $env:USERPROFILE", "del /s /q C:\\Windows",
+    "python3 -c \"import shutil; shutil.rmtree('/etc')\"",
+    "python3 -c \"import shutil; shutil.rmtree('C:\\\\Windows')\"",
+    "python -c \"import os; os.remove('/boot/x')\"",
+    "node -e \"require('fs').rmSync('C:/ProgramData/x',{recursive:true})\"",
+    "bash -c 'rm -rf /etc'",
+]
+for c in ASK:
+    d2 = dec(c)
+    check(f"rules ask: {c[:64]}", bool(d2) and d2.get("decision") == "ask", str(d2))
+NONE = ["ls", "echo hi", "python3 /tmp/ok.py", "python3 -c \"print(1)\"", "git status"]
+for c in NONE:
+    d2 = dec(c)
+    check(f"rules 不表态: {c[:64]}", d2 is None, str(d2))
+ps1 = os.path.join(d, "cleanup.ps1")
+with open(ps1, "w") as f:
+    f.write("Remove-Item -Recurse -Force C:\\Windows\\System32\n")
+d2 = dec(f"powershell -NoProfile -ExecutionPolicy Bypass -File {ps1}", cwd=d)
+check("rules 脚本内容命中 → ask", bool(d2) and d2.get("decision") == "ask" and "cleanup.ps1" in d2.get("reason", ""), str(d2))
+d2 = dec(f"python3 {ok_py}", cwd=d)
+check("rules 正常脚本不表态", d2 is None, str(d2))
+
+if fail:
+    print(f"\n❌ terminal_guard/approval 规则测试失败 {len(fail)} 项")
+    raise SystemExit(1)
+print("\n✅ terminal_guard + 审批规则 全部通过")
+PY

@@ -188,6 +188,21 @@ def main():
     cwd = args.get("cwd") or (st.get("cwd") if not WIN else None) or os.path.expanduser("~")
     if not os.path.isdir(cwd):
         cwd = os.path.expanduser("~")
+    # 系统路径删除守卫（0.5.16）：硬拒绝删除/改写受保护系统目录的命令（含脚本内容、内嵌删除）
+    try:
+        _d = os.path.dirname(os.path.abspath(__file__))
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        import terminal_guard
+        _deny = terminal_guard.check_command(cmd, cwd)
+        if _deny:
+            return {"type": "result", "ok": False, "text": (
+                f"⛔ terminal 已拒绝：{_deny}。删除请写明工作区/临时目录下的具体子目录；"
+                "确需删除系统路径时显式设置 LYZBOT_UNSAFE_ALLOW_DELETE=1")}
+    except ImportError:
+        pass
+    except Exception:
+        pass
     snap = {} if WIN else load_snapshot()
     env = dict(os.environ)
     if snap.get("PATH"):

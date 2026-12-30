@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Security
+- **防误删系统文件（Windows 测试事故复盘后的加固）**：
+  - **新增 `tools/terminal_guard.py`**：`terminal` 命令执行前硬拒绝「删除/移动/改权限受保护系统路径」——POSIX: `/ /etc /usr /bin /sbin /lib* /boot /var /opt /dev /proc /sys /root /System /Library /Applications` 及 `$HOME`/`~` 本身；Windows: `SystemRoot`、`Program Files(×86)`、`ProgramData`、盘符根 `C:\`、`%USERPROFILE%`/`$env:USERPROFILE` 本身。覆盖直接删除命令（rm/rmdir/mv/chmod/chown/truncate/del/rd/Remove-Item…，跳过 sudo/env 包装与 `FOO=1` 赋值，识别 `/*`、`~/*`、`C:\*` 通配根）、解释器内嵌删除（`python -c "shutil.rmtree(...)"`、`node -e "fs.rmSync(...)"`、`powershell -Command "Remove-Item ..."`、`bash -c "rm -rf ..."`）、以及命令引用的 `.py/.ps1/.sh/.bat/.cmd/.js` 脚本**内容**（防「先写脚本再执行」绕过）；`echo`/`grep` 里的危险文本不误伤；显式 `LYZBOT_UNSAFE_ALLOW_DELETE=1` 可放行
+  - **`templates/hooks/approve/rules.py` 增强**：新增 4 类 ask 规则——受保护系统路径的操作（POSIX/Windows 各一条）、通配符删根/家目录、解释器内嵌删除（含 node `fs.rmSync` 等）；命令引用的脚本文件会读其内容过一遍系统路径类规则（`SCRIPT_RULES` 子集，脚本里正常 `os.remove(临时文件)` 不弹窗）
+  - **新回归脚本 `tests/verify_terminal_guard.sh`**（ci 自动纳入）：57 项断言——20 条应拒/14 条应放行命令、脚本内容拒绝与放行、显式开关、rules.py 的 ask/不表态/脚本内容命中
+  - 说明：审批钩子是"问一句"的策略层；`terminal_guard` 是执行前硬拒绝，即使无审批通道 / auto-approve / 误点确认也不会执行
+
 ### Fixed
 - **Windows 测试报告（0.5.15）剩余缺陷修复**：
   - **R1 `search_files` 内置实现支持正则 + `target=files` 修复**：此前内置只做字面量匹配（`^alpha$`、`a.*`、`alpha|foo` 全无匹配），`target=files` 误用 `which("find")` 判定可用性——Windows 自带同名 `find.exe`（文本查找），被当成 POSIX find 调用导致全部"无匹配"。修：引入 `regex-automata`（已在依赖树中，离线可用）做行匹配器（非法正则退回字面量）；`target=files` 恒走纯 Rust 实现；+1 单测（正则锚点/字符类/点星/或/非法退回/关键词/glob）
