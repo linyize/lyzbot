@@ -9,46 +9,81 @@
 //! - 快照结构平台无关：`GET /api/env?node=<名>` 经 nodes.toml / link 链路代理即可看远程节点
 
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 快照缓存 TTL（秒）：TTL 内直接回缓存，过期才重新采集
+/// 快照缓存 TTL（秒）：TTL 内直接回缓存，过期后先回旧快照并后台重采（stale-while-revalidate）
 pub const ENV_TTL_SECS: u64 = 60;
 
-static CACHE: OnceLock<Mutex<Option<(u64, Value)>>> = OnceLock::new();
+/// 进程内快照缓存：`slot` = (采集时间, 快照)；`refreshing` = 后台重采进行中标志（防重入堆叠）
+pub struct CacheState {
+    slot: Mutex<Option<(u64, Value)>>,
+    refreshing: AtomicBool,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self { slot: Mutex::new(None), refreshing: AtomicBool::new(false) }
+    }
+}
+
+static CACHE: OnceLock<Arc<CacheState>> = OnceLock::new();
 
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// 取环境快照；`refresh=true` 忽略 TTL 立即重采（缓存同时更新）
+/// 取环境快照；`refresh=true` 忽略 TTL 立即同步重采（缓存同时更新）。
+/// 否则：TTL 内回缓存；TTL 过期但已有旧快照 → 立刻回旧快照（带 `stale: true`）并后台线程重采
+/// （Windows 冷采集 ~6s，不能让远程 /api/env 请求同步等）；从未采过才同步采。
 pub fn snapshot(refresh: bool) -> Value {
-    let m = CACHE.get_or_init(|| Mutex::new(None));
-    snapshot_in(m, refresh, now_unix(), collect_all)
+    let c = CACHE.get_or_init(|| Arc::new(CacheState::new()));
+    snapshot_in(c, refresh, now_unix(), |now| collect_all(now, true), &|f| {
+        std::thread::spawn(f);
+    })
 }
 
-/// 缓存逻辑本体（可注入时钟/采集器，便于测试）
-fn snapshot_in<F: Fn(u64) -> Value>(
-    m: &Mutex<Option<(u64, Value)>>,
-    refresh: bool,
-    now: u64,
-    collect: F,
-) -> Value {
+/// 缓存逻辑本体（可注入时钟/采集器/后台执行器，便于测试）
+fn snapshot_in<F, S>(c: &Arc<CacheState>, refresh: bool, now: u64, collect: F, spawn: &S) -> Value
+where
+    F: Fn(u64) -> Value + Send + Sync + 'static,
+    S: Fn(Box<dyn FnOnce() + Send>),
+{
+    let collect = Arc::new(collect);
     if !refresh {
-        if let Ok(g) = m.lock() {
-            if let Some((ts, v)) = g.as_ref() {
-                if now.saturating_sub(*ts) < ENV_TTL_SECS {
-                    let mut v = v.clone();
-                    if let Some(o) = v.as_object_mut() {
-                        o.insert("cached_age_secs".into(), json!(now.saturating_sub(*ts)));
-                    }
-                    return v;
+        let cached = c.slot.lock().ok().and_then(|g| g.clone());
+        if let Some((ts, v)) = cached {
+            let age = now.saturating_sub(ts);
+            if age < ENV_TTL_SECS {
+                let mut v = v;
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("cached_age_secs".into(), json!(age));
                 }
+                return v;
             }
+            // stale-while-revalidate：先回旧快照，后台重采（已有重采在跑则不重复起）
+            if !c.refreshing.swap(true, Ordering::SeqCst) {
+                let c2 = Arc::clone(c);
+                let f2 = Arc::clone(&collect);
+                spawn(Box::new(move || {
+                    let v = f2(now);
+                    if let Ok(mut g) = c2.slot.lock() {
+                        *g = Some((now, v));
+                    }
+                    c2.refreshing.store(false, Ordering::SeqCst);
+                }));
+            }
+            let mut v = v;
+            if let Some(o) = v.as_object_mut() {
+                o.insert("cached_age_secs".into(), json!(age));
+                o.insert("stale".into(), json!(true));
+            }
+            return v;
         }
     }
     let v = collect(now);
-    if let Ok(mut g) = m.lock() {
+    if let Ok(mut g) = c.slot.lock() {
         *g = Some((now, v.clone()));
     }
     v
@@ -59,7 +94,61 @@ fn lyzbot_version() -> String {
     format!("{} (git {})", env!("CARGO_PKG_VERSION"), sha)
 }
 
-fn collect_all(now: u64) -> Value {
+/// 本机内网 IPv4：UDP socket `connect` 到公网地址（不发包，只让内核选路由），取本地端地址；
+/// 跨平台、零子进程；无默认路由时 None
+fn local_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // 不会真的发包，仅触发路由选择；被防火墙挡住也无所谓
+    s.connect("223.5.5.5:53").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
+        _ => None,
+    }
+}
+
+/// 从探测服务的响应里抠出第一个 IPv4（"当前 IP：1.2.3.4 来自于…" / "1.2.3.4\n" 都行）
+fn first_ipv4(s: &str) -> Option<String> {
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|t| t.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(|t| t.to_string())
+}
+
+/// 外网出口 IP：直连（`.no_proxy()`——本机 HTTP(S)_PROXY 的出口不是本机出口）轮询探测服务；
+/// 全部失败 = None。返回 (ip, 命中的服务 URL)。
+fn public_ip_direct() -> Option<(String, String)> {
+    const SERVICES: &[&str] = &[
+        "https://myip.ipip.net",
+        "https://ip.sb",
+        "https://ifconfig.me/ip",
+        "https://ipinfo.io/ip",
+    ];
+    // 单独线程 + 独立 runtime：collect 可能在 tokio 上下文里同步调用，不能直接 block_on
+    let h = std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .ok()?;
+            for u in SERVICES {
+                if let Ok(r) = c.get(*u).send().await {
+                    if r.status().is_success() {
+                        if let Ok(t) = r.text().await {
+                            if let Some(ip) = first_ipv4(&t) {
+                                return Some((ip, u.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })
+    });
+    h.join().ok().flatten()
+}
+
+fn collect_all(now: u64, fetch_public: bool) -> Value {
     let mut v = json!({
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -72,14 +161,7 @@ fn collect_all(now: u64) -> Value {
         "disks": [],
         "temps": [],
         "net": [],
-        "network": {
-            "interfaces": [],
-            "gateway": null,
-            "dns": [],
-            "listen": [],
-            "connections": null,
-            "firewall": null,
-        },
+        "network": { "local_ip": null, "public_ip": null, "public_ip_source": null },
         "gpu": null,
     });
     #[cfg(target_os = "linux")]
@@ -88,6 +170,13 @@ fn collect_all(now: u64) -> Value {
     macos::fill(&mut v);
     #[cfg(target_os = "windows")]
     windows::fill(&mut v);
+    // 网络只留两项：内网 IP（路由出口网卡）+ 外网出口 IP（直连探测，可 None）
+    let pub_ip = if fetch_public { public_ip_direct() } else { None };
+    v["network"] = json!({
+        "local_ip": local_ip(),
+        "public_ip": pub_ip.as_ref().map(|(ip, _)| ip.clone()),
+        "public_ip_source": pub_ip.as_ref().map(|(_, src)| src.clone()),
+    });
     v
 }
 
@@ -97,7 +186,6 @@ fn collect_all(now: u64) -> Value {
 mod linux {
     use super::*;
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
 
     fn slurp(p: &str) -> Option<String> {
         std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
@@ -130,296 +218,9 @@ mod linux {
         v["disks"] = json!(disks());
         v["temps"] = json!(temps());
         v["net"] = json!(net());
-        v["network"] = network_info();
     }
 
-    // ---------------- 网络：接口/IP/MAC（getifaddrs）、网关、DNS、监听端口、当前连接、防火墙 ----------------
-
-    fn network_info() -> Value {
-        json!({
-            "interfaces": interfaces(),
-            "gateway": gateway(),
-            "dns": dns(),
-            "listen": listen_ports(),
-            "connections": conn_summary(),
-            "firewall": firewall(),
-        })
-    }
-
-    /// 接口 + MAC + 状态 + IP（/sys/class/net + libc getifaddrs；零子进程）
-    fn interfaces() -> Vec<Value> {
-        use std::collections::HashMap;
-        // getifaddrs → name → (v4[], v6[])
-        let mut v4: HashMap<String, Vec<String>> = HashMap::new();
-        let mut v6: HashMap<String, Vec<String>> = HashMap::new();
-        unsafe {
-            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-                let mut cur = ifap;
-                while !cur.is_null() {
-                    let ifa = &*cur;
-                    cur = ifa.ifa_next;
-                    if ifa.ifa_addr.is_null() {
-                        continue;
-                    }
-                    let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().to_string();
-                    let fam = (*ifa.ifa_addr).sa_family as i32;
-                    if fam == libc::AF_INET {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-                        let prefix = if ifa.ifa_netmask.is_null() {
-                            0
-                        } else {
-                            let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                            u32::from_be(m.sin_addr.s_addr).count_ones()
-                        };
-                        v4.entry(name.clone()).or_default().push(format!("{ip}/{prefix}"));
-                    } else if fam == libc::AF_INET6 {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        let ip = std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr);
-                        let prefix = if ifa.ifa_netmask.is_null() {
-                            0
-                        } else {
-                            let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in6);
-                            m.sin6_addr.s6_addr.iter().map(|b| b.count_ones()).sum::<u32>()
-                        };
-                        // 链路本地 fe80:: 不算信息量高的地址也照样列出（前端自己截断）
-                        v6.entry(name.clone()).or_default().push(format!("{ip}/{prefix}"));
-                    }
-                }
-                libc::freeifaddrs(ifap);
-            }
-        }
-        let mut out = Vec::new();
-        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let base = e.path();
-                let mac = slurp(base.join("address").to_str().unwrap_or("")).unwrap_or_default();
-                let state = slurp(base.join("operstate").to_str().unwrap_or("")).unwrap_or_default();
-                let mut a4 = v4.get(&name).cloned().unwrap_or_default();
-                let mut a6 = v6.get(&name).cloned().unwrap_or_default();
-                a4.sort();
-                a6.sort();
-                a4.dedup();
-                a6.dedup();
-                out.push(json!({
-                    "name": name,
-                    "mac": mac,
-                    "state": state,
-                    "ipv4": a4,
-                    "ipv6": a6.into_iter().take(4).collect::<Vec<_>>(),
-                }));
-            }
-        }
-        out.sort_by(|a, b| {
-            let ua = a["state"].as_str() == Some("up");
-            let ub = b["state"].as_str() == Some("up");
-            ub.cmp(&ua)
-                .then(a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")))
-        });
-        out.truncate(16);
-        out
-    }
-
-    /// 默认网关（/proc/net/route 里 Destination=0 那行，Gateway 是小端 hex）
-    fn gateway() -> Option<String> {
-        let txt = std::fs::read_to_string("/proc/net/route").ok()?;
-        for line in txt.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 8 || f[1] != "00000000" {
-                continue;
-            }
-            let g = u32::from_str_radix(f[2], 16).ok()?;
-            // /proc/net/route 的地址是 LE 字节序的十六进制（0101A8C0 = 192.168.1.1）→ 取 LE 字节
-            let ip = std::net::Ipv4Addr::from(g.to_le_bytes());
-            if !ip.is_unspecified() {
-                return Some(ip.to_string());
-            }
-        }
-        None
-    }
-
-    fn dns() -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(txt) = std::fs::read_to_string("/etc/resolv.conf") {
-            for line in txt.lines() {
-                let l = line.trim();
-                if let Some(r) = l.strip_prefix("nameserver") {
-                    let ip = r.trim();
-                    if !ip.is_empty() && !out.iter().any(|x| x == ip) {
-                        out.push(ip.to_string());
-                    }
-                }
-            }
-        }
-        out.truncate(8);
-        out
-    }
-
-    /// 解码 /proc/net/tcp{,6} 的地址字段（小端 hex IP + 大端 hex 端口）
-    pub(crate) fn decode_proc_addr(s: &str, v6: bool) -> Option<String> {
-        let (ip_hex, port_hex) = s.split_once(':')?;
-        let port = u16::from_str_radix(port_hex, 16).ok()?;
-        if v6 {
-            if ip_hex.len() != 32 {
-                return None;
-            }
-            let mut bytes = [0u8; 16];
-            // /proc 里按 32 位小端字写：每 8 个 hex 是一个 LE u32
-            for g in 0..4 {
-                let w = u32::from_str_radix(&ip_hex[g * 8..g * 8 + 8], 16).ok()?;
-                bytes[g * 4..g * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            Some(format!("{}/{}", std::net::Ipv6Addr::from(bytes), port))
-        } else {
-            if ip_hex.len() != 8 {
-                return None;
-            }
-            let w = u32::from_str_radix(ip_hex, 16).ok()?;
-            Some(format!("{}/{}", std::net::Ipv4Addr::from(w.to_le_bytes()), port))
-        }
-    }
-
-    /// inode → 进程名（扫 /proc/*/fd 软链；仅对监听 socket 做，best-effort，失败忽略）
-    fn sock_inode_owner(inodes: &[String]) -> HashMap<String, String> {
-        let mut want: std::collections::HashSet<&str> = inodes.iter().map(|s| s.as_str()).collect();
-        let mut out: HashMap<String, String> = HashMap::new();
-        if want.is_empty() {
-            return out;
-        }
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                let fd_dir = e.path().join("fd");
-                let Ok(fds) = std::fs::read_dir(&fd_dir) else {
-                    continue;
-                };
-                for f in fds.flatten() {
-                    if let Ok(target) = std::fs::read_link(f.path()) {
-                        let t = target.to_string_lossy();
-                        if let Some(rest) = t.strip_prefix("socket:[") {
-                            if let Some(ino) = rest.strip_suffix(']') {
-                                if want.contains(ino) {
-                                    let comm = slurp(format!("/proc/{name}/comm").as_str()).unwrap_or_default();
-                                    out.entry(ino.to_string()).or_insert(comm);
-                                    want.remove(ino);
-                                    if want.is_empty() {
-                                        return out;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn listen_ports() -> Vec<Value> {
-        let mut entries: Vec<(String, String, String)> = Vec::new(); // (proto, addr, inode)
-        for (file, v6, proto, listen_states) in [
-            ("/proc/net/tcp", false, "tcp", &["0A"][..]),
-            ("/proc/net/tcp6", true, "tcp6", &["0A"][..]),
-            ("/proc/net/udp", false, "udp", &["07"][..]),
-            ("/proc/net/udp6", true, "udp6", &["07"][..]),
-        ] {
-            let Ok(txt) = std::fs::read_to_string(file) else {
-                continue;
-            };
-            for line in txt.lines().skip(1) {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() < 10 {
-                    continue;
-                }
-                if !listen_states.contains(&f[3]) {
-                    continue;
-                }
-                if let Some(addr) = decode_proc_addr(f[1], v6) {
-                    let addr = addr.replacen('/', ":", 1);
-                    let ino = f[9].to_string();
-                    entries.push((proto.to_string(), addr, ino));
-                }
-            }
-        }
-        let inodes: Vec<String> = entries.iter().map(|e| e.2.clone()).filter(|s| s != "0").collect();
-        let owners = sock_inode_owner(&inodes);
-        let mut out: Vec<Value> = Vec::new();
-        for (proto, addr, ino) in entries {
-            let proc_name = owners.get(&ino).cloned().unwrap_or_default();
-            out.push(json!({"proto": proto, "addr": addr, "proc": proc_name}));
-        }
-        out.sort_by(|a, b| {
-            (a["addr"].as_str().unwrap_or(""), a["proto"].as_str().unwrap_or(""))
-                .cmp(&(b["addr"].as_str().unwrap_or(""), b["proto"].as_str().unwrap_or("")))
-        });
-        out.dedup_by(|a, b| a["addr"] == b["addr"] && a["proto"] == b["proto"]);
-        out.truncate(48);
-        out
-    }
-
-    fn conn_summary() -> Value {
-        let mut established = 0u32;
-        let mut by_remote: HashMap<String, u32> = HashMap::new();
-        for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-            let Ok(txt) = std::fs::read_to_string(file) else {
-                continue;
-            };
-            for line in txt.lines().skip(1) {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() < 4 || f[3] != "01" {
-                    continue;
-                }
-                established += 1;
-                if let Some(addr) = decode_proc_addr(f[2], v6) {
-                    // 只保留 ip:port（去掉 /port 的 / 换成 :）
-                    let key = addr.replacen('/', ":", 1);
-                    *by_remote.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-        let mut top: Vec<(String, u32)> = by_remote.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        top.truncate(8);
-        json!({
-            "established": established,
-            "top_remote": top.into_iter().map(|(a, n)| json!({"addr": a, "count": n})).collect::<Vec<_>>(),
-        })
-    }
-
-    /// 防火墙（非 root 只能看"装了没/配置开关/是否有规则文件"，规则明细要求 root）
-    fn firewall() -> Value {
-        let ufw_dir = Path::new("/etc/ufw");
-        let ufw_installed = ufw_dir.is_dir();
-        let ufw_conf_enabled = if ufw_installed {
-            slurp("/etc/ufw/ufw.conf")
-                .and_then(|t| {
-                    t.lines()
-                        .find_map(|l| l.strip_prefix("ENABLED=").map(|x| x.trim().to_string()))
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let ufw_rules_bytes = std::fs::metadata("/etc/ufw/user.rules").map(|m| m.len()).ok();
-        let nft_conf = Path::new("/etc/nftables.conf").is_file();
-        let iptables_names = match std::fs::read_to_string("/proc/net/ip_tables_names") {
-            Ok(t) => Some(t.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()).collect::<Vec<_>>()),
-            Err(_) => None,
-        };
-        json!({
-            "ufw_installed": ufw_installed,
-            "ufw_conf_enabled": if ufw_conf_enabled.is_empty() { Value::Null } else { json!(ufw_conf_enabled) },
-            "ufw_user_rules_bytes": ufw_rules_bytes,
-            "nftables_conf": nft_conf,
-            "iptables_tables": iptables_names,
-            "note": "非 root 只能看配置开关与规则文件是否存在；规则明细需 root（ufw status / nft list ruleset / iptables -S）",
-        })
-    }
+    // （网络明细已裁剪：network 块由顶层 collect_all 统一填 local_ip/public_ip）
 
     fn cpu_info() -> Value {
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -742,59 +543,7 @@ mod macos {
             }
         }
         v["disks"] = json!(disks);
-        // 网络（子进程 best-effort）：ifconfig 解析接口/MAC/IPv4；netstat -rn 网关；/etc/resolv.conf DNS
-        let mut ifaces: Vec<Value> = Vec::new();
-        if let Some(ifc) = cmd("/sbin/ifconfig", &["-a"]).or_else(|| cmd("ifconfig", &["-a"])) {
-            let mut cur: Option<(String, String, String, Vec<String>)> = None;
-            for line in ifc.lines() {
-                if !line.starts_with(' ') && !line.starts_with('\t') {
-                    if let Some((n, m, st, ips)) = cur.take() {
-                        ifaces.push(json!({"name": n, "mac": m, "state": st, "ipv4": ips, "ipv6": Vec::<String>::new()}));
-                    }
-                    let name = line.split(':').next().unwrap_or("").trim().to_string();
-                    let st = if line.contains("UP") { "up" } else { "down" };
-                    cur = Some((name, String::new(), st.to_string(), Vec::new()));
-                } else if let Some(c) = cur.as_mut() {
-                    let t = line.trim();
-                    if let Some(r) = t.strip_prefix("ether ") {
-                        c.1 = r.split_whitespace().next().unwrap_or("").to_string();
-                    } else if let Some(r) = t.strip_prefix("inet ") {
-                        let ip = r.split_whitespace().next().unwrap_or("").to_string();
-                        if !ip.is_empty() {
-                            c.3.push(ip);
-                        }
-                    }
-                }
-            }
-            if let Some((n, m, st, ips)) = cur.take() {
-                ifaces.push(json!({"name": n, "mac": m, "state": st, "ipv4": ips, "ipv6": Vec::<String>::new()}));
-            }
-        }
-        let mut gw: Option<String> = None;
-        if let Some(rn) = cmd("/usr/sbin/netstat", &["-rn"]).or_else(|| cmd("netstat", &["-rn"])) {
-            for line in rn.lines() {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() >= 2 && f[0] == "default" && f[1].parse::<std::net::Ipv4Addr>().is_ok() {
-                    gw = Some(f[1].to_string());
-                    break;
-                }
-            }
-        }
-        let dns_list: Vec<String> = std::fs::read_to_string("/etc/resolv.conf")
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("nameserver").map(|r| r.trim().to_string()))
-            .filter(|x| !x.is_empty())
-            .take(8)
-            .collect();
-        v["network"] = json!({
-            "interfaces": ifaces,
-            "gateway": gw,
-            "dns": dns_list,
-            "listen": [],
-            "connections": null,
-            "firewall": null,
-        });
+        // （网络明细已裁剪：network 块由顶层 collect_all 统一填 local_ip/public_ip）
     }
 }
 
@@ -889,66 +638,7 @@ foreach ($d in Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\") { \"di
             "swap_free_mb": null,
         });
         v["disks"] = json!(disks);
-        // 网络（best-effort）：网卡/MAC/状态、IPv4、默认网关、DNS（一条 PowerShell）
-        let nscript = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;\
-foreach ($a in (Get-NetAdapter | Where-Object {$_.Status -eq 'Up'})) { \"net=$($a.Name)|$($a.MacAddress)|$($a.Status)\" };\
-foreach ($c in (Get-NetIPConfiguration | Where-Object {$_.IPv4Address -ne $null})) { \"ipv4=$($c.InterfaceAlias)|$($c.IPv4Address.IPAddress)\" };\
-$gw=(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop;\
-\"gw=$gw\";\
-foreach ($d in (Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) { \"dns=$($d.ServerAddresses -join ',')\" }";
-        let nout = ps(nscript).unwrap_or_default();
-        let mut ifaces: Vec<Value> = Vec::new();
-        let mut ips: Vec<(String, String)> = Vec::new();
-        let mut gw2: Option<String> = None;
-        let mut dns2: Vec<String> = Vec::new();
-        for line in nout.lines() {
-            let Some((k, val)) = line.split_once('=') else { continue };
-            match k.trim() {
-                "net" => {
-                    let f: Vec<&str> = val.trim().split('|').collect();
-                    if f.len() == 3 {
-                        ifaces.push(json!({"name": f[0], "mac": f[1].to_lowercase(), "state": f[2].to_lowercase(), "ipv4": Vec::<String>::new(), "ipv6": Vec::<String>::new()}));
-                    }
-                }
-                "ipv4" => {
-                    if let Some((n, ip)) = val.trim().split_once('|') {
-                        ips.push((n.to_string(), ip.to_string()));
-                    }
-                }
-                "gw" => {
-                    let g = val.trim();
-                    if !g.is_empty() {
-                        gw2 = Some(g.to_string());
-                    }
-                }
-                "dns" => {
-                    for d in val.trim().split(',') {
-                        let d = d.trim();
-                        if !d.is_empty() && !dns2.iter().any(|x| x == d) {
-                            dns2.push(d.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (ni, ip) in &ips {
-            for vobj in ifaces.iter_mut() {
-                if vobj["name"].as_str() == Some(ni.as_str()) {
-                    if let Some(arr) = vobj["ipv4"].as_array_mut() {
-                        arr.push(json!(ip.clone()));
-                    }
-                }
-            }
-        }
-        v["network"] = json!({
-            "interfaces": ifaces,
-            "gateway": gw2,
-            "dns": dns2,
-            "listen": [],
-            "connections": null,
-            "firewall": null,
-        });
+        // （网络明细已裁剪：network 块由顶层 collect_all 统一填 local_ip/public_ip；顺带省掉一条 PowerShell，冷采集更快）
     }
 }
 
@@ -957,24 +647,53 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// TTL 缓存语义：TTL 内命中(带 cached_age_secs)、过期重采、refresh 强制重采
+    /// TTL 缓存语义：TTL 内命中(带 cached_age_secs)、过期先回旧快照(stale:true)+后台重采、refresh 强制同步重采
     #[test]
     fn ttl_cache_semantics() {
-        let cache: Mutex<Option<(u64, Value)>> = Mutex::new(None);
-        let calls = AtomicU64::new(0);
-        let mk = |now: u64| {
-            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-            json!({"platform": "test", "collected_at": now, "seq": n})
+        let cache = Arc::new(CacheState::new());
+        let calls = Arc::new(AtomicU64::new(0));
+        let mk = {
+            let calls = Arc::clone(&calls);
+            move |now: u64| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                json!({"platform": "test", "collected_at": now, "seq": n})
+            }
         };
-        let a = snapshot_in(&cache, false, 1000, mk);
-        assert_eq!(a["seq"], 1);
-        let b = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS - 1, mk);
+        // 测试里后台重采先入队、手动执行
+        let jobs: std::cell::RefCell<Vec<Box<dyn FnOnce() + Send>>> = std::cell::RefCell::new(Vec::new());
+        let run_jobs = |jobs: &std::cell::RefCell<Vec<Box<dyn FnOnce() + Send>>>| {
+            let mut js = jobs.borrow_mut();
+            for j in js.drain(..) {
+                j();
+            }
+        };
+        let spawn = |f: Box<dyn FnOnce() + Send>| jobs.borrow_mut().push(f);
+        let a = snapshot_in(&cache, false, 1000, mk.clone(), &spawn);
+        assert_eq!(a["seq"], 1, "冷启动应同步采集");
+        let b = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS - 1, mk.clone(), &spawn);
         assert_eq!(b["seq"], 1, "TTL 内应命中缓存");
         assert_eq!(b["cached_age_secs"], ENV_TTL_SECS - 1);
-        let c = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS, mk);
-        assert_eq!(c["seq"], 2, "TTL 过期应重采");
-        assert!(c.get("cached_age_secs").is_none());
-        let d = snapshot_in(&cache, true, 1000 + ENV_TTL_SECS, mk);
+        assert!(b.get("stale").is_none());
+        // TTL 过期：立即回旧快照(stale:true)，不阻塞在采集上；重采入队
+        let c = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS, mk.clone(), &spawn);
+        assert_eq!(c["seq"], 1, "过期应立刻回旧快照（stale-while-revalidate）");
+        assert_eq!(c["stale"], true);
+        assert_eq!(c["cached_age_secs"], ENV_TTL_SECS);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "过期那次不应同步采集");
+        assert_eq!(jobs.borrow().len(), 1, "应排入一个后台重采任务");
+        // 重采进行中再来请求：不再重复排后台任务
+        let c2 = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS + 1, mk.clone(), &spawn);
+        assert_eq!(c2["seq"], 1);
+        assert_eq!(jobs.borrow().len(), 1, "重采进行中不重复起");
+        // 执行后台重采 → 缓存更新
+        run_jobs(&jobs);
+        assert!(!cache.refreshing.load(Ordering::SeqCst), "重采完成应清 refreshing 标志");
+        let e = snapshot_in(&cache, false, 1000 + ENV_TTL_SECS + 2, mk.clone(), &spawn);
+        assert_eq!(e["seq"], 2, "后台重采后应读到新快照");
+        assert!(e.get("stale").is_none());
+        assert_eq!(e["cached_age_secs"], 2, "后台重采用的采集时间戳=触发时刻(1000+TTL)");
+        // refresh 强制同步重采
+        let d = snapshot_in(&cache, true, 1000 + ENV_TTL_SECS + 2, mk.clone(), &spawn);
         assert_eq!(d["seq"], 3, "refresh 应强制重采");
         assert!(d.get("cached_age_secs").is_none());
     }
@@ -982,11 +701,18 @@ mod tests {
     /// 真实采集：必有 hostname/platform/版本；Linux 下 cpu/mem/disks 应非空
     #[test]
     fn collect_real_snapshot() {
-        let a = collect_all(now_unix());
+        // fetch_public=false：单测不发外网请求；public_ip 校验放在专门测试
+        let a = collect_all(now_unix(), false);
         assert_eq!(a["platform"], std::env::consts::OS);
         assert_eq!(a["ttl_secs"], ENV_TTL_SECS);
         assert!(!a["host"]["hostname"].as_str().unwrap_or("").is_empty());
         assert!(a["lyzbot_version"].as_str().unwrap_or("").contains("git"));
+        // 网络：只留 local_ip/public_ip/public_ip_source 三项（其余明细已裁）
+        let net = a["network"].as_object().expect("network 应为对象");
+        let keys: Vec<&String> = net.keys().collect();
+        assert_eq!(keys.len(), 3, "{net:?}");
+        assert!(net.contains_key("local_ip") && net.contains_key("public_ip") && net.contains_key("public_ip_source"));
+        assert!(a["network"]["public_ip"].is_null(), "fetch_public=false 时不应探测外网: {a}");
         #[cfg(target_os = "linux")]
         {
             assert!(a["mem"]["total_mb"].as_u64().unwrap_or(0) > 0, "{a}");
@@ -994,33 +720,31 @@ mod tests {
             assert!(!a["cpu"]["model"].as_str().unwrap_or("").is_empty(), "{a}");
             assert!(a["disks"].as_array().map(|d| !d.is_empty()).unwrap_or(false), "{a}");
             assert!(a["cpu"]["load"].as_array().map(|l| l.len() == 3).unwrap_or(false), "{a}");
-            // 网络：接口/MAC/IPv4/监听端口/连接/防火墙
-            let net = &a["network"];
-            let ifs = net["interfaces"].as_array().cloned().unwrap_or_default();
-            assert!(!ifs.is_empty(), "{net}");
-            assert!(
-                ifs.iter().any(|i| i["mac"].as_str().map(|m| m.len() == 17).unwrap_or(false)),
-                "{net}"
-            );
-            assert!(
-                ifs.iter().any(|i| i["ipv4"].as_array().map(|v| !v.is_empty()).unwrap_or(false)),
-                "{net}"
-            );
-            assert!(!net["listen"].as_array().cloned().unwrap_or_default().is_empty(), "{net}");
-            assert!(net["connections"]["established"].is_u64(), "{net}");
-            assert!(net["firewall"].is_object(), "{net}");
+            // 本机有默认路由 → local_ip 应是私网 IPv4
+            let lip = a["network"]["local_ip"].as_str().unwrap_or("");
+            assert!(lip.parse::<std::net::Ipv4Addr>().is_ok(), "{a}");
         }
     }
 
-    #[cfg(target_os = "linux")]
+    /// first_ipv4：从不同探测服务响应里抠 IP（ipip.net 中文/纯文本/带 HTML）
     #[test]
-    fn proc_net_addr_decoding() {
-        use super::linux::decode_proc_addr;
-        assert_eq!(decode_proc_addr("0100007F:1F90", false).as_deref(), Some("127.0.0.1/8080"));
-        assert_eq!(decode_proc_addr("00000000000000000000000001000000:01BB", true).as_deref(), Some("::1/443"));
-        let m = decode_proc_addr("0000000000000000FFFF00000100007F:0A0A", true).unwrap();
-        assert!(m.contains("::ffff:127.0.0.1") && m.ends_with("/2570"), "{m}");
-        assert!(decode_proc_addr("zz:01", false).is_none());
-        assert!(decode_proc_addr("1234:01", false).is_none());
+    fn first_ipv4_parsing() {
+        assert_eq!(first_ipv4("当前 IP：36.251.238.234  来自于：中国 福建 厦门  联通").as_deref(), Some("36.251.238.234"));
+        assert_eq!(first_ipv4("36.251.238.234\n").as_deref(), Some("36.251.238.234"));
+        assert_eq!(first_ipv4("<html>ip=1.2.3.4</html>").as_deref(), Some("1.2.3.4"));
+        assert_eq!(first_ipv4("no address here"), None);
+        assert_eq!(first_ipv4("version 1.2.3.4.5"), None, "非法 IPv4 不认");
+    }
+
+    /// 外网 IP 探测（真实网络；失败 = 跳过断言，只断言格式正确）
+    #[test]
+    fn public_ip_direct_smoke() {
+        match public_ip_direct() {
+            Some((ip, src)) => {
+                assert!(ip.parse::<std::net::Ipv4Addr>().is_ok(), "{ip} via {src}");
+                assert!(src.starts_with("https://"), "{src}");
+            }
+            None => eprintln!("public_ip_direct: 探测全失败（离线环境跳过）"),
+        }
     }
 }

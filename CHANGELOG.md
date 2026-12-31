@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **网络信息精简为内网 IP + 外网 IP**（`/api/env` → `network` 只剩 `local_ip` / `public_ip` / `public_ip_source` 三项）：删掉 0.5.20 加的网络接口/MAC、网关/DNS、监听端口、当前连接、防火墙采集（各平台相应代码全砍，Windows 少跑一条 PowerShell，冷采集从 ~6s 降到 ~2-3s）；`local_ip` 用 UDP socket `connect` 到公网地址（不发包）取路由出口网卡地址，跨平台零子进程；`public_ip` 直连探测轮询 myip.ipip.net → ip.sb → ifconfig.me → ipinfo.io（`reqwest .no_proxy()`——本机代理出口不是本机出口；单独线程 + 独立 runtime，不依赖调用方 tokio 上下文；每个 2s 超时，全失败=null）；概览环境卡片改为「内网 IP」「外网 IP」两张
+- **修 Windows 节点 /api/env 报「链路不可达: 超时（5s）」**（节点联机代理）：
+  - 节点端点代理超时按路径给：`/api/env` 30s、其余 5s（`proxy_timeout_secs`，link 与 nodes.toml HTTP 两条路都吃这个超时）——Windows 冷采集 >5s，TTL 过期那次同步重采每 60s 必超时一次
+  - 节点端 `/api/env` 改 stale-while-revalidate：TTL 过期时立刻回旧快照（带 `stale: true` + `cached_age_secs`），后台线程重采刷新缓存（`refreshing` 标志防重入堆叠）；只有从未采过才同步采；`?refresh=1` 仍同步重采
+  - 单测 279→281：`ttl_cache_semantics` 重写覆盖 stale/防重入/后台完成/refresh，新增 `proxy_timeout_per_endpoint`、`first_ipv4_parsing`、`public_ip_direct_smoke`；删 `proc_net_addr_decoding`
 ## [0.5.20] - 2026-12-31
 
 ### Added

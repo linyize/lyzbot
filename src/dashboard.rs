@@ -504,6 +504,17 @@ async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str, wait
 /// 最多几跳（node=a:b:c）
 const MAX_HOPS: usize = 3;
 
+/// 节点代理超时（秒）：默认 5s；`/api/env` 放宽到 30s——Windows 节点冷采集（PowerShell CIM）
+/// 约 6s，5s 必然超时（TTL 过期那次同步重采每个周期复现一次 502「链路不可达: 超时（5s）」）。
+/// 注：节点端 TTL 过期已改 stale-while-revalidate（见 src/env.rs），此超时只为兜住冷采集。
+fn proxy_timeout_secs(path: &str) -> u64 {
+    if path.starts_with("/api/env") {
+        30
+    } else {
+        5
+    }
+}
+
 /// 联机只读代理：chain = "a" 或 "a:b"（多跳）；只放行只读 GET 白名单端点，
 /// 参数透传（去掉 t/node，剩余跳数以 node=<rest> 加回），远端 token 由服务端带上
 async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) -> Resp {
@@ -526,10 +537,11 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) 
         return Resp::err(400, &format!("节点代理不支持该端点: {path}"));
     }
     let target = proxy_target(path, q, &hops);
+    let wait_secs = proxy_timeout_secs(path);
     // 组网链路节点（TLS 长连接）优先于 nodes.toml 里的 http 节点；先按节点 id，再按别名（唯一才命中）
     match ctx.links.resolve(name) {
         crate::link::Resolved::Found(conn) => {
-            return match conn.request(&target, Duration::from_secs(5)).await {
+            return match conn.request(&target, Duration::from_secs(wait_secs)).await {
                 Ok(r) => Resp::text(r.code, &r.ctype, r.body),
                 Err(e) => Resp::err(502, &format!("节点 {} 链路不可达: {e}", name)),
             };
@@ -553,7 +565,7 @@ async fn proxy_node(path: &str, q: &[(String, String)], ctx: &Ctx, chain: &str) 
         return Resp::err(500, &format!("节点 {} 的 url 非法", node.name));
     };
     let full = format!("{prefix}{target}");
-    match node_get(&host, port, &full, &node.token, 5).await {
+    match node_get(&host, port, &full, &node.token, wait_secs).await {
         Ok((code, ctype, body)) => Resp::text(code, &ctype, body),
         Err(e) => Resp::err(502, &format!("节点 {} 不可达: {e}", node.name)),
     }
@@ -4055,6 +4067,15 @@ token_file = "tok.txt"
         let (c, _) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"read_file","enabled":true}"#).await;
         assert_eq!(c, 404);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 节点代理超时：/api/env 放宽到 30s（Windows 冷采集 ~6s），其余端点维持 5s
+    #[test]
+    fn proxy_timeout_per_endpoint() {
+        assert_eq!(proxy_timeout_secs("/api/env"), 30);
+        assert_eq!(proxy_timeout_secs("/api/env?refresh=1"), 30);
+        assert_eq!(proxy_timeout_secs("/api/tools"), 5);
+        assert_eq!(proxy_timeout_secs("/api/sessions"), 5);
     }
 
     /// /api/env：本机环境快照（需 token；TTL 内带 cached_age_secs，refresh=1 强制重采）
