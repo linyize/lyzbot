@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
 ### Added
 - **MFA 密钥加密保存 + 文件保护**：secret 以 `enc:v1:<base64(nonce||ct)>`（AES-256-GCM）存盘、文件 0400 只读，密钥 `dashboard_totp.key` 0600；兼容读旧明文，升级自动迁移（dashboard 启动时 / `totp verify` / 首次验码就地加密；也可手动 `lyzbot totp encrypt`）；新增 `LYZBOT_TOTP_DIR` 可把 secret/key/armed 放到 root 所有目录（服务可读、同用户不可改删）；`lyzbot totp init` 已有密钥拒绝覆盖（`--force` 重设）
 - **MFA 密钥防篡改（fail-closed）**：`lyzbot totp init` 写 `dashboard_totp.armed`（记录密钥指纹 sha1 前 8 字节）；之后 secret 被删/被换 → MFA 不会静默关闭，验码 403（`mfa_secret_missing` / `mfa_secret_mismatch`）并记审计；老部署（有 secret 无 armed）首次校验自动 armed（审计 `mfa_armed`）；`lyzbot totp init` 已有密钥时拒绝覆盖，确认重设加 `--force`（审计 `totp_reset`）；登录/对话/写操作三处 gate 统一走 `load_mfa_secret` 校验；关闭 MFA = 显式删 secret + armed
@@ -670,7 +672,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.24...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/linyize/lyzbot/compare/v0.5.24...v0.6.0
 [0.5.24]: https://github.com/linyize/lyzbot/compare/v0.5.23...v0.5.24
 [0.5.23]: https://github.com/linyize/lyzbot/compare/v0.5.22...v0.5.23
 [0.5.22]: https://github.com/linyize/lyzbot/compare/v0.5.21...v0.5.22
