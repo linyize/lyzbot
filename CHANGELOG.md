@@ -4,8 +4,10 @@
 
 ## [Unreleased]
 
+## [0.5.24] - 2026-12-31
+
 ### Added
-- **「节点对话」支持本机（dashboard 同进程，参考 dsh web 模式）**：节点下拉默认有「本机（此机器 · 同进程）」选项——`POST /api/node/chat/open {"node":"local"}` 直接在本进程跑 agent（session = `web:<cid>`，会话列表/历史可查），不经组网链路、不需要 `[link] allow_chat`；工具审批/ask 处理与远端节点一致；同样受虚拟 MFA / 写操作 MFA / 发送限速保护。实现：node 侧抽象 `Sink{Link,Local}`（`src/remote_chat.rs`），本机事件直接 `hub_push` 回网页 SSE。新增单测 `local_node_open_and_close`、`node_chat_local_open_stream`（300 全过）
+- **「节点对话」支持本机（dashboard 同进程，参考 dsh web 模式）**：节点下拉默认有「本机（此机器 · 同进程）」选项——`POST /api/node/chat/open {"node":"local"}` 直接在本进程跑 agent（session = `web:<cid>`，会话列表/历史可查），不经组网链路、不需要 `[link] allow_chat`；工具审批/ask 处理与远端节点一致；同样受虚拟 MFA / 写操作 MFA / 发送限速保护。实现：node 侧抽象 `Sink{Link,Local}`（`src/remote_chat.rs`），本机事件直接 `hub_push` 回网页 SSE。新增单测 `local_node_open_and_close`、`node_chat_local_open_stream`（300 全过）。**本机会话免虚拟 MFA**：选「本机」直接开会话（dashboard 已过 token+CSRF），不再要 6 位验证码；组网节点照旧要；网页选中本机时验证码输入框自动隐藏
 
 ## [0.5.23] - 2026-12-21
 
@@ -660,7 +662,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.23...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.24...HEAD
+[0.5.24]: https://github.com/linyize/lyzbot/compare/v0.5.23...v0.5.24
 [0.5.23]: https://github.com/linyize/lyzbot/compare/v0.5.22...v0.5.23
 [0.5.22]: https://github.com/linyize/lyzbot/compare/v0.5.21...v0.5.22
 [0.5.21]: https://github.com/linyize/lyzbot/compare/v0.5.20...v0.5.21
