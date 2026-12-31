@@ -394,6 +394,9 @@ enum Cmd {
         /// 草稿与已有 lesson 同 title 时也覆盖（默认跳过已有）
         #[arg(long)]
         force: bool,
+        /// 安装每天 09:00 的 lessons 草稿定时任务（systemd user timer / LaunchAgent / 计划任务，幂等）
+        #[arg(long)]
+        install_timer: bool,
     },
     /// 紧急暂停：停止 cron dispatch 与新消息轮次（写 <data_dir>/PAUSED，不杀进程）
     Pause {
@@ -1330,6 +1333,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content, link_listen, link_to, link_name, link_token, link_pin } => {
             update::mark_started(&config::home_dir_default());
+            lessons::ensure_draft_timer_quiet();
             incidents::spawn_hang_watchdog("serve");
             dashboard::run(
                 &bind,
@@ -1568,8 +1572,18 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 print!("{}", incidents::report_text(&base, days));
             }
         }
-        Cmd::Lessons { days, json, draft, force } => {
+        Cmd::Lessons { days, json, draft, force, install_timer } => {
             let base = config::data_dir();
+            if install_timer {
+                match lessons::install_draft_timer() {
+                    Ok(m) => println!("✅ {m}"),
+                    Err(e) => {
+                        eprintln!("❌ 安装定时任务失败: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
             if draft {
                 let cfg = config::Config::load()?;
                 let rep = lessons::run_draft(&base, &cfg, days, force).await.map_err(|e| anyhow::anyhow!(e))?;
@@ -1611,6 +1625,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 return qqbind::bind().await;
             }
             update::mark_started(&config::home_dir_default());
+            lessons::ensure_draft_timer_quiet();
             incidents::spawn_hang_watchdog("qq");
             let cfg = Arc::new(config::Config::load()?);
             let qq_cfg = cfg
@@ -2078,6 +2093,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Wecom => {
             update::mark_started(&config::home_dir_default());
+            lessons::ensure_draft_timer_quiet();
             incidents::spawn_hang_watchdog("wecom");
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg
@@ -2538,6 +2554,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Weixin { sub } => {
             update::mark_started(&config::home_dir_default());
+            lessons::ensure_draft_timer_quiet();
             incidents::spawn_hang_watchdog("weixin");
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg.weixin.clone().unwrap_or_default();

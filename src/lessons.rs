@@ -812,6 +812,237 @@ pub fn set_lesson_state(
     record_lesson_id(base, &inp, Some(&cur.id))
 }
 
+
+// ───────────────────────── 每天自动草稿定时任务的安装（systemd / launchd / 计划任务） ─────────────────────────
+
+/// 定时任务名（systemd unit / launchd label / Windows 计划任务名都用它）
+pub const DRAFT_TIMER_NAME: &str = "lyzbot-lessons-draft";
+
+fn draft_log_path(base: &Path) -> PathBuf {
+    lessons_dir(base).join("draft.log")
+}
+
+/// 当前可执行文件路径（写进定时任务）
+fn current_exe_str() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "lyzbot".to_string())
+}
+
+/// systemd user timer 文本（纯函数，可单测）：每天 hour:minute 跑 `exe lessons --draft --days 1`
+pub fn systemd_draft_units(exe: &str, log: &str, hour: u32, minute: u32) -> (String, String) {
+    let esc = |s: &str| -> String {
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+=".contains(c)) {
+            s.to_string()
+        } else {
+            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+        }
+    };
+    let service = format!(
+        r#"[Unit]
+Description=lyzbot lessons 半自动草稿（incidents+失败工具调用 → 模型写草稿 lesson）
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={} lessons --draft --days 1
+StandardOutput=append:{}
+StandardError=append:{}
+"#,
+        esc(exe),
+        log,
+        log
+    );
+    let timer = format!(
+        r#"[Unit]
+Description=每天 {hour:02}:{minute:02} 跑 lyzbot lessons --draft
+
+[Timer]
+OnCalendar=*-*-* {hour:02}:{minute:02}:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+"#
+    );
+    (service, timer)
+}
+
+/// macOS LaunchAgent plist（StartCalendarInterval 触发；纯函数）
+pub fn launchd_draft_plist(label: &str, exe: &str, log: &str, hour: u32, minute: u32) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>lessons</string>
+    <string>--draft</string>
+    <string>--days</string>
+    <string>1</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>{hour}</integer>
+    <key>Minute</key>
+    <integer>{minute}</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+"#,
+        label = esc(label),
+        exe = esc(exe),
+        log = esc(log),
+        hour = hour,
+        minute = minute
+    )
+}
+
+/// Windows 包装脚本（schtasks 调它；纯函数）
+pub fn windows_draft_cmd(exe: &str, log: &str) -> String {
+    format!("@echo off\r\n\"{exe}\" lessons --draft --days 1 >> \"{log}\" 2>&1\r\n")
+}
+
+/// 是否已装（Linux 看 timer 文件；macOS 看 plist；Windows 看标记文件）
+pub fn draft_timer_installed() -> bool {
+    if cfg!(target_os = "linux") {
+        crate::service::systemd_user_dir().join(format!("{DRAFT_TIMER_NAME}.timer")).is_file()
+    } else if cfg!(target_os = "macos") {
+        crate::service::launch_agents_dir().join(format!("com.lyzbot.lessons-draft.plist")).is_file()
+    } else {
+        draft_log_path(&crate::config::home_dir_default()).parent().map(|d| d.join(".draft_timer")).map(|p| p.is_file()).unwrap_or(false)
+    }
+}
+
+/// 装每天 09:00 的草稿定时任务（幂等；Linux systemd user timer / macOS LaunchAgent / Windows schtasks）。
+/// 返回人类可读结果。失败返回 Err 说明（不 panic）。
+pub fn install_draft_timer() -> Result<String, String> {
+    let base = crate::config::home_dir_default();
+    let log = draft_log_path(&base);
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败 {}: {e}", dir.display()))?;
+    }
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log);
+    let exe = current_exe_str();
+    let log_s = log.to_string_lossy().to_string();
+    let (hour, minute) = (9u32, 0u32);
+    if cfg!(target_os = "linux") {
+        let dir = crate::service::systemd_user_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("建 systemd 目录失败: {e}"))?;
+        let (svc, tmr) = systemd_draft_units(&exe, &log_s, hour, minute);
+        std::fs::write(dir.join(format!("{DRAFT_TIMER_NAME}.service")), svc).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{DRAFT_TIMER_NAME}.timer")), tmr).map_err(|e| e.to_string())?;
+        let run = |args: &[&str]| -> Result<std::process::Output, String> {
+            std::process::Command::new("systemctl")
+                .arg("--user")
+                .args(args)
+                .output()
+                .map_err(|e| format!("执行 systemctl 失败: {e}"))
+        };
+        let _ = run(&["daemon-reload"]);
+        let o = run(&["enable", "--now", &format!("{DRAFT_TIMER_NAME}.timer")])?;
+        if !o.status.success() {
+            return Err(format!(
+                "systemctl --user enable --now 失败: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+        }
+        Ok(format!(
+            "已安装 systemd user timer：{}（每天 {hour:02}:{minute:02} 跑 lessons --draft --days 1，日志 {}）",
+            dir.join(format!("{DRAFT_TIMER_NAME}.timer")).display(),
+            log.display()
+        ))
+    } else if cfg!(target_os = "macos") {
+        let dir = crate::service::launch_agents_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("建 LaunchAgents 目录失败: {e}"))?;
+        let label = "com.lyzbot.lessons-draft";
+        let plist = dir.join(format!("{label}.plist"));
+        let xml = launchd_draft_plist(label, &exe, &log_s, hour, minute);
+        std::fs::write(&plist, xml).map_err(|e| e.to_string())?;
+        let uid = String::from_utf8_lossy(
+            &std::process::Command::new("id").arg("-u").output().map_err(|e| e.to_string())?.stdout,
+        )
+        .trim()
+        .to_string();
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}"), &plist.to_string_lossy()])
+            .output();
+        let o = std::process::Command::new("launchctl")
+            .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
+            .output()
+            .map_err(|e| format!("执行 launchctl 失败: {e}"))?;
+        if !o.status.success() {
+            return Err(format!(
+                "launchctl bootstrap 失败: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+        }
+        Ok(format!(
+            "已安装 LaunchAgent：{}（每天 {hour:02}:{minute:02}，日志 {}）",
+            plist.display(),
+            log.display()
+        ))
+    } else if cfg!(target_os = "windows") {
+        let cmd_path = lessons_dir(&base).join("draft.cmd");
+        std::fs::write(&cmd_path, windows_draft_cmd(&exe, &log_s)).map_err(|e| e.to_string())?;
+        let o = std::process::Command::new("schtasks")
+            .args([
+                "/Create",
+                "/F",
+                "/SC",
+                "DAILY",
+                "/ST",
+                &format!("{hour:02}:{minute:02}"),
+                "/TN",
+                DRAFT_TIMER_NAME,
+                "/TR",
+                &cmd_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("执行 schtasks 失败: {e}"))?;
+        if !o.status.success() {
+            return Err(format!(
+                "schtasks /Create 失败: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+        }
+        let _ = std::fs::write(lessons_dir(&base).join(".draft_timer"), "1");
+        Ok(format!(
+            "已安装 Windows 计划任务 {DRAFT_TIMER_NAME}（每天 {hour:02}:{minute:02} 跑 {}）",
+            cmd_path.display()
+        ))
+    } else {
+        Err("当前平台不支持自动安装定时任务".into())
+    }
+}
+
+/// 启动时兜底：未装且没被 LYZBOT_NO_AUTO_DRAFT_TIMER 禁用 → 装一次（幂等；失败只记日志）
+pub fn ensure_draft_timer_quiet() {
+    if matches!(std::env::var("LYZBOT_NO_AUTO_DRAFT_TIMER").ok().as_deref(), Some("1") | Some("true")) {
+        return;
+    }
+    if draft_timer_installed() {
+        return;
+    }
+    match install_draft_timer() {
+        Ok(msg) => tracing::info!("自动安装 lessons 草稿定时任务: {msg}"),
+        Err(e) => tracing::warn!("自动安装 lessons 草稿定时任务失败: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,6 +1207,27 @@ mod tests {
         assert_eq!(all[0].process, "p");
         assert_eq!(all[0].fix, "f");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn draft_timer_texts() {
+        let (svc, tmr) = systemd_draft_units("/usr/bin/lyzbot", "/home/u/.lyzbot/lessons/draft.log", 9, 5);
+        assert!(svc.contains("Type=oneshot"));
+        assert!(svc.contains("ExecStart=/usr/bin/lyzbot lessons --draft --days 1"));
+        assert!(svc.contains("StandardOutput=append:/home/u/.lyzbot/lessons/draft.log"));
+        assert!(tmr.contains("OnCalendar=*-*-* 09:05:00"));
+        assert!(tmr.contains("Persistent=true"));
+        assert!(tmr.contains("WantedBy=timers.target"));
+        // 带空格的路径要加引号
+        let (svc2, _) = systemd_draft_units("/opt/my app/lyzbot", "/log", 9, 0);
+        assert!(svc2.contains("ExecStart=\"/opt/my app/lyzbot\" lessons --draft --days 1"));
+        let plist = launchd_draft_plist("com.lyzbot.lessons-draft", "/usr/bin/lyzbot", "/l/draft.log", 9, 0);
+        assert!(plist.contains("<integer>9</integer>") && plist.contains("<integer>0</integer>"));
+        assert!(plist.contains("<string>lessons</string>"));
+        assert!(plist.contains("<key>StartCalendarInterval</key>"));
+        let cmd = windows_draft_cmd("C:\\lyzbot.exe", "C:\\log.txt");
+        assert!(cmd.contains("\"C:\\lyzbot.exe\" lessons --draft --days 1 >> \"C:\\log.txt\" 2>&1"));
+        assert!(cmd.starts_with("@echo off\r\n"));
     }
 
     #[test]
