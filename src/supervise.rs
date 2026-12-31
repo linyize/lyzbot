@@ -315,6 +315,7 @@ async fn run_loop(base: &Path, roles: Vec<RoleSpec>) -> Result<()> {
     let exe = std::env::current_exe().context("取当前 exe 路径失败")?;
     let _ = std::fs::remove_file(ctrl_path(base));
     let sup_started = now_unix();
+    crate::incidents::spawn_hang_watchdog("supervise");
     let mut rt: Vec<RoleRt> = roles
         .into_iter()
         .map(|spec| RoleRt {

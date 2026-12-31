@@ -1314,6 +1314,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content, link_listen, link_to, link_name, link_token, link_pin } => {
             update::mark_started(&config::home_dir_default());
+            incidents::spawn_hang_watchdog("serve");
             dashboard::run(
                 &bind,
                 false,
@@ -1556,6 +1557,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 return qqbind::bind().await;
             }
             update::mark_started(&config::home_dir_default());
+            incidents::spawn_hang_watchdog("qq");
             let cfg = Arc::new(config::Config::load()?);
             let qq_cfg = cfg
                 .qq
@@ -2022,6 +2024,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Wecom => {
             update::mark_started(&config::home_dir_default());
+            incidents::spawn_hang_watchdog("wecom");
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg
                 .wecom
@@ -2481,6 +2484,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         }
         Cmd::Weixin { sub } => {
             update::mark_started(&config::home_dir_default());
+            incidents::spawn_hang_watchdog("weixin");
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg.weixin.clone().unwrap_or_default();
             let client = Arc::new(channel::weixin::WeixinClient::new(wcfg));
@@ -3696,6 +3700,7 @@ async fn run_cron_local(cfg: &Arc<config::Config>) -> Result<()> {
             let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                incidents::record(&config::home_dir_default(), "cron-fail", "cron", &format!("id={} {}", row.id, result.0));
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 result = exec_cron_job(&cfg2, &row, due).await;
             }
@@ -3852,6 +3857,7 @@ async fn run_cron_qq(cfg: &Arc<config::Config>, client: &Arc<channel::qq::QqClie
             let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                incidents::record(&config::home_dir_default(), "cron-fail", "cron", &format!("id={} {}", row.id, result.0));
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 result = exec_cron_job(&cfg2, &row, due).await;
             }
@@ -3914,6 +3920,7 @@ async fn run_cron_wecom(
             let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                incidents::record(&config::home_dir_default(), "cron-fail", "cron", &format!("id={} {}", row.id, result.0));
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 result = exec_cron_job(&cfg2, &row, due).await;
             }
@@ -4098,6 +4105,7 @@ async fn run_cron_weixin(
             let mut result = exec_cron_job(&cfg2, &row, due).await;
             if result.0.starts_with("出错:") {
                 tracing::warn!("cron [{}] 执行失败，10s 后重试: {}", row.id, result.0);
+                incidents::record(&config::home_dir_default(), "cron-fail", "cron", &format!("id={} {}", row.id, result.0));
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 result = exec_cron_job(&cfg2, &row, due).await;
             }

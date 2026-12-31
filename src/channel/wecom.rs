@@ -1053,6 +1053,12 @@ impl WecomClient {
         }
         if subscribed {
             tracing::warn!("企微长连接已断开，将重连");
+            crate::incidents::record(
+                &crate::config::home_dir_default(),
+                "channel-reconnect",
+                "wecom",
+                "企微长连接断开，将重连",
+            );
         }
         Ok(())
     }

@@ -101,15 +101,54 @@ pub fn fingerprint(kind: &str, detail: &str) -> String {
     d[..12].to_string()
 }
 
-/// 记一条故障（append JSONL；失败静默——故障记录本身绝不打扰主流程）
+/// 同一指纹在进程内的最小记录间隔（秒）：防 channel-reconnect 之类风暴把文件刷爆
+pub const THROTTLE_SECS: u64 = 60;
+
+fn throttle_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn throttle_ok(fp: &str) -> bool {
+    let mut g = throttle_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_unix();
+    if let Some(&t) = g.get(fp) {
+        if now.saturating_sub(t) < THROTTLE_SECS {
+            return false;
+        }
+    }
+    g.insert(fp.to_string(), now);
+    true
+}
+
+/// 故障记录里的会话标识脱敏：只留前缀（qq:c2c:… 之类），不把 openid/userid 写进 incidents
+pub fn mask_session(s: &str) -> String {
+    match s.split(':').take(2).collect::<Vec<_>>().as_slice() {
+        [a, b] => format!("{a}:{b}:…"),
+        _ => "…".to_string(),
+    }
+}
+
+#[cfg(test)]
+pub fn reset_throttle() {
+    throttle_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// 记一条故障（append JSONL；失败静默——故障记录本身绝不打扰主流程）；
+/// 同指纹 60s 内只写一次（进程内节流，防风暴）。
 pub fn record(base: &Path, kind: &str, role: &str, detail: &str) {
+    let fp = fingerprint(kind, detail);
+    if !throttle_ok(&fp) {
+        return;
+    }
     let inc = Incident {
         ts: now_unix(),
         kind: kind.to_string(),
         role: role.to_string(),
         version: crate::update::current_version().to_string(),
         node: crate::link::local_hostname(),
-        fingerprint: fingerprint(kind, detail),
+        fingerprint: fp,
         detail: clamp_detail(detail),
     };
     let p = jsonl_path(base);
@@ -331,6 +370,51 @@ pub fn report_text(base: &Path, days: u64) -> String {
     out
 }
 
+/// 事件循环心跳看门狗（「卡死」探测）：tokio 侧每 2s 打一次心跳，独立 std 线程每 5s 检查；
+/// 连续 30s 没心跳 = 事件循环冻结（运行时被阻塞/锁死/死循环）→ 记一条 `hang`。
+/// 独立 OS 线程写盘不受 tokio 冻结影响。须在 tokio runtime 内调用（长驻角色进程开头）。
+pub fn spawn_hang_watchdog(role: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HB: AtomicU64 = AtomicU64::new(0);
+    let tick_secs: u64 = std::env::var("LYZBOT_WATCHDOG_TICK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5).max(1);
+    let stall_secs: u64 = std::env::var("LYZBOT_WATCHDOG_STALL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30).max(1);
+    tokio::spawn(async {
+        loop {
+            HB.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+    let role = role.to_string();
+    std::thread::Builder::new()
+        .name("incident-watchdog".into())
+        .spawn(move || {
+            let mut last = HB.load(Ordering::Relaxed);
+            let mut stuck_since: Option<std::time::Instant> = None;
+            let mut recorded = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(tick_secs));
+                let cur = HB.load(Ordering::Relaxed);
+                if cur == last {
+                    let since = *stuck_since.get_or_insert_with(std::time::Instant::now);
+                    if !recorded && since.elapsed().as_secs() >= stall_secs {
+                        recorded = true;
+                        record(
+                            &crate::config::home_dir_default(),
+                            "hang",
+                            &role,
+                            &format!("事件循环冻结（心跳停摆 >{}s）", since.elapsed().as_secs()),
+                        );
+                    }
+                } else {
+                    last = cur;
+                    stuck_since = None;
+                    recorded = false;
+                }
+            }
+        })
+        .ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,20 +439,20 @@ mod tests {
 
     #[test]
     fn record_and_group() {
+        reset_throttle();
         let d = tmpdir("grp");
         record(&d, "panic", "wecom", "boom at x.rs:10:2 id 123");
+        // 同指纹 60s 内被节流，不重复写
         record(&d, "panic", "wecom", "boom at x.rs:11:2 id 456");
         record(&d, "crash-loop", "supervise", "wecom exit code=1 uptime=2s");
         let gs = groups_of(&d, 7);
         assert_eq!(gs.len(), 2);
-        assert_eq!(gs[0].count, 2);
-        assert_eq!(gs[0].kind, "panic");
-        assert_eq!(gs[0].roles, vec!["wecom"]);
+        assert_eq!(gs.iter().find(|g| g.kind == "panic").unwrap().count, 1, "同指纹应被节流");
         assert!(!gs[0].sample.is_empty());
         // 天数为过去窗口外 → 空
         assert!(groups_of(&d, 0).len() == 2);
         // raw 读取
-        assert_eq!(read_all(&d, 7).len(), 3);
+        assert_eq!(read_all(&d, 7).len(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -409,5 +493,33 @@ mod tests {
         assert_eq!(gs.len(), 1);
         assert_eq!(gs[0].kind, "panic");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hang_watchdog_records_when_runtime_frozen() {
+        reset_throttle();
+        let d = tmpdir("hang");
+        std::env::set_var("LYZBOT_HOME", &d);
+        std::env::set_var("LYZBOT_WATCHDOG_TICK_SECS", "1");
+        std::env::set_var("LYZBOT_WATCHDOG_STALL_SECS", "2");
+        spawn_hang_watchdog("test-role");
+        // 阻塞唯一 worker 线程：tokio 心跳任务无法推进 → 看门狗线程（独立 OS 线程）应记 hang
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        std::env::remove_var("LYZBOT_WATCHDOG_TICK_SECS");
+        std::env::remove_var("LYZBOT_WATCHDOG_STALL_SECS");
+        std::env::remove_var("LYZBOT_HOME");
+        let gs = groups_of(&d, 1);
+        assert!(
+            gs.iter().any(|g| g.kind == "hang" && g.roles.contains(&"test-role".to_string())),
+            "应记录 hang: {gs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mask_session_keeps_channel_prefix() {
+        assert_eq!(mask_session("qq:c2c:18E1BDD138D1A0314167A181B57F7F57"), "qq:c2c:…");
+        assert_eq!(mask_session("wecom:single:zhangsan"), "wecom:single:…");
+        assert_eq!(mask_session("local"), "…");
     }
 }

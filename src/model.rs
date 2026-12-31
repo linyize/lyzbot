@@ -575,6 +575,7 @@ async fn post_with_retry(cfg: &ModelCfg, body: &Value) -> Result<reqwest::Respon
             tokio::time::sleep(d).await;
         }
     }
+    crate::incidents::record(&crate::config::home_dir_default(), "model-error", "model", &last_err);
     bail!("{last_err}（已重试 {} 次）", delays.len())
 }
 
@@ -591,7 +592,14 @@ pub async fn chat(cfg: &ModelCfg, messages: &[Message], tools: Vec<Value>) -> Re
             }
         }
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("没有可用模型")))
+    let e = last.unwrap_or_else(|| anyhow::anyhow!("没有可用模型"));
+    crate::incidents::record(
+        &crate::config::home_dir_default(),
+        "model-all-failed",
+        "model",
+        &format!("chat 主+兜底全部失败: {e}"),
+    );
+    Err(e)
 }
 
 async fn chat_one(
@@ -635,6 +643,12 @@ async fn chat_one(
                 content = if stripped.is_empty() { None } else { Some(stripped) };
                 if !extra.is_empty() {
                     tracing::warn!("模型把工具调用写进正文（DSML 标记），已解析为 {} 个 tool_call", extra.len());
+                    crate::incidents::record(
+                        &crate::config::home_dir_default(),
+                        "model-dsml",
+                        "model",
+                        "模型把工具调用写进正文（DSML 标记），已抢救解析",
+                    );
                     tool_calls = extra;
                     let arr: Vec<Value> = tool_calls
                         .iter()
@@ -704,7 +718,14 @@ pub async fn chat_stream(cfg: &ModelCfg, messages: &[Message], tools: Vec<Value>
             }
         }
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("没有可用模型")))
+    let e = last.unwrap_or_else(|| anyhow::anyhow!("没有可用模型"));
+    crate::incidents::record(
+        &crate::config::home_dir_default(),
+        "model-all-failed",
+        "model",
+        &format!("chat_stream 主+兜底全部失败: {e}"),
+    );
+    Err(e)
 }
 
 async fn chat_stream_one(
@@ -740,6 +761,7 @@ async fn chat_stream_one(
             }
         }
     }
+    crate::incidents::record(&crate::config::home_dir_default(), "stream-interrupted", "model", &last_err);
     bail!("model api 流式失败（已重试）: {last_err}")
 }
 
@@ -825,6 +847,12 @@ async fn parse_stream(resp: reqwest::Response) -> Result<Reply> {
         }
         if !extra.is_empty() {
             tracing::warn!("模型把工具调用写进正文（DSML 标记），已解析为 {} 个 tool_call", extra.len());
+            crate::incidents::record(
+                &crate::config::home_dir_default(),
+                "model-dsml",
+                "model",
+                "模型把工具调用写进正文（DSML 标记），已抢救解析（流式）",
+            );
             tool_calls = extra;
         }
     }

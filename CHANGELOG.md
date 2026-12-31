@@ -7,6 +7,13 @@
 ### Added
 - **故障采集 incidents**（`src/incidents.rs`）：全局 panic hook（位置+自身栈帧摘要）、supervise crash-loop（快速退出）/ spawn-fail 自动落 `<data>/incidents/incidents.jsonl`（append-only，多进程安全；只存 kind/role/version/短摘要，不含对话正文/记忆/凭据）；fingerprint = kind+数字归一化 detail 的 md5 前 12 位，读取按指纹聚合
 - **`lyzbot incidents [--days N] [--json]`**：聚合报告（次数/角色/版本/首末时间/样例）
+- **更多 harness 常见故障类（自动采集）**：
+  - `hang`：事件循环心跳看门狗——tokio 每 2s 打心跳，独立 OS 线程每 5s 检查，停摆 >30s = 卡死/死锁冻结 → 记 `hang`（独立线程写盘，不受 tokio 冻结影响；`LYZBOT_WATCHDOG_TICK_SECS/STALL_SECS` 可调）；serve/qq/wecom/weixin/supervise 全部装上
+  - `turn-timeout`：单轮超过 `turn_max_seconds` 被强制收尾（session 脱敏为 `qq:c2c:…`）
+  - `model-error`（API 重试耗尽）/ `model-all-failed`（主+兜底全挂）/ `model-dsml`（模型把工具调用写进正文，已抢救）/ `stream-interrupted`（流式中断重试耗尽）
+  - `channel-reconnect`（QQ ws 断开重连 / 企微长连接断开）
+  - `cron-fail`（定时任务执行失败）
+  - `record()` 进程内同指纹 60s 节流（防重连风暴刷爆 jsonl）
 - **dashboard「踩坑」页**：顶部节点选择看任意节点故障聚合（`GET /api/incidents`，加入节点代理白名单）；**「📦 导出整个集群（JSON）」** 按钮调 `GET /api/incidents/export`——本机 + nodes.toml 直连 + 组网链路节点各自拉取，按指纹合并成一个 JSON 下载（不可达节点标 ok:false 逐条列出）
 
 ## [0.6.2] - 2026-12-31

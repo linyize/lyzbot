@@ -102,7 +102,7 @@
     </div>
     <div id="inc-summary" class="dim" style="font-size:12px"></div>
     <div id="inc-list" class="table-scroll"></div>
-    <div class="dim" style="font-size:12px">列表显示顶部「节点」选中节点（远程只读）的故障记录：panic / crash-loop（快速退出反复重启）/ spawn-fail（拉起失败），按指纹聚合。
+    <div class="dim" style="font-size:12px">列表显示顶部「节点」选中节点（远程只读）的故障记录（按指纹聚合）：panic（崩溃+hook 抓位置栈帧）/ hang（事件循环冻结>30s 看门狗）/ crash-loop（快速退出反复重启）/ spawn-fail（拉起失败）/ turn-timeout（单轮超时被强制收尾）/ model-error / model-all-failed（主+兜底模型全挂）/ model-dsml（模型把工具调用写进正文，已抢救）/ stream-interrupted（流式中断重试耗尽）/ channel-reconnect（通道断线重连）/ cron-fail（定时任务执行失败）。
       「导出整个集群」会把本机 + 所有已登记/链路节点的故障记录拉回来合并成一个 JSON 文件下载（不含对话正文）。</div>
   </section>
 
