@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+- **dashboard markdown 渲染**：聊天/会话详情助手消息渲染 markdown——标题、围栏代码块、有序/无序列表、引用、分隔线、表格（横向滚动容器）、`行内 code`、粗体、斜体、删除线、http(s) 链接；先整体转义再替换（防 XSS，javascript: 链接不生成）；会话摘要卡片长路径自动换行（`overflow-wrap: anywhere`）
+### Fixed
+- **节点下拉切完又弹出来**：`node-sel` focus 刷新节点列表时无条件重绘 options，手机原生选择器在重绘时被重开；改为列表未变不重绘、select 聚焦中延后到 blur 再重绘
 ## [0.6.0] - 2026-12-31
 
 ### Added

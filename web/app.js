@@ -380,7 +380,7 @@
         (m) =>
           `<div class="msg role-${esc(m.role)}"><div class="meta">${esc(roleZh(m.role))} · ${fmtTime(m.ts)} · #${esc(
             m.id
-          )}</div><div class="content">${esc(m.content)}</div></div>`
+          )}</div><div class="content">${m.role === "assistant" ? mdToHtml(m.content) : esc(m.content)}</div></div>`
       )
       .join("");
     const sum = d.summary ? `<h2>会话摘要</h2><div class="mem-item">${esc(d.summary)}</div>` : "";
@@ -1129,18 +1129,32 @@
     renderNodeOptions(sel, nodeList, want);
     $("node-wrap").classList.remove("hidden");
     sel.addEventListener("change", () => applyNode(sel.value));
-    // 展开下拉前刷新一次节点列表：新上线节点能立即出现；当前远程节点下线就自动退回本机
-    sel.addEventListener("focus", async () => {
+    // 展开下拉前刷新一次节点列表：新上线节点能立即出现；当前远程节点下线就自动退回本机。
+    // 注意：列表没变就不重绘 options（手机原生选择器在重绘 options 时会被重开——「切完节点又弹出下拉框」的根因）；
+    // 正在展开（select 处于 focus/activeElement）时也不动 DOM，等 blur 后再重绘
+    let nodesDirty = false;
+    const refreshNodesQuiet = async () => {
       try {
         const d = await api("/api/nodes?tree=1");
         if (!d.nodes || d.nodes.length <= 1) return;
-        nodeList = d.nodes;
         const cur = CUR_NODE;
-        renderNodeOptions(sel, nodeList, cur);
+        const changed = JSON.stringify(d.nodes) !== JSON.stringify(nodeList);
+        nodeList = d.nodes;
+        if (changed) {
+          if (document.activeElement === sel) nodesDirty = true;
+          else renderNodeOptions(sel, nodeList, cur);
+        }
         if (cur && !nodeList.some((n) => !n.local && (n.chain || n.name) === cur)) {
           applyNode("");
         }
       } catch (e) {}
+    };
+    sel.addEventListener("focus", () => { refreshNodesQuiet(); });
+    sel.addEventListener("blur", () => {
+      if (nodesDirty) {
+        nodesDirty = false;
+        renderNodeOptions(sel, nodeList, CUR_NODE);
+      }
     });
     if (want) {
       CUR_NODE = want;
@@ -1247,21 +1261,109 @@
     if (!r.ok) throw new Error((data && data.error) || r.status);
     return data;
   }
-  // 极简 markdown → HTML（先转义再替换：``` 代码块、`行内`、**粗体**、换行）
+  // markdown → HTML（安全：先整体转义，再做替换；支持 标题/代码块/列表/引用/表格/分隔线 + 行内 code/粗/斜/删/链接/换行）
   function mdToHtml(src) {
-    const s = esc(src || "");
-    const parts = s.split(/```/);
-    let out = "";
-    parts.forEach((p, i) => {
-      if (i % 2 === 1) {
-        out += `<pre>${p.replace(/^[a-zA-Z0-9_-]*\n/, "")}</pre>`;
-      } else {
-        out += p
-          .replace(/`([^`]+)`/g, "<code>$1</code>")
-          .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-          .replace(/\n/g, "<br>");
-      }
+    const blocks = [];
+    let s = String(src == null ? "" : src).replace(/\r\n?/g, "\n");
+    // 围栏代码块先摘出来（占位符替换后再整体转义）
+    s = s.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (m, lang, code) => {
+      blocks.push(`<pre data-lang="${esc((lang || "").trim())}">${esc(code.replace(/\n$/, ""))}</pre>`);
+      return "\n\u0000" + (blocks.length - 1) + "\u0000\n";
     });
+    const inline = (t) =>
+      t
+        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+        .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
+        .replace(/\*([^*\s][^*\n]*?)\*/g, "<i>$1</i>")
+        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    const lines = esc(s).split("\n");
+    const sepRe = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+    const cells = (line) => {
+      let t = line.trim();
+      if (t.startsWith("|")) t = t.slice(1);
+      if (t.endsWith("|")) t = t.slice(0, -1);
+      return t.split("|").map((c) => inline(c.trim()));
+    };
+    let out = "";
+    let list = null;
+    let para = [];
+    let tbl = [];
+    const flushPara = () => {
+      if (para.length) { out += "<p>" + para.join("<br>") + "</p>"; para = []; }
+    };
+    const flushList = () => {
+      if (list) { out += `</${list}>`; list = null; }
+    };
+    // 表格渲染
+    const renderTbl = () => {
+      if (!tbl.length) return "";
+      let h = '<div class="table-scroll"><table><thead><tr>' + tbl[0].map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+      for (let i = 1; i < tbl.length; i++) {
+        h += "<tr>" + tbl[i].map((c) => `<td>${c}</td>`).join("") + "</tr>";
+      }
+      h += "</tbody></table></div>";
+      tbl = [];
+      return h;
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const t = line.trim();
+      const plc = t.match(/^\u0000(\d+)\u0000$/);
+      if (plc) {
+        flushPara(); flushList(); out += renderTbl(); out += blocks[+plc[1]] || "";
+        continue;
+      }
+      if (!t) { flushPara(); flushList(); out += renderTbl(); continue; }
+      // 表格：本行含 | 且下一行是分隔行
+      if (t.includes("|") && i + 1 < lines.length && lines[i + 1].includes("-") && sepRe.test(lines[i + 1])) {
+        flushPara(); flushList();
+        if (!tbl.length) tbl.push(cells(line));
+        i += 1; // 跳过分隔行
+        while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].includes("|")) {
+          i += 1;
+          tbl.push(cells(lines[i]));
+        }
+        out += renderTbl();
+        continue;
+      }
+      let m;
+      if ((m = t.match(/^(#{1,6})\s+(.*)$/))) {
+        flushPara(); flushList(); out += renderTbl();
+        const n = m[1].length;
+        out += `<h${n}>${inline(m[2])}</h${n}>`;
+        continue;
+      }
+      if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) {
+        flushPara(); flushList(); out += renderTbl(); out += "<hr>";
+        continue;
+      }
+      if ((m = t.match(/^&gt;\s?(.*)$/))) {
+        flushPara(); flushList(); out += renderTbl();
+        let bq = [inline(m[1])];
+        while (i + 1 < lines.length && /^\s*&gt;\s?/.test(lines[i + 1])) {
+          i += 1;
+          bq.push(inline(lines[i].trim().replace(/^&gt;\s?/, "")));
+        }
+        out += `<blockquote>${bq.join("<br>")}</blockquote>`;
+        continue;
+      }
+      if ((m = t.match(/^[-*+]\s+(.*)$/))) {
+        flushPara(); out += renderTbl();
+        if (list !== "ul") { flushList(); out += "<ul>"; list = "ul"; }
+        out += `<li>${inline(m[1])}</li>`;
+        continue;
+      }
+      if ((m = t.match(/^\d+[.)]\s+(.*)$/))) {
+        flushPara(); out += renderTbl();
+        if (list !== "ol") { flushList(); out += "<ol>"; list = "ol"; }
+        out += `<li>${inline(m[1])}</li>`;
+        continue;
+      }
+      flushList(); out += renderTbl();
+      para.push(inline(line));
+    }
+    flushPara(); flushList(); out += renderTbl();
     return out;
   }
   function chatAdd(kind, html) {

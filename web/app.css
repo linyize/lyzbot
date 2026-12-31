@@ -339,3 +339,33 @@ td.ops button.mini { margin-left: 4px; }
 .mfa-box .row { margin-bottom: 8px; }
 #mfa-code { font-size: 18px; letter-spacing: 4px; max-width: 170px; flex: none; }
 #mfa-msg { min-height: 20px; font-size: 13px; }
+
+/* ---------- markdown 渲染（节点对话 / 会话详情） ---------- */
+.chat-msg { white-space: normal; }
+.chat-msg p, .msg .content p { margin: 4px 0; }
+.chat-msg h1, .chat-msg h2, .chat-msg h3, .chat-msg h4, .chat-msg h5, .chat-msg h6,
+.msg .content h1, .msg .content h2, .msg .content h3, .msg .content h4 {
+  margin: 8px 0 4px; font-size: 15px; color: var(--accent-2); line-height: 1.4;
+}
+.chat-msg h1, .msg .content h1 { font-size: 17px; }
+.chat-msg h2, .msg .content h2 { font-size: 16px; }
+.chat-msg ul, .chat-msg ol, .msg .content ul, .msg .content ol { margin: 4px 0; padding-left: 20px; }
+.chat-msg li, .msg .content li { margin: 2px 0; }
+.chat-msg blockquote, .msg .content blockquote {
+  margin: 4px 0; padding: 4px 10px; border-left: 3px solid var(--border-hi);
+  color: var(--dim); background: #ffffff08; border-radius: 4px;
+}
+.chat-msg hr, .msg .content hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+.chat-msg del, .msg .content del { color: var(--dim); }
+.chat-msg a, .msg .content a { color: var(--accent-2); }
+.chat-msg table, .msg .content table { border-collapse: collapse; margin: 6px 0; font-size: 13px; width: auto; }
+.chat-msg table th, .chat-msg table td, .msg .content table th, .msg .content table td {
+  border: 1px solid var(--border); padding: 4px 8px; white-space: nowrap;
+}
+.chat-msg table th, .msg .content table th { background: var(--panel-2); color: var(--accent-2); }
+.msg .content pre {
+  background: #ffffff10; padding: 8px; border-radius: 6px; overflow-x: auto;
+  white-space: pre; margin: 6px 0; max-height: none; border: none; font-size: 12px;
+}
+/* 长路径/URL 不撑破窄屏（会话摘要卡片 / 消息 / 聊天） */
+.mem-item, .msg .content, .chat-msg { overflow-wrap: anywhere; }
