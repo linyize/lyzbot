@@ -8,6 +8,7 @@
 - **经验教训 lessons（跨集群共享的「故障志」）**：agent 踩坑后调用新内置工具 `record_lesson` 记录经过+分析——`{id, ts, updated_ts, node, nodes, version, role, status(open|fixed|workaround|wontfix), severity(low|medium|high), tags[], fingerprint(关联 incidents 指纹), title, symptom, process, root_cause, fix, session(脱敏)}`，存 `<data_dir>/lessons/lessons.jsonl` + 可读副本 `<data_dir>/lessons/md/<id>.md`；同 title（规范化后 md5 前 12 hex 为 id）再记录 = 更新同一条（保留首次 ts，只覆盖非空字段，可事后补 fix/改 status）
 - lessons 接口与导出：dashboard `GET /api/lessons?days=&limit=`（进集群只读白名单，`?node=` 可远程看）；`/api/incidents/export` 一键导出同时带 `lessons:{nodes,merged}` + `lesson_legend`（跨节点按 id 合并、nodes 并集、正文取 updated_ts 最新）；CLI `lyzbot lessons [--days N] [--json]`；踩坑页新增「经验教训（故障志）」列表（状态/严重度/标签/指纹/节点，可展开经过/根因/修法）
 - 系统提示词新增 `record_lesson` 工具目录项 + 规则：踩了有教学价值的坑就记下经过与分析（与个人化 skill 互补：skill 记流程，lesson 记踩坑分析）
+- **半自动草稿 `lyzbot lessons --draft [--days N] [--force]`**：聚合窗口内 incidents（按指纹组，剔外部类）+ 失败工具调用（store `tool_calls_failed_since` → 按 tool/state/args 前缀计数）→ 调模型输出 JSON 数组草稿 → 落盘为 status=open、tag=auto-draft、role=draft 的 lesson；同 title 已存在默认跳过（`--force` 才覆盖，防草稿冲掉人工内容）；无素材直接提示不调模型。挂 cron 即可每天自动兜底（例：`lyzbot lessons --draft --days 1`）
 
 ### Changed
 - **incidents 规范化结构化**：固定枚举 `Kind`（panic/hang/crash-loop/spawn-fail/turn-timeout + 外部类 model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail），每条记录统一 `{ts,kind,role,version,node,fingerprint,summary,fields}`，`fields` 按 kind 固定字段集（`Kind::fields()`），采集点一律走 `record_*` 系列函数（不再手拼字符串）；旧 jsonl 行向后兼容（缺 fields 读作空、未知 kind→unknown）；summary/JSON/导出带 `schema` 版本与 `kinds` legend

@@ -534,6 +534,234 @@ pub fn parse_tags(v: &serde_json::Value, key: &str) -> Vec<String> {
     }
 }
 
+
+// ───────────────────────── 半自动草稿（incidents + 失败工具调用 → 模型写 lesson 草稿） ─────────────────────────
+
+/// 失败工具调用聚合行（run_draft 输入）
+#[derive(Debug, Clone, Default)]
+pub struct FailureRow {
+    pub tool: String,
+    pub state: String,
+    pub args_preview: String,
+    pub count: usize,
+    pub max_dur_ms: u64,
+}
+
+/// 把失败调用按 (tool, state, args 前 80 字) 聚合成计数行（count 降序，限 limit）
+pub fn aggregate_failures(rows: &[(String, String, String, String, u64)], limit: usize) -> Vec<FailureRow> {
+    let mut map: std::collections::HashMap<(String, String, String), FailureRow> = std::collections::HashMap::new();
+    for (_sess, tool, state, args, dur) in rows {
+        let key = (tool.clone(), state.clone(), clamp(args, 80));
+        let e = map.entry(key).or_insert_with(|| FailureRow {
+            tool: tool.clone(),
+            state: state.clone(),
+            args_preview: clamp(args, 80),
+            ..Default::default()
+        });
+        e.count += 1;
+        e.max_dur_ms = e.max_dur_ms.max(*dur);
+    }
+    let mut v: Vec<FailureRow> = map.into_values().collect();
+    v.sort_by(|a, b| b.count.cmp(&a.count).then(b.max_dur_ms.cmp(&a.max_dur_ms)));
+    v.truncate(limit.max(1));
+    v
+}
+
+fn days_label(days: u64) -> String {
+    if days == 0 {
+        "全部".to_string()
+    } else {
+        format!("{days} 天")
+    }
+}
+
+/// 草稿复盘请求的 messages（incidents 组 + 失败调用聚合 → 让模型输出 JSON 数组）
+pub fn draft_messages(incidents: &[crate::incidents::Group], failures: &[FailureRow], days: u64) -> Vec<crate::model::Message> {
+    let sys = "你是 lyzbot 的故障复盘助手。给你最近一段时间的故障统计（incidents：按指纹聚合的 panic/hang/crash-loop/timeout 等）和失败的工具调用统计。\n找出其中「值得沉淀为经验教训」的坑，写成 0~3 条 lesson，供以后的会话参考。\n要求：\n1) 只写数据里能支持的内容，绝不编造没出现的报错/结论；\n2) title 用一句话点名这个坑（同坑用同 title，方便去重）；\n3) symptom=现象，process=经过/排查路径，root_cause=根因分析，fix=修法（数据里看不出来就留空字符串，别瞎猜）；\n4) tags=1~4 个短标签；若某条对应某个 incident，把它的 fingerprint 填进该条；\n5) severity 取 low|medium|high；status 统一写 open（草稿待确认）。\n只输出一个 JSON 数组（不要 markdown 代码块、不要其它文字）；没有值得写的就输出 []。";
+    let mut usr = format!("【统计窗口】最近 {}\n\n【incidents（按指纹聚合，共 {} 组）】\n", days_label(days), incidents.len());
+    if incidents.is_empty() {
+        usr.push_str("（无）\n");
+    }
+    for g in incidents {
+        usr.push_str(&format!(
+            "- x{} kind={} fp={} roles={} nodes={} last={} :: {} fields={}\n",
+            g.count,
+            g.kind,
+            g.fingerprint,
+            g.roles.join(","),
+            g.nodes.join(","),
+            fmt_ts(g.last_ts),
+            clamp(&g.summary, 200),
+            clamp(&g.fields.to_string(), 200)
+        ));
+    }
+    usr.push_str(&format!("\n【失败工具调用（聚合，共 {} 组）】\n", failures.len()));
+    if failures.is_empty() {
+        usr.push_str("（无）\n");
+    }
+    for f in failures {
+        usr.push_str(&format!(
+            "- x{} tool={} state={} max_dur={}ms :: {}\n",
+            f.count,
+            f.tool,
+            f.state,
+            f.max_dur_ms,
+            f.args_preview.replace(['\n', '\r'], " ")
+        ));
+    }
+    vec![
+        crate::model::Message::system(sys),
+        crate::model::Message::text("user", &usr),
+    ]
+}
+
+/// 解析模型返回的草稿 JSON（容忍 ```json 代码块/前后杂文字；接受数组或单个对象）。
+/// 每项字段同 LessonInput；status 强制 open（草稿），tags 字符串/数组都收。
+pub fn parse_draft_json(text: &str) -> Result<Vec<LessonInput>, String> {
+    let t = text.trim();
+    // 去 markdown 代码围栏
+    let t = if let Some(rest) = t.strip_prefix("```") {
+        let rest = rest.trim_start_matches(|c: char| c.is_alphabetic());
+        let rest = rest.trim_start();
+        rest.trim_end().trim_end_matches("```").trim()
+    } else {
+        t
+    };
+    // 取最外层 [ ... ]，没有数组再找 { ... }
+    let (lo, hi) = if let (Some(a), Some(b)) = (t.find('['), t.rfind(']')) {
+        if a < b {
+            (a, b)
+        } else {
+            return Err(format!("没找到 JSON 内容: {}", clamp(t, 120)));
+        }
+    } else if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if a < b {
+            (a, b)
+        } else {
+            return Err(format!("没找到 JSON 内容: {}", clamp(t, 120)));
+        }
+    } else {
+        return Err(format!("没找到 JSON 内容: {}", clamp(t, 120)));
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&t[lo..=hi]).map_err(|e| format!("草稿 JSON 解析失败: {e}"))?;
+    let arr = match v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(_) => vec![v],
+        _ => return Err("草稿 JSON 既不是数组也不是对象".into()),
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let mut inp = LessonInput::default();
+        inp.title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.symptom = item.get("symptom").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.process = item.get("process").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.root_cause = item.get("root_cause").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.fix = item.get("fix").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.fingerprint = item.get("fingerprint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.severity = item.get("severity").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        inp.tags = parse_tags(&item, "tags");
+        inp.status = "open".to_string();
+        inp.role = "draft".to_string();
+        inp.session.clear();
+        if !inp.title.trim().is_empty() {
+            out.push(inp);
+        }
+    }
+    Ok(out)
+}
+
+/// 落盘草稿：加 auto-draft 标签、status 强制 open；同 id 已存在且 !force 则跳过（不覆盖已有内容）。
+/// 返回 (新写入, 跳过说明)
+pub fn apply_drafts(base: &Path, drafts: &[LessonInput], force: bool) -> (Vec<Lesson>, Vec<String>) {
+    let existing: std::collections::HashSet<String> = read_all(base, 0).into_iter().map(|l| l.id).collect();
+    let mut written = Vec::new();
+    let mut skipped = Vec::new();
+    for d in drafts {
+        if d.title.trim().is_empty() {
+            continue;
+        }
+        let id = lesson_id(&d.title);
+        if existing.contains(&id) && !force {
+            skipped.push(format!("已存在同 title lesson，跳过: {} ({id})", d.title));
+            continue;
+        }
+        let mut inp = d.clone();
+        inp.status = "open".to_string();
+        if inp.role.trim().is_empty() {
+            inp.role = "draft".to_string();
+        }
+        if !inp.tags.iter().any(|t| t == "auto-draft") {
+            inp.tags.push("auto-draft".to_string());
+        }
+        match record_lesson(base, &inp) {
+            Ok(l) => written.push(l),
+            Err(e) => skipped.push(format!("写入失败 {}: {e}", d.title)),
+        }
+    }
+    (written, skipped)
+}
+
+/// 草稿运行结果（CLI 输出用）
+#[derive(Debug, Default)]
+pub struct DraftReport {
+    pub incidents: usize,
+    pub failures: usize,
+    pub drafts: Vec<Lesson>,
+    pub skipped: Vec<String>,
+    pub raw_empty: bool,
+}
+
+/// 半自动草稿：聚合最近 days 天的 incidents + 失败工具调用 → 调模型写草稿 lesson（status=open, tag=auto-draft）
+pub async fn run_draft(
+    base: &Path,
+    cfg: &crate::config::Config,
+    days: u64,
+    force: bool,
+) -> Result<DraftReport, String> {
+    let incs = crate::incidents::groups_of(base, days);
+    // 外部环境类不参与草稿（默认也没采集；万一采集了也过滤掉）
+    let incs: Vec<crate::incidents::Group> = incs
+        .into_iter()
+        .filter(|g| {
+            serde_json::from_value::<crate::incidents::Kind>(serde_json::json!(g.kind))
+                .map(|k| !k.is_external())
+                .unwrap_or(true)
+        })
+        .take(40)
+        .collect();
+    let mut failures: Vec<FailureRow> = Vec::new();
+    let db = cfg.db_path();
+    let cutoff = if days == 0 { 0i64 } else { now_unix().saturating_sub(days.saturating_mul(86400)) as i64 };
+    if db.exists() {
+        match crate::store::Store::open(&db) {
+            Ok(st) => match st.tool_calls_failed_since(cutoff, 500) {
+                Ok(rows) => failures = aggregate_failures(&rows, 30),
+                Err(e) => tracing::warn!("读失败工具调用失败: {e}"),
+            },
+            Err(e) => tracing::warn!("打开 db 失败（跳过失败调用统计）: {e}"),
+        }
+    }
+    let mut rep = DraftReport { incidents: incs.len(), failures: failures.len(), ..Default::default() };
+    if incs.is_empty() && failures.is_empty() {
+        return Ok(rep);
+    }
+    let msgs = draft_messages(&incs, &failures, days);
+    let r = crate::model::chat(&cfg.model, &msgs, vec![])
+        .await
+        .map_err(|e| format!("模型调用失败: {e}"))?;
+    let text = r.content.unwrap_or_default();
+    let drafts = parse_draft_json(&text)?;
+    if drafts.is_empty() {
+        rep.raw_empty = true;
+        return Ok(rep);
+    }
+    let (written, skipped) = apply_drafts(base, &drafts, force);
+    rep.drafts = written;
+    rep.skipped = skipped;
+    Ok(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +887,95 @@ mod tests {
         let txt = report_text(&d, 7);
         assert!(txt.contains("坑一") && txt.contains("经过: p"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_draft_json_handles_fence_and_single_object() {
+        let t = "好的，草稿如下：\n```json\n[{\"title\":\"A 坑\",\"symptom\":\"报错\",\"tags\":\"x, y\",\"fingerprint\":\"abc123\",\"severity\":\"high\"}]\n```\n以上。";
+        let v = parse_draft_json(t).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].title, "A 坑");
+        assert_eq!(v[0].tags, vec!["x", "y"]);
+        assert_eq!(v[0].fingerprint, "abc123");
+        assert_eq!(v[0].status, "open", "status 强制 open");
+        assert_eq!(v[0].role, "draft");
+        // 单对象
+        let v = parse_draft_json("{\"title\":\"B\",\"root_cause\":\"r\"}").unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].root_cause, "r");
+        // 空数组
+        assert!(parse_draft_json("[]").unwrap().is_empty());
+        // 垃圾
+        assert!(parse_draft_json("没有 json").is_err());
+        // 缺 title 的项被丢
+        let v = parse_draft_json("[{\"title\":\"\",\"symptom\":\"s\"},{\"title\":\"C\",\"fix\":\"f\"}]").unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].title, "C");
+    }
+
+    #[test]
+    fn apply_drafts_skips_existing_unless_force() {
+        let d = tmpdir("draft");
+        let mut a = inp("已有坑");
+        a.process = "人工写的过程".into();
+        let l = record_lesson(&d, &a).unwrap();
+        let mut d1 = inp("已有坑");
+        d1.process = "草稿内容".into();
+        d1.status = "fixed".into();
+        let mut d2 = inp("全新坑");
+        d2.root_cause = "新根因".into();
+        let (w, sk) = apply_drafts(&d, &[d1.clone(), d2.clone()], false);
+        assert_eq!(w.len(), 1, "只写新坑");
+        assert_eq!(w[0].tags, vec!["auto-draft"]);
+        assert_eq!(w[0].status, "open");
+        assert_eq!(sk.len(), 1);
+        assert!(sk[0].contains(&l.id));
+        // 已有内容未被覆盖
+        let old = read_all(&d, 0).into_iter().find(|x| x.id == l.id).unwrap();
+        assert_eq!(old.process, "人工写的过程");
+        // force 覆盖
+        let (w, _) = apply_drafts(&d, std::slice::from_ref(&d1), true);
+        assert_eq!(w.len(), 1);
+        let old = read_all(&d, 0).into_iter().find(|x| x.id == l.id).unwrap();
+        assert_eq!(old.process, "草稿内容");
+        assert_eq!(old.status, "open", "force 也强制 open（草稿）");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn aggregate_failures_and_draft_messages() {
+        let rows = vec![
+            ("s1".to_string(), "terminal".to_string(), "done".to_string(), "{\"command\":\"bad cmd\"}".to_string(), 30u64),
+            ("s2".to_string(), "terminal".to_string(), "done".to_string(), "{\"command\":\"bad cmd\"}".to_string(), 50),
+            ("s1".to_string(), "web_fetch".to_string(), "interrupted".to_string(), "{}".to_string(), 0),
+        ];
+        let agg = aggregate_failures(&rows, 10);
+        assert_eq!(agg.len(), 2);
+        assert_eq!(agg[0].tool, "terminal");
+        assert_eq!(agg[0].count, 2);
+        assert_eq!(agg[0].max_dur_ms, 50);
+        let incs = vec![crate::incidents::Group {
+            fingerprint: "fp1234567890".into(),
+            kind: "panic".into(),
+            count: 3,
+            roles: vec!["qq".into()],
+            versions: vec!["0.6.2".into()],
+            nodes: vec!["TY".into()],
+            first_ts: 1,
+            last_ts: 2,
+            summary: "boom".into(),
+            fields: serde_json::json!({"location": "x.rs:1"}),
+        }];
+        let msgs = draft_messages(&incs, &agg, 1);
+        assert_eq!(msgs.len(), 2);
+        let sys = msgs[0].content.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+        assert!(sys.contains("JSON 数组"));
+        let usr = msgs[1].content.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+        assert!(usr.contains("fp1234567890") && usr.contains("x2 tool=terminal"));
+        // 空素材也给占位
+        let m2 = draft_messages(&[], &[], 7);
+        let u2 = m2[1].content.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+        assert!(u2.contains("（无）"));
     }
 
     #[test]

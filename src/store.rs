@@ -1242,6 +1242,33 @@ impl Store {
     }
 
     /// 查该 session 最近的工具调用记录（id, tool, state, ok, approval, args_preview, dur_ms）
+    /// 时间窗内的失败工具调用（ok=0，已结束/中断）：(session, tool, state, args_preview, dur_ms)
+    /// 供 lessons 草稿复盘聚合用（按 updated_at 倒序，限 limit）
+    pub fn tool_calls_failed_since(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, String, u64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT session, tool, state, args_preview, dur_ms FROM tool_calls
+             WHERE created_at >= ?1 AND ok=0 AND state IN ('done','failed','interrupted')
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(rusqlite::params![since_ts, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? as u64,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn tool_calls_recent(&self, session: &str, limit: usize) -> Result<Vec<(String, String, bool, String, String, u64)>> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
@@ -1395,6 +1422,24 @@ mod tests {
         let st2 = Store::open(&p).unwrap();
         assert_eq!(st2.user_version().unwrap(), SCHEMA_VERSION);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn tool_calls_failed_since_filters_window_and_ok() {
+        let dir = std::env::temp_dir().join(format!("lyzbot_tcf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(&dir.join("t.db")).unwrap();
+        let id1 = st.tool_call_start("s1", "c1", "terminal", "h1", "{\"command\":\"ls\"}", "none").unwrap();
+        st.tool_call_finish(id1, true, 5, "ok").unwrap();
+        let id2 = st.tool_call_start("s1", "c2", "terminal", "h2", "{\"command\":\"bad\"}", "none").unwrap();
+        st.tool_call_finish(id2, false, 7, "err").unwrap();
+        let rows = st.tool_calls_failed_since(0, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "terminal");
+        assert!(rows[0].3.contains("bad"));
+        assert!(st.tool_calls_failed_since(9_999_999_999, 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

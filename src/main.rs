@@ -388,6 +388,12 @@ enum Cmd {
         /// 输出 JSON（给脚本/导出用）
         #[arg(long)]
         json: bool,
+        /// 半自动草稿：聚合近期 incidents + 失败工具调用 → 调模型写草稿 lesson（status=open, tag=auto-draft）
+        #[arg(long)]
+        draft: bool,
+        /// 草稿与已有 lesson 同 title 时也覆盖（默认跳过已有）
+        #[arg(long)]
+        force: bool,
     },
     /// 紧急暂停：停止 cron dispatch 与新消息轮次（写 <data_dir>/PAUSED，不杀进程）
     Pause {
@@ -1562,9 +1568,39 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 print!("{}", incidents::report_text(&base, days));
             }
         }
-        Cmd::Lessons { days, json } => {
+        Cmd::Lessons { days, json, draft, force } => {
             let base = config::data_dir();
-            if json {
+            if draft {
+                let cfg = config::Config::load()?;
+                let rep = lessons::run_draft(&base, &cfg, days, force).await.map_err(|e| anyhow::anyhow!(e))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "incidents": rep.incidents,
+                            "failures": rep.failures,
+                            "drafted": rep.drafts,
+                            "skipped": rep.skipped,
+                            "raw_empty": rep.raw_empty,
+                        }))?
+                    );
+                } else if rep.incidents == 0 && rep.failures == 0 {
+                    println!("最近 {days} 天没有 incidents 或失败工具调用，无需生成草稿。");
+                } else if rep.drafts.is_empty() && rep.skipped.is_empty() {
+                    println!(
+                        "素材：incidents {} 组 / 失败调用 {} 组 → 模型认为无可沉淀的坑（或全被跳过）。",
+                        rep.incidents, rep.failures
+                    );
+                } else {
+                    println!("素材：incidents {} 组 / 失败调用 {} 组", rep.incidents, rep.failures);
+                    for l in &rep.drafts {
+                        println!("✅ 写入草稿 [{}] {} (id={})", l.status, l.title, l.id);
+                    }
+                    for s in &rep.skipped {
+                        println!("↷ {s}");
+                    }
+                }
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&lessons::summary_json(&base, days, 500))?);
             } else {
                 print!("{}", lessons::report_text(&base, days));
