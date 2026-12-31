@@ -66,6 +66,8 @@ pub struct Ctx {
     pub links: std::sync::Arc<crate::link::LinkRegistry>,
     /// 本节点唯一 id（[0-9a-f]{8,32}，仅链路启用时生成，<data_dir>/link_node_id）
     pub node_id: String,
+    /// 本节点在集群里的别名（--link-name；仅客户端侧有，hub/未组网时为空）
+    pub link_name: String,
 }
 
 /// `lyzbot dashboard` / `serve` 的组网链路参数（`--link-listen`/`--link-to`/…）
@@ -177,6 +179,7 @@ pub async fn run(
         ui,
         links: Arc::new(crate::link::LinkRegistry::default()),
         node_id: node_id.clone(),
+        link_name: link.name.clone(),
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
     if ctx.ui {
@@ -1047,7 +1050,14 @@ fn api_profiles(ctx: &Ctx) -> Resp {
 /// 展开用各节点自己在 /api/nodes 里报的 url + 集群 token（没有 cluster_token 就只列直连）
 async fn api_nodes(q: &[(String, String)], ctx: &Ctx) -> Resp {
     let tree = query_get(q, "tree").map(|v| v == "1" || v == "true").unwrap_or(false);
-    let mut out = vec![json!({"name": "local", "local": true, "url": "", "chain": ""})];
+    let mut local = json!({
+        "name": "local", "local": true, "url": "", "chain": "",
+        "host": crate::link::local_hostname()
+    });
+    if !ctx.link_name.is_empty() {
+        local["alias"] = json!(ctx.link_name);
+    }
+    let mut out = vec![local];
     let mut seen: Vec<String> = Vec::new();
     for n in &ctx.nodes {
         seen.push(n.name.clone());
@@ -1555,6 +1565,7 @@ mod tests {
             ui: true,
             links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
             node_id: String::new(),
+            link_name: String::new(),
         }
     }
 
@@ -1571,6 +1582,7 @@ mod tests {
             ui: true,
             links: std::sync::Arc::new(crate::link::LinkRegistry::default()),
             node_id: String::new(),
+            link_name: String::new(),
         }
     }
 
@@ -2348,6 +2360,7 @@ token_file = "tok.txt"
 
         let base = mk_base("node-central");
         let mut ctx = mk_ctx(base.clone(), "tok-c-123456", true, true);
+        ctx.link_name = "ty".to_string();
         ctx.nodes = vec![Node {
             name: "strix".to_string(),
             url: format!("http://{raddr}"),
@@ -2363,6 +2376,11 @@ token_file = "tok.txt"
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["nodes"][0]["name"], "local");
         assert_eq!(v["nodes"][0]["local"], true);
+        assert!(
+            v["nodes"][0]["host"].as_str().map(|h| !h.is_empty()).unwrap_or(false),
+            "local 应带 host 便于下拉显示: {b}"
+        );
+        assert_eq!(v["nodes"][0]["alias"], "ty", "local 应带 --link-name 别名: {b}");
         assert_eq!(v["nodes"][1]["name"], "strix");
         assert_eq!(v["nodes"][1]["local"], false);
         assert!(!b.contains("tok-remote"), "不得泄漏远端 token: {b}");

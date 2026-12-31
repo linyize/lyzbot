@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **dashboard 节点下拉框「本机」也显示别名/主机名**：`/api/nodes` 的 local 项新增 `host`（取 `link::local_hostname()`）与 `alias`（`--link-name`，仅组网客户端有）；下拉选项由 `本机` 改为 `本机 · <alias> · <host>`（缺项自动省略，与远程节点 `name · host` 风格一致）；断言 local 带非空 host 和 alias
+
 ## [0.5.18] - 2026-12-31
 
 ### Fixed

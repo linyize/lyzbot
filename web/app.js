@@ -413,7 +413,7 @@
     sel.innerHTML = list
       .map((n) =>
         n.local
-          ? `<option value="">本机</option>`
+          ? `<option value="">${esc(["本机", n.alias, n.host].filter(Boolean).join(" · "))}</option>`
           : `<option value="${esc(n.chain || n.name)}">${esc(nodeLabel(n, nameCount))}</option>`
       )
       .join("");
