@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.21] - 2026-12-31
+
 ### Changed
 - **网络信息精简为内网 IP + 外网 IP**（`/api/env` → `network` 只剩 `local_ip` / `public_ip` / `public_ip_source` 三项）：删掉 0.5.20 加的网络接口/MAC、网关/DNS、监听端口、当前连接、防火墙采集（各平台相应代码全砍，Windows 少跑一条 PowerShell，冷采集从 ~6s 降到 ~2-3s）；`local_ip` 用 UDP socket `connect` 到公网地址（不发包）取路由出口网卡地址，跨平台零子进程；`public_ip` 直连探测轮询 myip.ipip.net → ip.sb → ifconfig.me → ipinfo.io（`reqwest .no_proxy()`——本机代理出口不是本机出口；单独线程 + 独立 runtime，不依赖调用方 tokio 上下文；每个 2s 超时，全失败=null）；概览环境卡片改为「内网 IP」「外网 IP」两张
 - **修 Windows 节点 /api/env 报「链路不可达: 超时（5s）」**（节点联机代理）：
@@ -630,7 +632,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.20...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.21...HEAD
+[0.5.21]: https://github.com/linyize/lyzbot/compare/v0.5.20...v0.5.21
 [0.5.20]: https://github.com/linyize/lyzbot/compare/v0.5.19...v0.5.20
 [0.5.19]: https://github.com/linyize/lyzbot/compare/v0.5.18...v0.5.19
 [0.5.18]: https://github.com/linyize/lyzbot/compare/v0.5.17...v0.5.18
