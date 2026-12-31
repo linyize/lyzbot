@@ -123,6 +123,7 @@ async fn goal_round_turn(cfg: &Arc<config::Config>, session: &str) -> Option<Str
         tools: &reg,
         outbox: &outbox,
         bg_jobs: &bg_jobs,
+        selfheal: false,
         approve: None,
     };
     tracing::info!(%session, round, cap, "/goal 自动续跑第 {round} 轮");
@@ -197,6 +198,9 @@ enum CronCmd {
         /// 可选：<data_dir>/scripts/ 下的脚本相对名；触发时先跑脚本，stdout 送进 prompt
         #[arg(long, default_value = "")]
         script: String,
+        /// 自愈模式：注入自愈合同 + 工具白名单门禁 + 要求修复后挂验证任务
+        #[arg(long)]
+        selfheal: bool,
     },
     /// 删除定时任务
     Rm { id: i64 },
@@ -1086,7 +1090,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let reg = tools::ToolRegistry::discover(&cfg.tools_dir())?;
             let outbox = std::sync::Mutex::new(Vec::new());
             let bg_jobs = std::sync::Mutex::new(Vec::new());
-            let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+            let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
             let out = if let Some(q) = exec::parse_btw(&prompt) {
                 if q.is_empty() {
                     exec::BTW_HELP.to_string()
@@ -1119,12 +1123,13 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     }
                     for r in rows {
                         println!(
-                            "[{}] {} | {} | {} | target={} | last_run={}",
+                            "[{}] {} | {} | {} | target={}{} | last_run={}",
                             r.id,
                             if r.enabled { "启用" } else { "停用" },
                             r.cron,
                             r.prompt,
                             r.target,
+                            if r.selfheal { " | 自愈" } else { "" },
                             if r.last_run > 0 {
                                 cron::format_minute_local(r.last_run)
                             } else {
@@ -1136,7 +1141,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         }
                     }
                 }
-                CronCmd::Add { expr, prompt, target, script } => {
+                CronCmd::Add { expr, prompt, target, script, selfheal } => {
                     if expr.split_whitespace().count() != 5 {
                         anyhow::bail!(
                             "cron 表达式要 5 个字段：分 时 日 月 周（例：\"30 9 * * *\" 每天 9:30）"
@@ -1150,8 +1155,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     if prompt.trim().is_empty() && script.trim().is_empty() {
                         anyhow::bail!("prompt 与 --script 至少给一个");
                     }
-                    let id = store.cron_add(&expr, &prompt, &target, &script)?;
-                    println!("已添加定时任务 [{id}] {expr} → {target}");
+                    let id = store.cron_add_ex(&expr, &prompt, &target, &script, selfheal)?;
+                    println!(
+                        "已添加定时任务 [{id}] {expr} → {target}{}",
+                        if selfheal { "（自愈模式）" } else { "" }
+                    );
                     println!("（对应通道进程在跑即生效：QQ=lyzbot.service，企微=lyzbot-wecom，微信=lyzbot-weixin）");
                 }
                 CronCmd::Rm { id } => {
@@ -1787,7 +1795,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
@@ -2237,7 +2245,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
                         let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
@@ -2680,7 +2688,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
                         let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
@@ -2774,7 +2782,7 @@ async fn compress_command(cfg: &Arc<config::Config>, session: &str) -> String {
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
     match agent.maybe_compact(session, true).await {
         Ok(Some(info)) => format!("✅ {info}（原文已存档，摘要已生效）"),
         Ok(None) => "没有可压缩的历史（消息太少或摘要为空）".to_string(),
@@ -3099,7 +3107,7 @@ async fn bg_followup(
     let reg = tools::ToolRegistry::discover(&cfg.tools_dir()).ok()?;
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
     let notice = bg_notice_text(job, rc, tail);
     let prompt = if bg_looks_ok(rc) {
         format!("{notice}\n\n（后台任务刚结束，成功。请向用户简洁汇报结论：做了什么、关键数字；可疑的话可看日志核实）")
@@ -3298,7 +3306,7 @@ async fn run_subagent_followup(
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
     match agent.run(session, &prompt).await {
         Ok(r) => {
             // 结果已整合送达 → 删持久化子代理行（防止重启后重复补送）
@@ -3588,7 +3596,7 @@ async fn exec_cron_job(
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: row.selfheal, approve: None };
     // 可选脚本：<data_dir>/scripts/<name>（相对名，拒 .. / 绝对路径）。先跑脚本，stdout 拼进 prompt
     let mut script_out = String::new();
     if !row.script.trim().is_empty() {
@@ -3647,11 +3655,25 @@ async fn exec_cron_job(
         (false, true) => format!("{tag} {}", row.prompt),
         (false, false) => format!("{tag} {}\n\n[脚本 {} 输出]\n{script_out}", row.prompt, row.script.trim()),
     };
+    // 自愈合同后置校验：记录执行前 cron 任务 id 集合，跑完看有没有新建验证任务
+    let cron_ids_before: Vec<i64> = store
+        .cron_list()
+        .map(|v| v.iter().map(|r| r.id).collect())
+        .unwrap_or_default();
     let reply = match agent.run(&session, &prompt).await {
         Ok(r) => r,
         Err(e) => format!("出错: {e}"),
     };
-    let (text, mut media) = split_media(&reply);
+    let (mut text, mut media) = split_media(&reply);
+    if row.selfheal && text.contains("已自愈") {
+        let created = store
+            .cron_list()
+            .map(|v| v.iter().any(|r| !cron_ids_before.contains(&r.id)))
+            .unwrap_or(false);
+        if !created {
+            text.push_str("\n\n⚠️ [selfheal] 本轮声称已自愈，但未创建验证定时任务（cron_manage add）——修复结果未被自动回查。");
+        }
+    }
     media.extend(outbox.into_inner().unwrap());
     (text, media)
 }
@@ -4322,6 +4344,7 @@ mod tests {
             update: None,
             mcp_servers: vec![],
             sandbox: None,
+            selfheal: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
@@ -4377,6 +4400,7 @@ mod tests {
             tools: &reg,
             outbox: &outbox,
             bg_jobs: &bg,
+            selfheal: false,
             approve: None,
         };
         let session = format!("test:steer:e2e:{}", std::process::id());
@@ -4574,6 +4598,7 @@ mod tests {
             tools: &reg,
             outbox: &outbox,
             bg_jobs: &bg,
+            selfheal: false,
             approve: None,
         };
         let l = ag.builtin_safe("skills_list", "{}").unwrap();

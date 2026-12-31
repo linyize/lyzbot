@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+- **cron 自愈模式（`--selfheal` / `cron_manage selfheal:true`）**——参考 dsh 运行的「检查→分流→白名单自愈→挂验证」闭环自愈机制，最小落地：
+  1. `cron` 表加 `selfheal` 列（SCHEMA_VERSION 4→5，旧库 ALTER 自动迁移）；`lyzbot cron add ... --selfheal`、`cron list` 显示「自愈」、`cron_manage` 增 `selfheal` 参数；`Store::cron_add_ex`
+  2. 自愈模式运行：system prompt 注入 `SELFHEAL_CONTRACT`（①检查 ②分流：可自愈动作直接修并写「已自愈：<动作>+<原因>」／其余写「⚠️ 待裁决：问题+根因+建议」一律不执行 ③修完必须用 cron_manage 挂验证任务 ④正常只回「✅ 正常」）
+  3. **工具白名单门禁（harness 强制，不靠模型自觉）**：`agents::selfheal_tool_allowed`——只读工具恒允许；`cron_manage` 需 `[selfheal].allow` 含 `cron`；`terminal` 仅当 allow 含 `restart_unit` 且命令恰为单条 `systemctl --user restart <unit.service>`（4 字段、unit 名白名单、必须 .service）；其余动作（写文件/apply_patch/execute_code/delegate_task/send_media/其他终端命令）在并行路径禁用、顺序路径被拒并回「ERROR: [自愈白名单拒绝] …按待裁决写进回复」+ audit(approval=denied)
+  4. 后置校验：cron 执行完若回复声称「已自愈」但本次没有新建 cron 任务 → 追加「⚠️ [selfheal] 未创建验证定时任务」提示
+  5. 新配置 `[selfheal] allow = [...]`（默认 `["cron","restart_unit"]`，空表也回落默认）
+  6. 单测 276→278（`selfheal_whitelist_rules`、`cron_selfheal_column_and_migration`）；真机 qwen4-35b 实跑验证：write_text_file 被拒→模型正确输出待裁决；cron_manage 放行→成功挂出验证任务
 ## [0.5.19] - 2026-12-31
 
 ### Added

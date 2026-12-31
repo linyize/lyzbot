@@ -710,6 +710,7 @@ mod tests {
             update: None,
             mcp_servers: vec![],
             sandbox: None,
+            selfheal: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,

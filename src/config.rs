@@ -2,6 +2,26 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// 自愈模式（cron --selfheal）允许的动作白名单。
+/// `cron` = 允许 cron_manage（增删/启停/触发任务——用它挂"验证任务"）；
+/// `restart_unit` = 允许 terminal 单条 `systemctl --user restart <unit.service>`。
+/// allow 为空/未配置 → 默认 ["cron", "restart_unit"]。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SelfhealCfg {
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+impl SelfhealCfg {
+    pub fn effective_allow(&self) -> Vec<String> {
+        if self.allow.is_empty() {
+            vec!["cron".to_string(), "restart_unit".to_string()]
+        } else {
+            self.allow.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub model: ModelCfg,
@@ -71,6 +91,9 @@ pub struct Config {
     /// 沙箱语义档（学 Codex SandboxPolicy）：read-only / workspace-write（默认）/ danger-full-access
     #[serde(default)]
     pub sandbox: Option<String>,
+    /// 自愈模式（cron --selfheal）动作白名单；未配置时默认 allow=["cron","restart_unit"]
+    #[serde(default)]
+    pub selfheal: Option<SelfhealCfg>,
     /// 审批模式："smart" = 被规则/钩子标记的命令先交给辅助 LLM 复核（APPROVE 放行 / DENY 拒绝 /
     /// ESCALATE 或调用失败仍问用户，学 Hermes approvals.mode=smart）；缺省 / "strict" = 当前行为（命中即问人）
     #[serde(default)]

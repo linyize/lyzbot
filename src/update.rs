@@ -1033,6 +1033,7 @@ fn empty_cfg() -> crate::config::Config {
         max_verify_nudges: None,
         curator: None,
         sandbox: None,
+        selfheal: None,
         approvals_mode: None,
         approve_deny: None,
         denial_breaker_threshold: None,

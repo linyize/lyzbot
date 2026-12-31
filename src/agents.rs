@@ -42,6 +42,7 @@ pub fn spawn_subagent_task(
                 tools: &reg_c,
                 outbox: &outbox_c,
                 bg_jobs: &bg_c,
+                selfheal: false,
                 approve: None,
             };
             ag.run_subagent(Some(&sid), &goal, &ctx, schema.as_ref())
@@ -408,6 +409,95 @@ pub struct Agent<'a> {
     pub bg_jobs: &'a std::sync::Mutex<Vec<BgJob>>,
     /// 危险工具审批通道（None = 本地 chat/cron，needs_approval 工具直接拒绝）
     pub approve: Option<&'a crate::approve::Approver>,
+    /// 自愈合同模式（cron --selfheal）：system prompt 注入自愈契约 + 工具白名单门禁（见 selfheal_deny）
+    pub selfheal: bool,
+}
+
+/// 自愈合同（cron --selfheal 时注入 system prompt；参考 dsh 跑的「检查→分流→自愈→挂验证」闭环）
+pub const SELFHEAL_CONTRACT: &str = r#"
+[自愈合同] 本任务以「自愈模式」运行，按以下四步做：
+1. 【检查】按任务提示核对待检目标是否正常（读文件/日志/状态/代码，禁止猜测）。
+2. 【分流】发现异常 → 先给自己定位根因（读源码/日志/输出，结论要有行级证据），然后二选一：
+   - 【可自愈】机械性、可逆、且属于 [selfheal].allow 白名单的动作 → 直接执行修复，并在最终回复写「已自愈：<动作> + <原因>」；
+   - 【待裁决】改策略/改配置/改数据/花钱/不可逆/不在白名单 → 一律不执行，最终回复写「⚠️ 待裁决：<问题>
+根因：<证据>
+建议：<修复方案>」，交给用户拍板。
+3. 【挂验证】只要本轮执行了自愈动作，必须用 cron_manage 新建一条验证任务（在修复生效后回查，prompt 写明验收条件，如"确认 X 不再报错/恢复正常"）；除非任务提示本身已含验证安排。
+4. 【留痕】正常无异常时只回一行「✅ 正常」，不打扰用户。
+"#;
+
+impl<'a> Agent<'a> {
+    /// 自愈模式门禁：返回 Some(拒绝说明) 表示该工具调用不在白名单、不应执行
+    fn selfheal_deny(&self, tool: &str, args_json: &str) -> Option<String> {
+        if !self.selfheal {
+            return None;
+        }
+        if selfheal_tool_allowed(self.cfg, tool, args_json) {
+            return None;
+        }
+        let allow = self
+            .cfg
+            .selfheal
+            .as_ref()
+            .map(|s| s.effective_allow())
+            .unwrap_or_else(|| vec!["cron".to_string(), "restart_unit".to_string()]);
+        Some(format!(
+            "ERROR: [自愈白名单拒绝] 工具 {tool} 在本模式下不可用。允许的动作：只读工具 + [selfheal].allow={}（cron=cron_manage 管理定时任务；restart_unit=仅单条 `systemctl --user restart <unit.service>`）。             
+这不是故障——请按【待裁决】写进最终回复交给用户，不要绕过。",
+            allow.join(",")
+        ))
+    }
+}
+
+/// 自愈模式工具白名单判定（纯函数，单测用）：
+/// - 只读工具恒允许
+/// - cron_manage：allow 含 "cron"
+/// - terminal：allow 含 "restart_unit" 且命令恰为单条 `systemctl --user restart <unit.service>`
+pub fn selfheal_tool_allowed(cfg: &Config, tool: &str, args_json: &str) -> bool {
+    const READONLY: &[&str] = &[
+        "read_file",
+        "find_files",
+        "search_files",
+        "web_search",
+        "web_fetch",
+        "skills_list",
+        "skill_view",
+        "tool_search",
+        "tool_describe",
+        "search_history",
+    ];
+    if READONLY.contains(&tool) {
+        return true;
+    }
+    let allow = cfg
+        .selfheal
+        .as_ref()
+        .map(|s| s.effective_allow())
+        .unwrap_or_else(|| vec!["cron".to_string(), "restart_unit".to_string()]);
+    if tool == "cron_manage" {
+        return allow.iter().any(|a| a == "cron");
+    }
+    if tool == "terminal" {
+        if !allow.iter().any(|a| a == "restart_unit") {
+            return false;
+        }
+        let v: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+        let cmd = v.get("command").and_then(|x| x.as_str()).unwrap_or("").trim();
+        return is_restart_unit_cmd(cmd);
+    }
+    false
+}
+
+/// 仅匹配单条 `systemctl --user restart <unit.service>`（unit 名 [A-Za-z0-9@._-]，必须以 .service 结尾）
+fn is_restart_unit_cmd(cmd: &str) -> bool {
+    let t: Vec<&str> = cmd.split_whitespace().collect();
+    if t.len() != 4 || t[0] != "systemctl" || t[1] != "--user" || t[2] != "restart" {
+        return false;
+    }
+    let u = t[3];
+    u.ends_with(".service")
+        && u.len() <= 80
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-'))
 }
 
 impl<'a> Agent<'a> {
@@ -893,6 +983,12 @@ impl<'a> Agent<'a> {
             }
             if !did_parallel {
             for tc in &reply.tool_calls {
+                if let Some(deny_msg) = self.selfheal_deny(&tc.name, &tc.arguments) {
+                    tracing::info!("自愈白名单拒绝: {}", tc.name);
+                    crate::audit::tool_call(session, &tc.name, &tc.arguments, false, 0, "denied");
+                    msgs.push(Message::tool_result(&tc.id, deny_msg));
+                    continue;
+                }
                 if tc.name == "apply_patch" {
                     let args: serde_json::Value =
                         serde_json::from_str(&tc.arguments).unwrap_or_default();
@@ -1768,7 +1864,7 @@ impl<'a> Agent<'a> {
                                         rows.iter()
                                             .map(|r| {
                                                 format!(
-                                                    "[{}] {} | {} | {} | target={}{}",
+                                                    "[{}] {} | {} | {} | target={}{}{}",
                                                     r.id,
                                                     if r.enabled { "启用" } else { "停用" },
                                                     r.cron,
@@ -1778,7 +1874,8 @@ impl<'a> Agent<'a> {
                                                         String::new()
                                                     } else {
                                                         format!(" | script={}", r.script)
-                                                    }
+                                                    },
+                                                    if r.selfheal { " | 自愈" } else { "" }
                                                 )
                                             })
                                             .collect::<Vec<_>>()
@@ -1805,10 +1902,11 @@ impl<'a> Agent<'a> {
                                 } else if !target_ok {
                                     "ERROR: target 非法：留空=当前会话；\"local\"=只写本地文件；或同通道的会话地址（qq:c2c:<openid> / qq:group:<gid> / wecom:single:<userid> / wecom:group:<chatid> / weixin:<userid>，不能跨通道——各通道分属不同 profile 数据库）".to_string()
                                 } else {
-                                    match self.store.cron_add(expr, prompt, &target, script) {
+                                    let selfheal = args["selfheal"].as_bool().unwrap_or(false);
+                                    match self.store.cron_add_ex(expr, prompt, &target, script, selfheal) {
                                         Ok(id) => {
-                                            tracing::info!("cron_manage 添加 [{id}] {expr} → {target}");
-                                            format!("已添加定时任务 [{id}] {expr} → {target}")
+                                            tracing::info!("cron_manage 添加 [{id}] {expr} → {target}{}", if selfheal { "（自愈）" } else { "" });
+                                            format!("已添加定时任务 [{id}] {expr} → {target}{}", if selfheal { "（自愈模式）" } else { "" })
                                         }
                                         Err(e) => format!("ERROR: {e}"),
                                     }
@@ -2365,6 +2463,9 @@ impl<'a> Agent<'a> {
                 if bg {
                     return false;
                 }
+            }
+            if self.selfheal_deny(&tc.name, &tc.arguments).is_some() {
+                return false;
             }
             matches!(smart_approve(self.cfg, &tc.name, &tc.arguments), None)
         })
@@ -2950,6 +3051,10 @@ impl<'a> Agent<'a> {
             }
             None => default_base.to_string(),
         };
+        // 自愈合同（cron --selfheal）：静态段，紧跟基础提示（在记忆/环境这些易变段之前）
+        if self.selfheal {
+            p.push_str(SELFHEAL_CONTRACT);
+        }
         // hooks：<data_dir>/hooks/before_prompt/* 脚本输出追加进 system prompt（每次组 prompt 现跑，10s 超时）
         for (name, out) in run_hooks("before_prompt") {
             p.push_str(&format!("\n[hook: {name}]\n{out}\n"));
@@ -5359,6 +5464,7 @@ pub fn builtin_cron_manage_schema() -> serde_json::Value {
                     "expr": { "type": "string", "description": "add 时必填：5 字段 cron（分 时 日 月 周，本地时间），如 \"30 9 * * *\" 每天 9:30、\"0 8 * * 1\" 每周一 8:00" },
                     "prompt": { "type": "string", "description": "add 时必填（或给 script）：到点时交给 AI 的任务指令（自包含，如「查一下今天宁波天气并发摘要」）" },
                     "script": { "type": "string", "description": "可选（add）：scripts/ 目录下已存在的脚本相对文件名（如 daily.py，先用 write_text_file 写到 <数据目录>/scripts/）；到点先跑脚本，stdout 会拼进 prompt（prompt 可省，此时直接整理脚本输出回复）" },
+                    "selfheal": { "type": "boolean", "description": "可选（add）：true = 自愈模式运行（system prompt 注入自愈合同：检查→分流→白名单自愈→挂验证任务；仅允许只读工具 + [selfheal].allow 动作，其余动作被门禁拒绝需写「待裁决」）" },
                     "target": { "type": "string", "description": "可选（add）：留空=推送回当前会话；\"local\"=不推送，结果追加写到 <数据目录>/cron/output/<id>.md；或同通道的别的会话地址（如 qq:group:<gid> / wecom:group:<chatid> / weixin:<userid>，不能跨通道）" },
                     "id": { "type": "integer", "description": "rm/enable/disable 时必填：任务 id（先 op=list 查）" }
                 },
@@ -5557,6 +5663,48 @@ mod tests {
     }
 
     #[test]
+    fn selfheal_whitelist_rules() {
+        let cfg: Config = toml::from_str(
+            "[model]\napi_base='http://127.0.0.1:1'\napi_key='x'\nmodel='m'\n",
+        )
+        .unwrap();
+        // 只读工具恒允许
+        for t in ["read_file", "search_files", "skill_view", "web_fetch"] {
+            assert!(selfheal_tool_allowed(&cfg, t, "{}"), "{t} 只读应允许");
+        }
+        // cron_manage 默认允许（default allow 含 cron）
+        assert!(selfheal_tool_allowed(&cfg, "cron_manage", r#"{"op":"add"}"#));
+        // terminal：只允许单条 systemctl --user restart <unit>.service
+        let ok = |c: &str| selfheal_tool_allowed(&cfg, "terminal", &serde_json::json!({"command": c}).to_string());
+        assert!(ok("systemctl --user restart lyzbot.service"));
+        assert!(ok("  systemctl --user restart lyzbot-wecom.service  "));
+        assert!(!ok("systemctl --user restart lyzbot.service; rm -rf /tmp/x"));
+        assert!(!ok("systemctl --user restart ../x.service"));
+        assert!(!ok("systemctl --user restart x.service --now"), "多参数不放行（只认 4 字段）");
+        assert!(!ok("systemctl --user stop lyzbot.service"));
+        assert!(!ok("python3 x.py"));
+        // 写文件/执行代码/委托/发消息 一律拒绝
+        for t in ["write_text_file", "patch_file", "apply_patch", "execute_code", "delegate_task", "send_media"] {
+            assert!(!selfheal_tool_allowed(&cfg, t, "{}"), "{t} 应被拒");
+        }
+        // 收紧 allow → cron_manage 也拒，restart_unit 仍可
+        let cfg2: Config = toml::from_str(
+            "[model]\napi_base='http://127.0.0.1:1'\napi_key='x'\nmodel='m'\n[selfheal]\nallow=['restart_unit']\n",
+        )
+        .unwrap();
+        assert!(!selfheal_tool_allowed(&cfg2, "cron_manage", "{}"));
+        assert!(selfheal_tool_allowed(&cfg2, "terminal", r#"{"command":"systemctl --user restart a.service"}"#));
+        // 默认 allow 动作为空表时也要回落到默认（cron+restart_unit）
+        let cfg3: Config = toml::from_str(
+            "[model]\napi_base='http://127.0.0.1:1'\napi_key='x'\nmodel='m'\n[selfheal]\n",
+        )
+        .unwrap();
+        assert!(selfheal_tool_allowed(&cfg3, "cron_manage", "{}"));
+        // 契约文本关键要素
+        assert!(SELFHEAL_CONTRACT.contains("自愈合同") && SELFHEAL_CONTRACT.contains("待裁决") && SELFHEAL_CONTRACT.contains("挂验证"));
+    }
+
+    #[test]
     fn repeat_guard_nudge_and_block_thresholds() {
         let mut g = RepeatGuard::new();
         assert_eq!(g.check("terminal", r#"{"command":"ls"}"#), RepeatVerdict::Ok);
@@ -5696,6 +5844,7 @@ mod tests {
             update: None,
             mcp_servers: vec![],
             sandbox: None,
+            selfheal: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
@@ -5719,7 +5868,7 @@ mod tests {
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();
         let outbox = std::sync::Mutex::new(Vec::new());
         let bg = std::sync::Mutex::new(Vec::new());
-        let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, approve: None };
+        let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, selfheal: false, approve: None };
         // 空历史：force 也返回 None（不触发模型调用）
         assert!(agent.maybe_compact("test:compact", true).await.unwrap().is_none());
         // 只有 1 条消息也不压

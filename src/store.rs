@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// 当前 schema 版本（写进 SQLite PRAGMA user_version；doctor 用来判定库是否落后/超前）
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -47,7 +47,8 @@ impl Store {
                 prompt  TEXT NOT NULL,
                 target  TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                script  TEXT NOT NULL DEFAULT ''
+                script  TEXT NOT NULL DEFAULT '',
+                selfheal INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS approve_allow (
@@ -135,6 +136,8 @@ impl Store {
         );
         // 旧库迁移：cron 表补 script 列（可选：定时先跑 <data_dir>/scripts/<name>，stdout 拼进 prompt）
         let _ = conn.execute("ALTER TABLE cron ADD COLUMN script TEXT NOT NULL DEFAULT ''", []);
+        // v5：cron.selfheal（自愈模式：系统提示注入自愈合同 + 工具白名单门禁）
+        let _ = conn.execute("ALTER TABLE cron ADD COLUMN selfheal INTEGER NOT NULL DEFAULT 0", []);
         // 旧库迁移：memories 表补 store 列（memory=助手笔记 / user=用户画像；已存在则忽略错误）
         let _ = conn.execute(
             "ALTER TABLE memories ADD COLUMN store TEXT NOT NULL DEFAULT 'memory'",
@@ -654,11 +657,16 @@ impl Store {
     // ---------- 定时任务（cron） ----------
 
     pub fn cron_add(&self, expr: &str, prompt: &str, target: &str, script: &str) -> Result<i64> {
+        self.cron_add_ex(expr, prompt, target, script, false)
+    }
+
+    /// 同 cron_add，可指定 selfheal（自愈模式）
+    pub fn cron_add_ex(&self, expr: &str, prompt: &str, target: &str, script: &str, selfheal: bool) -> Result<i64> {
         let c = self.conn.lock().unwrap();
         // last_run 初始化为创建时刻：新任务只对“创建之后”的命中负责，不补跑创建前的历史命中
         c.execute(
-            "INSERT INTO cron(cron, prompt, target, enabled, last_run, script) VALUES (?1,?2,?3,1,?4,?5)",
-            rusqlite::params![expr, prompt, target, crate::cron::minute_key(), script],
+            "INSERT INTO cron(cron, prompt, target, enabled, last_run, script, selfheal) VALUES (?1,?2,?3,1,?4,?5,?6)",
+            rusqlite::params![expr, prompt, target, crate::cron::minute_key(), script, selfheal as i64],
         )?;
         Ok(c.last_insert_rowid())
     }
@@ -666,7 +674,7 @@ impl Store {
     pub fn cron_list(&self) -> Result<Vec<CronRow>> {
         let c = self.conn.lock().unwrap();
         let mut stmt =
-            c.prepare("SELECT id, cron, prompt, target, enabled, last_run, script FROM cron ORDER BY id")?;
+            c.prepare("SELECT id, cron, prompt, target, enabled, last_run, script, selfheal FROM cron ORDER BY id")?;
         let rows: Vec<CronRow> = stmt
             .query_map([], |r| {
                 Ok(CronRow {
@@ -677,6 +685,7 @@ impl Store {
                     enabled: r.get::<_, i64>(4)? != 0,
                     last_run: r.get(5)?,
                     script: r.get(6)?,
+                    selfheal: r.get::<_, i64>(7)? != 0,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -1012,6 +1021,8 @@ pub struct CronRow {
     pub last_run: i64,
     /// 可选：<data_dir>/scripts/ 下的脚本相对名；触发时先跑它，stdout 拼进 prompt
     pub script: String,
+    /// 自愈模式：cron 任务以「自愈合同」运行（注入契约 + 动作白名单门禁 + 要求挂验证任务）
+    pub selfheal: bool,
 }
 
 fn now() -> i64 {
@@ -1484,5 +1495,31 @@ mod tests {
         assert_eq!(hits.len(), 1, "老库重建后应能搜到: {hits:?}");
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn cron_selfheal_column_and_migration() {
+        let p = std::env::temp_dir().join(format!("lyzbot_cron_selfheal_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        // 旧库（v4，cron 表没有 selfheal 列）→ Store::open 自动 ALTER 加列
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cron (id INTEGER PRIMARY KEY AUTOINCREMENT, cron TEXT NOT NULL, prompt TEXT NOT NULL, target TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_run INTEGER NOT NULL DEFAULT 0, script TEXT NOT NULL DEFAULT '');
+                 INSERT INTO cron(cron,prompt,target,enabled,last_run,script) VALUES ('0 9 * * *','旧任务','local',1,0,'');
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let st = Store::open(&p).unwrap();
+        let rows = st.cron_list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].selfheal, "旧行 selfheal 应默认 false");
+        let id = st.cron_add_ex("0 8 * * *", "自愈任务", "local", "", true).unwrap();
+        let r = st.cron_list().unwrap().into_iter().find(|x| x.id == id).unwrap();
+        assert!(r.selfheal, "cron_add_ex selfheal=true 应落库");
+        let id2 = st.cron_add("0 7 * * *", "普通任务", "local", "").unwrap();
+        assert!(!st.cron_list().unwrap().into_iter().find(|x| x.id == id2).unwrap().selfheal);
+        let _ = std::fs::remove_file(&p);
     }
 }

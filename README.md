@@ -33,7 +33,7 @@
 
 **运行时能力**
 - SQLite（`~/.lyzbot/lyzbot.db`，WAL）存会话 / 摘要 / 记忆 / cron / 审批白名单 / 用量 / bg_jobs
-- **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）
+- **cron 定时任务**（`cron_manage`，投递回当前会话或指定 target）；**自愈模式**（`cron add --selfheal` / `cron_manage selfheal:true`）：注入自愈合同（检查→分流→白名单自愈→挂验证）+ 工具白名单门禁（只读工具 + `[selfheal].allow` 默认 `cron`/`restart_unit`）+ 声称「已自愈」却没挂验证任务时后置告警
 - **危险工具审批**：`needs_approval` + `hooks/approve/` 脚本 + 内置 **execpolicy**（`execpolicy.rules`：`allow|prompt|forbidden <token...>` 前缀规则，学 Codex）+ **沙箱三档**（`sandbox = "read-only" | "workspace-write"（默认）| "danger-full-access"`，语义层）；审批等待默认 300s（`LYZBOT_APPROVAL_TIMEOUT_SECS` 可调）；审批卡片正文可读化（terminal 显示真实换行命令，写文件只显示路径+大小）；QQ 按钮 / 企微卡片 / 微信数字回复；解释器内联代码（`python -c`/`node -e` 等）强制单独确认（strictInlineEval）；放行后启动前二次校验策略；群聊不注入记忆库；`NO_REPLY` 静默；压缩前自动把要点 flush 进记忆；工具重复循环护栏（第3次提醒/第20次拦截）；`sleep N` 轮询护栏（顶层裸 `sleep N≥2` 直接拦下，等长任务改用 `terminal background` / `systemd-run`）；QQ 入站 msg_id 去重 + 连发防抖合并（`[qq] debounce_ms`，默认 1.2s）；超长工具输出全文落盘可续读（`tool_outputs/`）；`delegate_task` 任务可带 `verify` shell 校验命令；空闲自动清理旧工具结果（`idle_tool_clear_minutes`）；隔久回来生成回归小结（`away_summary_hours`）；通道回合结束后台抽记忆/每 24h autoDream 整理（有备份）；`/plan` 规划模式；`/btw <问题>` 旁路提问（不进历史、不打断在跑任务、无工具）；`/<技能名> [请求]` 直呼技能（frontmatter 支持 disable-model-invocation / user-invocable）；`/goal <目标>` 持久目标自动续跑（armed 重启需 resume，[GOAL_COMPLETE] 停)；防卡死：模糊重复护栏（3/20 + 近似 4/10）、单轮时间预算 `turn_max_seconds`、长任务进度看门狗、退出等在途回合收尾
 - **项目指令自动发现**：从 cwd 逐级向上读 `AGENTS.md`（最多 4 个 / 共 4000 字）注入 system prompt（学 Codex）
 - **子代理并行**（`delegate_task`：隔离子上下文、可选 output_schema、后台运行、可 steer；子代理内多个安全工具调用并行执行、步数上限跟 `max_steps`（默认 40））
@@ -84,7 +84,7 @@ cargo build --release      # → target/release/lyzbot（约 13 MB，无运行�
 | `memory` / `remember` | 双记忆库查看 / 增删改 |
 | `sessions` / `usage` / `balance` / `models` | 会话历史 / token 用量 / 余额 / 模型列表 |
 | `export <session> [--json] [--out f]` / `snapshot list\|restore [ts]` | 会话导出（markdown/JSON）/ 文件写前快照查看与回滚 |
-| `cron` / `approve` | 定时任务（`--script` 可挂 `<data_dir>/scripts/` 脚本）/ 审批「始终允许」白名单 |
+| `cron` / `approve` | 定时任务（`--script` 可挂 `<data_dir>/scripts/` 脚本；`--selfheal` 自愈模式）/ 审批「始终允许」白名单 |
 | `doctor` / `optimize` | 体检 / 数据库维护 |
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |

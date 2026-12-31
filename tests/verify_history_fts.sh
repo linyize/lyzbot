@@ -35,7 +35,7 @@ db = sqlite3.connect(f"file:{sys.argv[2]}?mode=ro", uri=True)
 ver = db.execute("pragma user_version").fetchone()[0]
 nmsg = db.execute("select count(*) from messages").fetchone()[0]
 nfts = db.execute("select count(*) from messages_fts").fetchone()[0]
-if ver == 4 and nfts == nmsg and nmsg >= 4:
+if ver >= 4 and nfts == nmsg and nmsg >= 4:
     print(f"✅ A1 库 schema v{ver}，messages_fts 行数={nfts} 与 messages 一致（{nmsg}）")
 else:
     print(f"❌ A1 schema/fts: ver={ver} fts={nfts} msg={nmsg}"); ok = False
