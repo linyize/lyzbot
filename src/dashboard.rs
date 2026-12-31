@@ -586,15 +586,49 @@ fn chat_send_cmd(ctx: &Ctx, cid: &str, frame: Value) -> Result<(), Resp> {
     Ok(())
 }
 
+/// MFA 是否「曾经启用过」：armed 标记（记录过密钥指纹）或密钥文件在。
+/// 删 secret 不会静默关闭 MFA——armed 在就仍要求验证码，但密钥没了 → 校验失败 403 + 审计（fail-closed）
+fn mfa_ever_enabled(dir: &Path) -> bool {
+    crate::totp::armed_fingerprint(dir).is_some() || crate::totp::secret_path(dir).exists()
+}
+
+/// 取 MFA 密钥并做完整性校验（fail-closed）：
+/// - armed 指纹 ≠ 当前密钥指纹 → 403（疑似密钥被换）+ 审计 mfa_secret_mismatch
+/// - armed 在但密钥缺失 → 403（疑似被删）+ 审计 mfa_secret_missing
+/// - 没有 armed 但密钥在（老部署/手动放文件）→ 首次自动 armed（审计 mfa_armed）后放行
+/// - 都没 → Err（要求先 totp init）
+fn load_mfa_secret(dir: &Path, endpoint: &str, ip: &str) -> Result<String, &'static str> {
+    match (crate::totp::load_secret(dir), crate::totp::armed_fingerprint(dir)) {
+        (Some(sec), Some(fp)) => {
+            if crate::totp::secret_fingerprint(&sec) != fp {
+                dash_audit(dir, "mfa_secret_mismatch", json!({"endpoint": endpoint, "ip": ip, "fp_armed": fp, "fp_now": crate::totp::secret_fingerprint(&sec)}));
+                return Err("虚拟 MFA 密钥与启用时指纹不一致（疑似被替换/重置）：按 fail-closed 拒绝；确认是本人操作后跑 `lyzbot totp init --force` 重设并重新录入验证器");
+            }
+            Ok(sec)
+        }
+        (Some(sec), None) => {
+            if let Ok(fp) = crate::totp::arm_secret(dir, &sec) {
+                dash_audit(dir, "mfa_armed", json!({"fp": fp, "endpoint": endpoint, "ip": ip}));
+            }
+            Ok(sec)
+        }
+        (None, Some(_)) => {
+            dash_audit(dir, "mfa_secret_missing", json!({"endpoint": endpoint, "ip": ip}));
+            Err("先前已启用虚拟 MFA，但密钥文件缺失（疑似被删除）：按 fail-closed 拒绝；恢复密钥或跑 `lyzbot totp init --force` 重设")
+        }
+        (None, None) => Err("开启了虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成"),
+    }
+}
+
 /// 开新远程对话是否要求虚拟 MFA（TOTP）：配置 `[link] chat_require_mfa = true` 强制；
-/// 或已跑过 `lyzbot totp init`（<data_dir>/dashboard_totp.secret 存在）
+/// 或已启用过（armed 标记 / `<data_dir>/dashboard_totp.secret` 存在）
 fn chat_mfa_required(dir: &Path) -> bool {
     let cfg_on = crate::config::Config::load()
         .ok()
         .and_then(|c| c.link)
         .map(|l| l.chat_require_mfa)
         .unwrap_or(false);
-    cfg_on || crate::totp::secret_path(dir).exists()
+    cfg_on || mfa_ever_enabled(dir)
 }
 
 /// dashboard 写操作是否要求虚拟 MFA：配置 `[link] write_require_mfa = true`，
@@ -624,8 +658,9 @@ fn write_mfa_gate(path: &str, q: &[(String, String)], ctx: &Ctx, code_hdr: &str,
         dash_audit(&dir, "mfa_fail", json!({"endpoint": path, "reason": "blocked", "ip": ip}));
         return Some(Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试")));
     }
-    let Some(secret) = crate::totp::load_secret(&dir) else {
-        return Some(Resp::err(403, "开启了写操作虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成"));
+    let secret = match load_mfa_secret(&dir, path, ip) {
+        Ok(sec) => sec,
+        Err(msg) => return Some(Resp::err(403, msg)),
     };
     let code = code_hdr.trim();
     if code.is_empty() {
@@ -663,8 +698,9 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path, ip: &str) -> Resp {
             dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/node/chat/open", "reason": "blocked", "ip": ip}));
             return Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试"));
         }
-        let Some(secret) = crate::totp::load_secret(dir) else {
-            return Resp::err(403, "开启了虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成");
+        let secret = match load_mfa_secret(dir, "/api/node/chat/open", ip) {
+            Ok(sec) => sec,
+            Err(msg) => return Resp::err(403, msg),
         };
         let code = bv.get("totp").and_then(|x| x.as_str()).unwrap_or("").trim();
         if code.is_empty() {
@@ -1065,7 +1101,7 @@ fn login_mfa_required(dir: &Path) -> bool {
         .and_then(|d| d.login_mfa);
     match cfg {
         Some(v) => v,
-        None => crate::totp::secret_path(dir).exists(),
+        None => mfa_ever_enabled(dir),
     }
 }
 
@@ -1479,8 +1515,9 @@ async fn login_mfa_post(
         dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/login/mfa", "reason": "blocked", "ip": ip}));
         return Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试"));
     }
-    let Some(secret) = crate::totp::load_secret(dir) else {
-        return Resp::err(403, "开启了虚拟 MFA 但还没有密钥：先跑 lyzbot totp init 生成");
+    let secret = match load_mfa_secret(dir, "/api/login/mfa", ip) {
+        Ok(sec) => sec,
+        Err(msg) => return Resp::err(403, msg),
     };
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) || crate::totp::verify_step(dir, &secret, &code, now).is_none() {
         crate::totp::mfa_fail(now);
@@ -4866,6 +4903,94 @@ token_file = "tok.txt"
         assert!(r.starts_with("HTTP/1.1 403"), "同码重放应拒: {r}");
         crate::totp::mfa_ok();
         crate::totp::reset_replay_state();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// MFA 密钥防篡改（fail-closed）：armed 标记记指纹——
+    /// 删掉 secret 文件 MFA 不会静默关闭（仍 302 /mfa，验码 403 密钥缺失 + 审计）；
+    /// 换成别的 secret → 403 指纹不一致 + 审计 mfa_secret_mismatch；恢复原密钥后正常 200
+    #[tokio::test]
+    async fn mfa_secret_tamper_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _g = TOTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::totp::reset_replay_state();
+        let base = mk_base("mfa-tamper");
+        let secret = crate::totp::init_secret(&base).unwrap();
+        assert_eq!(
+            crate::totp::armed_fingerprint(&base).as_deref(),
+            Some(crate::totp::secret_fingerprint(&secret).as_str()),
+            "init 应写 armed 指纹"
+        );
+        let tok = "tok-tamper-123456";
+        let ctx = mk_ctx(base.clone(), tok, true, false);
+        let addr = start_server(ctx).await;
+        async fn raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        }
+        let pending = format!("Cookie: lyzbot_dash_pending={tok}.pending\r\n");
+        let post = |body: String| {
+            format!(
+                "POST /api/login/mfa HTTP/1.1\r\nHost: x\r\n{pending}Content-Type: application/json\r\nX-Requested-With: lyzbot-dashboard\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let rawsec = crate::totp::base32_decode(&secret).unwrap();
+        // 1) 删掉 secret 文件 → MFA 仍生效：/?t= 仍 302 /mfa（不是静默放行 302 /）
+        std::fs::remove_file(crate::totp::secret_path(&base)).unwrap();
+        let r = raw(addr, &format!("GET /?t={tok} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 302"), "{r}");
+        assert!(r.contains("Location: /mfa\r\n"), "删密钥不应静默关闭登录 MFA: {r}");
+        // 用原密钥算的码 → 403 密钥缺失（fail-closed，不会 200）
+        let code = crate::totp::hotp(&rawsec, now / 30, 6);
+        let r = raw(addr, &post(format!(r#"{{"code":"{code}"}}"#))).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert!(r.contains("缺失"), "{r}");
+        // 2) 换成另一个合法 base32 密钥（模拟被重置）→ 403 指纹不一致
+        let other = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        std::fs::write(crate::totp::secret_path(&base), other).unwrap();
+        let oraw = crate::totp::base32_decode(other).unwrap();
+        let code2 = crate::totp::hotp(&oraw, now / 30, 6);
+        let r = raw(addr, &post(format!(r#"{{"code":"{code2}"}}"#))).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "换密钥应拒: {r}");
+        assert!(r.contains("指纹不一致"), "{r}");
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("mfa_secret_missing"), "{audit}");
+        assert!(audit.contains("mfa_secret_mismatch"), "{audit}");
+        // 3) 恢复原密钥 → 正常 200 + 会话 cookie
+        std::fs::write(crate::totp::secret_path(&base), &secret).unwrap();
+        let now2 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let code3 = crate::totp::hotp(&rawsec, now2 / 30, 6);
+        let r = raw(addr, &post(format!(r#"{{"code":"{code3}"}}"#))).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "恢复原密钥后应能过: {r}");
+        assert!(r.contains(&format!("lyzbot_dash={tok}.mfa")), "{r}");
+        crate::totp::mfa_ok();
+        crate::totp::reset_replay_state();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 老部署懒 armed：只有 secret 文件、没有 armed 标记时，首次校验自动写 armed（审计 mfa_armed）
+    #[test]
+    fn mfa_lazy_arm_on_first_check() {
+        let base = mk_base("mfa-lazy");
+        std::fs::write(crate::totp::secret_path(&base), "JBSWY3DPEHPK3PXP").unwrap();
+        assert!(crate::totp::armed_fingerprint(&base).is_none());
+        assert!(login_mfa_required(&base), "有 secret 应默认要登录 MFA");
+        assert!(load_mfa_secret(&base, "/test", "local").is_ok());
+        assert!(crate::totp::armed_fingerprint(&base).is_some(), "首次校验应自动 armed");
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("mfa_armed"), "{audit}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

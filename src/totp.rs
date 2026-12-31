@@ -238,7 +238,7 @@ pub fn load_secret(dir: &std::path::Path) -> Option<String> {
     }
 }
 
-/// 生成并保存一个新密钥（返回 base32 明文）；旧文件被覆盖
+/// 生成并保存一个新密钥（返回 base32 明文）；旧文件被覆盖（CLI 侧用 dashboard_totp_armed 判重，见 main.rs totp init）
 pub fn init_secret(dir: &std::path::Path) -> std::io::Result<String> {
     use rand::RngCore;
     let mut raw = [0u8; 20];
@@ -252,7 +252,52 @@ pub fn init_secret(dir: &std::path::Path) -> std::io::Result<String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
     }
+    // 同时落 armed 标记（记录指纹），用于之后的 fail-closed 防篡改校验
+    let _ = arm_secret(dir, &b32);
     Ok(b32)
+}
+
+/// 密钥指纹：sha1(secret) 前 8 字节 hex（16 字符）——只用于检测「密钥被换」
+pub fn secret_fingerprint(secret: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(secret.trim().as_bytes());
+    let d = h.finalize();
+    d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// armed 标记文件：记录「曾经启用过 MFA」时的密钥指纹。
+/// 存在它 → MFA 视为已启用（fail-closed）：之后 secret 文件被删/被换，
+/// 不会静默关掉 MFA，而是校验失败 → 拒绝 + 审计（dash: mfa_secret_missing / mfa_secret_mismatch）
+pub fn armed_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("dashboard_totp.armed")
+}
+
+/// 读 armed 指纹；无/空 → None
+pub fn armed_fingerprint(dir: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(armed_path(dir)).ok()?;
+    let s = s.lines().next().unwrap_or("").trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 写 armed 指纹（0600，tmp+rename），返回写入的指纹
+pub fn arm_secret(dir: &std::path::Path, secret: &str) -> std::io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let fp = secret_fingerprint(secret);
+    let p = armed_path(dir);
+    let tmp = p.with_extension("armed.tmp");
+    std::fs::write(&tmp, format!("{fp}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &p)?;
+    Ok(fp)
 }
 
 /// otpauth:// URI（给手机验证器 App 扫描/手动录入）

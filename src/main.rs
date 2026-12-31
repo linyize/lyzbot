@@ -191,8 +191,13 @@ enum ApproveCmd {
 /// `lyzbot totp` 子命令
 #[derive(Debug, Clone, Subcommand)]
 enum TotpCmd {
-    /// 生成虚拟 MFA 密钥（覆盖旧的）：启用后 POST /api/node/chat/open 必须带验证码
-    Init,
+    /// 生成虚拟 MFA 密钥：之后进入 dashboard 页面 / 开新远程会话（/ 写操作若开启）要 6 位验证码。
+    /// 已有密钥时拒绝覆盖（防误重设/被静默重置）；确认重设加 --force（会记审计 totp_reset）
+    Init {
+        /// 覆盖已有密钥（旧验证器里的码全部失效，需重新录入）
+        #[arg(long)]
+        force: bool,
+    },
     /// 校验一次验证码（会记入已用，防重放）
     Verify { code: String },
 }
@@ -1429,13 +1434,28 @@ client_secret = "你的 QQ 机器人 ClientSecret"
         Cmd::Totp { sub } => {
             let dir = config::data_dir();
             match sub {
-                TotpCmd::Init => {
+                TotpCmd::Init { force } => {
+                    let existed = totp::secret_path(&dir).exists() || totp::armed_fingerprint(&dir).is_some();
+                    if existed && !force {
+                        anyhow::bail!(
+                            "已有虚拟 MFA 密钥（{}）；重设会让旧验证器里的码全部失效并改变密钥指纹。确认重设请加 --force",
+                            totp::secret_path(&dir).display()
+                        );
+                    }
                     let secret = totp::init_secret(&dir)?;
+                    let fp = totp::secret_fingerprint(&secret);
+                    if existed {
+                        crate::audit::log_to(&dir, "dashboard", "dashboard", serde_json::json!({"op": "totp_reset", "fp": fp}));
+                        println!("⚠️ 已重设（覆盖旧密钥，验证器需重新录入；已记审计 totp_reset）");
+                    } else {
+                        crate::audit::log_to(&dir, "dashboard", "dashboard", serde_json::json!({"op": "totp_init", "fp": fp}));
+                    }
                     println!("✅ 已生成虚拟 MFA（TOTP）密钥: {}", totp::secret_path(&dir).display());
                     println!("密钥（base32，手动录入验证器）: {secret}");
                     println!("otpauth URI: {}", totp::otpauth_uri(&secret, &link::local_hostname()));
                     println!("（验证器设置：基于时间 / 6 位 / 30 秒 / SHA1）");
-                    println!("启用后：dashboard 里「开始对话」开新远程会话必须带 6 位验证码；删除该 secret 文件即关闭 MFA。");
+                    println!("启用后：进入 dashboard 页面、开新远程会话（写操作若开启）都要 6 位验证码。");
+                    println!("密钥指纹（{fp}）已记入 dashboard_totp.armed：之后 secret 被删/被换会按 fail-closed 拒绝并审计（mfa_secret_missing / mfa_secret_mismatch），不会静默关闭 MFA。");
                 }
                 TotpCmd::Verify { code } => {
                     let Some(secret) = totp::load_secret(&dir) else {
