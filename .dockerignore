@@ -1,0 +1,13 @@
+# 构建上下文排除（Dockerfile 只需要 Cargo.toml/Cargo.lock/build.rs/src/web/tools/templates/docker）
+.git
+target
+data
+node_modules
+bench
+tests
+docs
+memories
+scripts
+examples
+*.log
+.DS_Store

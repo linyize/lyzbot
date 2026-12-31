@@ -200,7 +200,17 @@ client_secret = "..."
 # [weixin] ...                 # 微信 ClawBot（weixin login 自动写入）
 ```
 
-## 评测（Terminal-Bench 2.0）
+## 评测
+
+**第三方评测入口 → [docs/evaluation.md](docs/evaluation.md)**（英文）：一条 docker 命令起跑、接入任意 OpenAI 兼容模型（DeepSeek / 本地 llama-server / vLLM / Ollama）、三条可复现检查（离线自检 `bash scripts/ci.sh`：334 单测 + 45 个 e2e 脚本；单发 chat 冒烟；Terminal-Bench 适配器）、已有成绩与复现方式、报告渠道（GitHub Discussion / `🧪 第三方评测` issue 模板，欢迎负面结果）与已知限制。外部评测结果收录在 [docs/evaluations/](docs/evaluations/README.md)。
+
+```sh
+docker run --rm -e LYZBOT_API_KEY=sk-... ghcr.io/linyize/lyzbot:latest chat "reply with: ok"
+```
+
+（镜像 `ghcr.io/linyize/lyzbot:latest` / `:<version>`，含 python3 与默认工具；环境变量 `LYZBOT_API_KEY` / `LYZBOT_API_BASE` / `LYZBOT_MODEL` 首次运行生成 config.toml）
+
+### Terminal-Bench 2.0
 
 - Harbor 适配器 `bench/terminal-bench/lyzbot_agent.py`：把 lyzbot 装进任务容器跑官方 Terminal-Bench 2.0（deepseek-flash；支持 `LYZBOT_LOCAL_TGZ` 本地二进制直传，见 `scripts/build-glibc231-tarball.sh`）
 - 固定 25 题 A/B 子集（`round4.yaml`）：v0.5.3 mean **0.720（18/25）**，历史与逐题对比见 `bench/terminal-bench/AB.md`；`bash bench/terminal-bench/ab.sh <tag>` 跑完自动对比基线
@@ -208,6 +218,7 @@ client_secret = "..."
 
 ## 文档
 
+- 第三方评测指南：[docs/evaluation.md](docs/evaluation.md)（外部结果：[docs/evaluations/](docs/evaluations/README.md)）
 - 技术白皮书与三方对比：[docs/whitepaper-lyzbot.md](docs/whitepaper-lyzbot.md)
 - 平台安装：[Linux](INSTALL.md) / [Windows](INSTALL-windows.md) / [macOS](INSTALL-macos.md)
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
