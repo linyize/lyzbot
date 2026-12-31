@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+### Changed
+- **默认模型模板**：`lyzbot init` 示例配置与 README 的 DeepSeek 默认从 `deepseek-chat` 改为 `deepseek-flash`，并加 `reasoning_effort = "low"`（思考强度默认 low）
 ## [0.6.1] - 2026-12-31
 
 ### Added

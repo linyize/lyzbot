@@ -588,7 +588,8 @@ async fn main() -> Result<()> {
 [model]
 api_base = "https://api.deepseek.com/v1"   # 任何 OpenAI 兼容端点
 api_key  = "sk-..."
-model    = "deepseek-chat"
+model    = "deepseek-flash"                # DeepSeek 默认用 deepseek-flash（思考模型）
+reasoning_effort = "low"                   # 思考强度: none/low/high/max（默认 low）
 
 [qq]
 app_id = "你的QQ机器人 AppID"

@@ -185,8 +185,9 @@ owners = ["<QQ openid>", "<企微 userid>"]
 [model]
 api_base = "https://api.deepseek.com/v1"
 api_key  = "sk-..."
-model    = "deepseek-chat"
-# 可选: reasoning_effort / web_tools / fallback / context_budget / max_steps
+model    = "deepseek-flash"
+reasoning_effort = "low"   # 思考强度 none/low/high/max（默认 low）
+# 可选: web_tools / fallback / context_budget / max_steps
 
 [qq]
 app_id = "..."
