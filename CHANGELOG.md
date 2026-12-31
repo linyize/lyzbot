@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **「节点对话」支持本机（dashboard 同进程，参考 dsh web 模式）**：节点下拉默认有「本机（此机器 · 同进程）」选项——`POST /api/node/chat/open {"node":"local"}` 直接在本进程跑 agent（session = `web:<cid>`，会话列表/历史可查），不经组网链路、不需要 `[link] allow_chat`；工具审批/ask 处理与远端节点一致；同样受虚拟 MFA / 写操作 MFA / 发送限速保护。实现：node 侧抽象 `Sink{Link,Local}`（`src/remote_chat.rs`），本机事件直接 `hub_push` 回网页 SSE。新增单测 `local_node_open_and_close`、`node_chat_local_open_stream`（300 全过）
+
 ## [0.5.23] - 2026-12-21
 
 ### Added

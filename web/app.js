@@ -1288,14 +1288,14 @@
     const rr = await fetch(chatPath("/api/nodes"), { credentials: "same-origin" });
     const ns = await rr.json();
     const links = (ns.nodes || []).filter((n) => n.link);
-    sel.innerHTML = links.length
-      ? links
-          .map(
-            (n) =>
-              `<option value="${esc(n.id || n.name)}">${esc(n.name)}${n.host ? " · " + esc(n.host) : ""}</option>`
-          )
-          .join("")
-      : `<option value="">（无组网节点在线）</option>`;
+    sel.innerHTML =
+      `<option value="local">本机（此机器 · 同进程）</option>` +
+      links
+        .map(
+          (n) =>
+            `<option value="${esc(n.id || n.name)}">${esc(n.name)}${n.host ? " · " + esc(n.host) : ""}</option>`
+        )
+        .join("");
   }
   function chatCloseStream() {
     if (chatEs) {

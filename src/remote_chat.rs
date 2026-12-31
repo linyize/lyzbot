@@ -105,13 +105,41 @@ pub fn new_cid() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
+// ---------------- 本机节点（dashboard 同进程对话；不经组网链路） ----------------
+
+/// 本机节点 id（hub 订阅表 node_id 用；与链路节点 id 不冲突）
+pub const LOCAL_NODE_ID: &str = "local";
+
+/// 本机节点会话 id 前缀（`web:<cid>`）
+pub fn local_session_id(cid: &str) -> String {
+    format!("web:{cid}")
+}
+
+/// 本机对话：把一帧 chat 命令（open/send/approve/close）注入 node 侧分派（事件直接回灌 hub 订阅表）
+pub fn local_cmd(frame: Value) {
+    handle_cmd(Sink::Local, frame);
+}
+
 // ---------------- 节点侧：对话登记 + 执行 ----------------
 
+/// 事件回传去处：链路节点发 link 帧；本机节点（dashboard 同进程）直接推 hub 订阅
+#[derive(Clone)]
+enum Sink {
+    Link(Arc<crate::link::LinkConn>),
+    Local,
+}
+
+impl Sink {
+    fn is_local(&self) -> bool {
+        matches!(self, Sink::Local)
+    }
+}
+
 struct Conv {
-    /// 节点本地会话 id（link:<cid>）
+    /// 节点本地会话 id（link:<cid> / web:<cid>）
     session: String,
-    /// 事件回传用的 hub 连接
-    conn: Arc<crate::link::LinkConn>,
+    /// 事件回传去处
+    sink: Sink,
     /// 待执行的消息队列
     queue: VecDeque<String>,
     /// 是否有 worker 在跑（保证同一对话串行）
@@ -128,6 +156,13 @@ fn convs() -> &'static Mutex<HashMap<String, Conv>> {
 /// 节点侧链路回调：处理 hub 发来的 chat 命令
 pub fn node_dispatcher() -> crate::link::ChatHandler {
     Arc::new(|conn: Arc<crate::link::LinkConn>, v: Value| {
+        handle_cmd(Sink::Link(conn), v);
+    })
+}
+
+/// node 侧 chat 命令处理（链路节点与本机节点共用逻辑）
+fn handle_cmd(sink: Sink, v: Value) {
+    {
         if v["t"].as_str() != Some("chat") {
             return;
         }
@@ -137,21 +172,24 @@ pub fn node_dispatcher() -> crate::link::ChatHandler {
         }
         match v["op"].as_str().unwrap_or("") {
             "open" => {
-                if let Err(e) = allow_chat() {
-                    emit(&conn, &cid, "error", json!({ "msg": e }));
-                    return;
+                // 本机节点（dashboard 同进程）不需要 [link] allow_chat：dashboard 已有 token + 可选 MFA
+                if !sink.is_local() {
+                    if let Err(e) = allow_chat() {
+                        emit(&sink, &cid, "error", json!({ "msg": e }));
+                        return;
+                    }
                 }
-                let session = session_id(&cid);
+                let session = if sink.is_local() { local_session_id(&cid) } else { session_id(&cid) };
                 {
                     let mut m = convs().lock().unwrap();
                     match m.get_mut(&cid) {
-                        Some(c) => c.conn = conn.clone(),
+                        Some(c) => c.sink = sink.clone(),
                         None => {
                             m.insert(
                                 cid.clone(),
                                 Conv {
                                     session: session.clone(),
-                                    conn: conn.clone(),
+                                    sink: sink.clone(),
                                     queue: VecDeque::new(),
                                     running: false,
                                     approval: None,
@@ -160,30 +198,32 @@ pub fn node_dispatcher() -> crate::link::ChatHandler {
                         }
                     }
                 }
-                emit(&conn, &cid, "opened", json!({ "session": session }));
+                emit(&sink, &cid, "opened", json!({ "session": session }));
             }
             "send" => {
-                if let Err(e) = allow_chat() {
-                    emit(&conn, &cid, "error", json!({ "msg": e }));
-                    return;
+                if !sink.is_local() {
+                    if let Err(e) = allow_chat() {
+                        emit(&sink, &cid, "error", json!({ "msg": e }));
+                        return;
+                    }
                 }
                 let text = v["text"].as_str().unwrap_or("").trim().to_string();
                 if text.is_empty() {
                     return;
                 }
                 if text.len() > 200_000 {
-                    emit(&conn, &cid, "error", json!({ "msg": "消息过长（上限 200KB）" }));
+                    emit(&sink, &cid, "error", json!({ "msg": "消息过长（上限 200KB）" }));
                     return;
                 }
                 let mut start = false;
                 {
                     let mut m = convs().lock().unwrap();
                     if !m.contains_key(&cid) {
-                        emit(&conn, &cid, "error", json!({ "msg": "对话未打开（先发 open）" }));
+                        emit(&sink, &cid, "error", json!({ "msg": "对话未打开（先发 open）" }));
                         return;
                     }
                     let c = m.get_mut(&cid).unwrap();
-                    c.conn = conn.clone();
+                    c.sink = sink.clone();
                     c.queue.push_back(text);
                     if !c.running {
                         c.running = true;
@@ -210,7 +250,7 @@ pub fn node_dispatcher() -> crate::link::ChatHandler {
             }
             _ => {}
         }
-    })
+    }
 }
 
 /// 节点侧是否允许远程对话（config `[link] allow_chat = true`）；否则 Err(说明)
@@ -223,14 +263,17 @@ fn allow_chat() -> Result<(), String> {
     }
 }
 
-fn emit(conn: &crate::link::LinkConn, cid: &str, ev: &str, extra: Value) {
+fn emit(sink: &Sink, cid: &str, ev: &str, extra: Value) {
     let mut v = extra;
     if let Some(o) = v.as_object_mut() {
         o.insert("t".to_string(), json!("chat_ev"));
         o.insert("cid".to_string(), json!(cid));
         o.insert("ev".to_string(), json!(ev));
     }
-    conn.send_value(&v);
+    match sink {
+        Sink::Link(conn) => conn.send_value(&v),
+        Sink::Local => hub_push(cid, v),
+    }
 }
 
 /// 起一个对话 worker：串行消费该 cid 的排队消息
@@ -243,41 +286,41 @@ fn spawn_worker(cid: String) {
                     return;
                 };
                 match c.queue.pop_front() {
-                    Some(t) => Some((t, c.session.clone(), c.conn.clone())),
+                    Some(t) => Some((t, c.session.clone(), c.sink.clone())),
                     None => {
                         c.running = false;
                         None
                     }
                 }
             };
-            let Some((text, session, conn)) = next else {
+            let Some((text, session, sink)) = next else {
                 return;
             };
-            run_turn(&cid, &session, &conn, &text).await;
+            run_turn(&cid, &session, &sink, &text).await;
         }
     });
 }
 
 /// 跑一轮：加载配置/存储/工具 → Agent（带审批转发 + 实时事件观察者）→ 回 done/error
-async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, text: &str) {
+async fn run_turn(cid: &str, session: &str, sink: &Sink, text: &str) {
     let cfg = match crate::config::Config::load() {
         Ok(c) => c,
         Err(e) => {
-            emit(conn, cid, "error", json!({ "msg": format!("节点读配置失败: {e}") }));
+            emit(sink, cid, "error", json!({ "msg": format!("节点读配置失败: {e}") }));
             return;
         }
     };
     let store = match crate::store::Store::open(&cfg.db_path()) {
         Ok(s) => s,
         Err(e) => {
-            emit(conn, cid, "error", json!({ "msg": format!("节点打开数据库失败: {e}") }));
+            emit(sink, cid, "error", json!({ "msg": format!("节点打开数据库失败: {e}") }));
             return;
         }
     };
     let reg = match crate::tools::ToolRegistry::discover(&cfg.tools_dir()) {
         Ok(r) => r,
         Err(e) => {
-            emit(conn, cid, "error", json!({ "msg": format!("节点加载工具失败: {e}") }));
+            emit(sink, cid, "error", json!({ "msg": format!("节点加载工具失败: {e}") }));
             return;
         }
     };
@@ -287,7 +330,7 @@ async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, t
     let (ntx, mut nrx) = mpsc::channel::<Prompt>(4);
     let pending: Pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let approver = Approver { session: session.to_string(), pending: pending.clone(), notify: ntx };
-    let (fcid, fconn, fsess) = (cid.to_string(), conn.clone(), session.to_string());
+    let (fcid, fsink, fsess) = (cid.to_string(), sink.clone(), session.to_string());
     let fwd = tokio::spawn(async move {
         while let Some(p) = nrx.recv().await {
             match p {
@@ -299,7 +342,7 @@ async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, t
                             c.approval = Some(dtx);
                         }
                     }
-                    emit(&fconn, &fcid, "approval", json!({ "text": text }));
+                    emit(&fsink, &fcid, "approval", json!({ "text": text }));
                     let wait = std::time::Duration::from_secs(crate::approve::approval_timeout_secs());
                     let d = match tokio::time::timeout(wait, drx).await {
                         Ok(Ok(d)) => d,
@@ -318,7 +361,7 @@ async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, t
                 }
                 Prompt::Ask { .. } | Prompt::AskMulti { .. } => {
                     // 远程对话只支持文本问答：ask_user 一律跳过（回空文本 → 工具按无答案处理）
-                    emit(&fconn, &fcid, "say", json!({ "text": "（节点侧远程对话不支持 ask_user，已跳过）" }));
+                    emit(&fsink, &fcid, "say", json!({ "text": "（节点侧远程对话不支持 ask_user，已跳过）" }));
                     let mut g = pending.lock().await;
                     if let Some(e) = g.remove(&fsess) {
                         let _ = e.tx.send(Answer::Text(String::new()));
@@ -328,10 +371,10 @@ async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, t
         }
     });
     // 实时事件观察者：中间叙述 → say；本轮工具名 → tool
-    let (ocid, oconn) = (cid.to_string(), conn.clone());
+    let (ocid, osink) = (cid.to_string(), sink.clone());
     let observer = move |kind: &str, v: Value| match kind {
-        "say" => emit(&oconn, &ocid, "say", json!({ "text": v["text"].as_str().unwrap_or("") })),
-        "tool" => emit(&oconn, &ocid, "tool", json!({ "names": v["names"].as_str().unwrap_or("") })),
+        "say" => emit(&osink, &ocid, "say", json!({ "text": v["text"].as_str().unwrap_or("") })),
+        "tool" => emit(&osink, &ocid, "tool", json!({ "names": v["names"].as_str().unwrap_or("") })),
         _ => {}
     };
     let agent = crate::agents::Agent {
@@ -347,8 +390,8 @@ async fn run_turn(cid: &str, session: &str, conn: &Arc<crate::link::LinkConn>, t
     let res = agent.run(session, text).await;
     fwd.abort();
     match res {
-        Ok(reply) => emit(conn, cid, "done", json!({ "text": reply })),
-        Err(e) => emit(conn, cid, "error", json!({ "msg": format!("出错: {e}") })),
+        Ok(reply) => emit(sink, cid, "done", json!({ "text": reply })),
+        Err(e) => emit(sink, cid, "error", json!({ "msg": format!("出错: {e}") })),
     }
 }
 
@@ -421,7 +464,7 @@ mod tests {
             "ap1".to_string(),
             Conv {
                 session: session_id("ap1"),
-                conn: conn.clone(),
+                sink: Sink::Link(conn.clone()),
                 queue: VecDeque::new(),
                 running: false,
                 approval: Some(dtx),
@@ -448,6 +491,35 @@ mod tests {
         d(conn.clone(), json!({"t": "chat_ev"}));
         d(conn, json!({"t": "chat", "op": "send", "cid": "", "text": "x"}));
         assert!(rx.try_recv().is_err(), "非法帧应无任何输出");
-        assert!(convs().lock().unwrap().is_empty());
+        let m = convs().lock().unwrap();
+        assert!(!m.contains_key("../evil") && !m.contains_key(""), "非法帧不应登记对话");
+    }
+
+    /// 本机节点：不走链路、不要 allow_chat；open 回 opened（session=web:<cid>），事件经 hub 订阅回灌
+    #[tokio::test]
+    async fn local_node_open_and_close() {
+        let cid = new_cid();
+        hub_open(&cid, LOCAL_NODE_ID);
+        let mut rx = hub_take_stream(&cid).expect("rx");
+        local_cmd(json!({"t": "chat", "op": "open", "cid": cid}));
+        let mut opened = None;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            while let Ok(v) = rx.try_recv() {
+                if v["ev"] == "opened" {
+                    opened = Some(v);
+                }
+            }
+            if opened.is_some() {
+                break;
+            }
+        }
+        let v = opened.expect("应收到 opened 事件");
+        assert_eq!(v["session"], local_session_id(&cid));
+        assert!(v["session"].as_str().unwrap().starts_with("web:"));
+        assert!(convs().lock().unwrap().contains_key(&cid));
+        local_cmd(json!({"t": "chat", "op": "close", "cid": cid}));
+        assert!(convs().lock().unwrap().get(&cid).is_none());
+        hub_close(&cid);
     }
 }

@@ -151,7 +151,8 @@ hub 的 dashboard 新增「节点对话」标签：选一个**组网链路节点
 - **审批在 hub 网页确认**，节点侧记审计：危险工具 → 节点 Approver 发 `approval` 事件 → 网页出现「允许一次 / 始终允许 / 拒绝」→ `POST /api/node/chat/approve` 回帧决定（超时按拒绝）。`ask_user` 在远程对话里跳过
 - **会话落在节点本地**：session = `link:<cid>`，hub 上 `?node=<节点>` 走只读代理即可看历史
 - **hub 端端点**（写操作：需 hub 开 `--allow-write` + 本机 dashboard_token + CSRF 头）：`POST /api/node/chat/open {node}` → `{cid}`；`GET /api/node/chat/stream?cid=`（SSE，只能连一次）；`POST /api/node/chat/send {cid,text}`；`POST /api/node/chat/approve {cid,decision}`；`POST /api/node/chat/close {cid}`
-- 仅 link 节点可用（`nodes.toml` 的 HTTP 只读节点没有长连接，不能对话）
+- 节点下拉第一项永远是「本机（此机器 · 同进程）」：dashboard 进程内直接跑 agent（session 记 `web:<cid>`），不需要组网/`allow_chat`；选组网节点则走链路到对端执行
+- 组网节点需 link 连接（`nodes.toml` 的 HTTP 只读节点没有长连接，不能对话）
 - **虚拟 MFA（TOTP，可选但推荐）**：`lyzbot totp init` → 把打印的 base32 密钥录进手机验证器（或 otpauth URI）；**密钥文件存在即生效**（也可 `[link] chat_require_mfa = true` 强制）。生效后开新会话必须带 6 位验证码（`POST /api/node/chat/open` body 加 `"totp"`；网页自动出现输入框）；同一 30s 码不可重用（落盘防重放，跨重启）；连错 5 次封 60s 起。删除 `<data_dir>/dashboard_totp.secret` 即关闭；`lyzbot totp verify <code>` 可测试
 - **写操作虚拟 MFA**：`[link] write_require_mfa = true` 或 `touch <data_dir>/dashboard_write_mfa` 后，所有 POST 写操作需请求头 `X-TOTP: <6 位验证码>`（网页自动弹框输入）；失败记审计
 - **token 轮换**：`lyzbot token rotate`（重启 dashboard 生效，旧 cookie 全失效）；登录 cookie 有效期 `[dashboard] cookie_max_age_days`（默认 30）；反代 https（`X-Forwarded-Proto: https`）时 cookie 自动带 `Secure`
