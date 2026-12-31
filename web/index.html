@@ -106,7 +106,7 @@
       <input id="chat-input" placeholder="输入消息（markdown 文本，Enter 发送）…" style="flex:1" />
       <button id="chat-send">发送</button>
     </div>
-    <div class="dim" style="font-size:12px">远程对话经组网链路在节点本机跑 agent（需节点 config.toml 设 <span class="mono">[link] allow_chat = true</span>）；工具审批在网页确认、节点记审计。仅文本/markdown，不支持多媒体文件。</div>
+    <div class="dim" style="font-size:12px">选「本机」= dashboard 进程内直接跑 agent（会话 web:&lt;cid&gt;，不用验证码）；选组网节点 = 经链路在对端跑（需节点 config.toml 设 <span class="mono">[link] allow_chat = true</span>）。工具审批在网页确认、记审计。仅文本/markdown，不支持多媒体文件。</div>
   </section>
 
   <section id="tab-logs" class="tab">

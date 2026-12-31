@@ -1280,10 +1280,18 @@
   async function loadChat() {
     const sel = $("chat-node");
     if (!sel) return;
-    // 是否要求虚拟 MFA（开了才显示验证码输入框）
+    // 是否要求虚拟 MFA：只有选「组网节点」才要；本机（同进程）直接开会话，不用验证码
+    let mfaReq = false;
+    const syncTotpVis = () => {
+      const isLocal = sel.value === "local";
+      $("chat-totp-wrap").classList.toggle("hidden", !mfaReq || isLocal);
+    };
     fetch(chatPath("/api/node/chat/mfa"), { credentials: "same-origin" })
       .then((r) => r.json())
-      .then((m) => $("chat-totp-wrap").classList.toggle("hidden", !(m && m.required)))
+      .then((m) => {
+        mfaReq = !!(m && m.required);
+        syncTotpVis();
+      })
       .catch(() => {});
     const rr = await fetch(chatPath("/api/nodes"), { credentials: "same-origin" });
     const ns = await rr.json();
@@ -1296,6 +1304,8 @@
             `<option value="${esc(n.id || n.name)}">${esc(n.name)}${n.host ? " · " + esc(n.host) : ""}</option>`
         )
         .join("");
+    sel.onchange = syncTotpVis;
+    syncTotpVis();
   }
   function chatCloseStream() {
     if (chatEs) {

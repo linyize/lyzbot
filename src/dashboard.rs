@@ -646,6 +646,15 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path, ip: &str) -> Resp {
     if name.is_empty() {
         return Resp::err(400, "body 需要 {\"node\": \"<节点名或 id>\"}");
     }
+    // 本机节点：dashboard 同进程直接跑 agent（session = web:<cid>），不经组网链路；
+    // dashboard 已过 token + CSRF，本机会话不再额外要虚拟 MFA
+    if name == crate::remote_chat::LOCAL_NODE_ID || name == "本机" {
+        let cid = crate::remote_chat::new_cid();
+        crate::remote_chat::hub_open(&cid, crate::remote_chat::LOCAL_NODE_ID);
+        crate::remote_chat::local_cmd(json!({"t": "chat", "op": "open", "cid": cid}));
+        dash_audit(dir, "chat_open", json!({"node": "local", "cid": cid, "ip": ip}));
+        return Resp::json(&json!({"ok": true, "cid": cid, "node": "本机", "node_id": "local"}));
+    }
     if chat_mfa_required(dir) {
         let now = unix_now();
         if let Some(wait) = crate::totp::mfa_blocked(now) {
@@ -665,14 +674,6 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path, ip: &str) -> Resp {
             return Resp::err(403, "MFA 验证码错误或已用过（同一个 30s 验证码只能用一次）");
         }
         crate::totp::mfa_ok();
-    }
-    // 本机节点：dashboard 同进程直接跑 agent（session = web:<cid>），不经组网链路
-    if name == crate::remote_chat::LOCAL_NODE_ID || name == "本机" {
-        let cid = crate::remote_chat::new_cid();
-        crate::remote_chat::hub_open(&cid, crate::remote_chat::LOCAL_NODE_ID);
-        crate::remote_chat::local_cmd(json!({"t": "chat", "op": "open", "cid": cid}));
-        dash_audit(dir, "chat_open", json!({"node": "local", "cid": cid, "ip": ip}));
-        return Resp::json(&json!({"ok": true, "cid": cid, "node": "本机", "node_id": "local"}));
     }
     let conn = match link_conn_for_node(ctx, name) {
         Ok(c) => c,
@@ -4549,6 +4550,9 @@ token_file = "tok.txt"
         assert_eq!(c, 403, "{b}");
         assert!(b.contains("MFA"), "{b}");
         assert!(rx.try_recv().is_err(), "MFA 未过不应发 chat 帧");
+        // 本机会话不受 MFA 约束：有 secret 也能直接开（不用验证码）
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"local"}"#).await;
+        assert_eq!(c, 200, "本机 open 不应要 MFA: {b}");
         // 错码 → 403
         let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"mfanode","totp":"000000"}"#).await;
         assert_eq!(c, 403, "{b}");
