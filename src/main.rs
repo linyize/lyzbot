@@ -2790,7 +2790,7 @@ fn model_command(content: &str, cfg: &config::Config) -> Option<String> {
 }
 
 /// 同 model_command，data_dir 可注（单测用）
-fn model_command_in(base: &std::path::Path, content: &str, cfg: &config::Config) -> Option<String> {
+pub(crate) fn model_command_in(base: &std::path::Path, content: &str, cfg: &config::Config) -> Option<String> {
     let t = content.trim();
     let lower = t.to_ascii_lowercase();
     if !(lower == "/model" || lower.starts_with("/model ")) {

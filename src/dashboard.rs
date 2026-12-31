@@ -9,9 +9,13 @@
 //! - 安全：参数化 SQL、日志 unit 白名单、CSP `default-src 'self'`、不执行任意命令、不改 config
 //! - 端点：
 //!   GET  /  /app.js /app.css
-//!   GET  /api/status /api/sessions /api/sessions/<key>/messages /api/usage /api/cron
+//!   GET  /api/status /api/sessions /api/sessions/<key>/messages /api/usage /api/cron[?full=1]
 //!        /api/memory /api/logs /api/skills /api/tools /api/subagents /api/profiles /api/events(SSE)
+//!        /api/cron/run-result /api/model /api/approvals /api/extensions /api/doctor
 //!   POST /api/pause /api/resume /api/cron/<id>/toggle /api/memory/<id>   （需 --allow-write）
+//!        /api/cron/add /api/cron/<id>/edit|delete|run /api/sessions/delete
+//!        /api/model（复用 /model 覆盖文件） /api/approvals/allow|rule/rm /api/approvals/rules
+//!        /api/skills/toggle /api/plugins/toggle /api/service/restart （仅已安装 unit）
 //!   ?profile=<name> 对任意 api 生效（--all 时列出所有 profile）
 
 use anyhow::{Context, Result};
@@ -875,6 +879,11 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/logs" => api_logs(ctx, q),
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
+        "/api/cron/run-result" => api_cron_run_result(ctx, q),
+        "/api/model" => api_model(ctx, q),
+        "/api/approvals" => api_approvals(ctx, q),
+        "/api/extensions" => api_extensions(ctx, q),
+        "/api/doctor" => api_doctor(),
         p if p.starts_with("/api/sessions/") && p.ends_with("/messages") => {
             let key = &p["/api/sessions/".len()..p.len() - "/messages".len()];
             api_messages(ctx, q, &url_decode(key))
@@ -1239,6 +1248,8 @@ fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
         return prof_reject(&prof_param(ctx, q));
     };
+    // ?full=1：prompt 不截断（编辑表单需要完整文本）
+    let full = query_get(q, "full").map(|v| v == "1" || v == "true").unwrap_or(false);
     let c = match ro_conn(&dir.join("lyzbot.db")) {
         Ok(c) => c,
         Err(e) => return Resp::err(500, &e),
@@ -1260,7 +1271,7 @@ fn api_cron(ctx: &Ctx, q: &[(String, String)]) -> Resp {
             for (id, expr, prompt, target, enabled, script, last_run) in it.flatten() {
                 rows.push(json!({
                     "id": id, "cron": expr,
-                    "prompt": prompt.chars().take(200).collect::<String>(),
+                    "prompt": if full { prompt.clone() } else { prompt.chars().take(200).collect::<String>() },
                     "target": target, "enabled": enabled != 0, "script": script,
                     // last_run 统一暴露 Unix 秒（0=从未运行）；last_run_min 保留库内分钟计数兼容旧消费方
                     "last_run": if last_run > 0 { last_run * 60 } else { 0 },
@@ -1385,6 +1396,264 @@ fn api_skills(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     Resp::json(&json!({"skills": rows}))
 }
 
+/// 写操作审计：dashboard 所有写端点记一条（落 <dir>/audit.jsonl）
+fn dash_audit(dir: &Path, op: &str, mut fields: Value) {
+    if let Some(o) = fields.as_object_mut() {
+        o.insert("op".to_string(), json!(op));
+    }
+    crate::audit::log_to(dir, "dashboard", "dashboard", fields);
+}
+
+/// 去掉 ANSI 转义（cron 子进程 stderr 里的 tracing 颜色）
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for c2 in it.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 校验 cron 输入（与 `lyzbot cron add` 同规则）
+fn check_cron_input(expr: &str, prompt: &str, target: &str, script: &str) -> Result<(), String> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err("cron 表达式要 5 个字段：分 时 日 月 周（例：\"30 9 * * *\" 每天 9:30）".into());
+    }
+    for f in &fields {
+        if !f.chars().all(|c| c.is_ascii_digit() || "*/,-".contains(c)) {
+            return Err(format!("cron 字段非法: {f}"));
+        }
+    }
+    if !(target.starts_with("qq:")
+        || target.starts_with("wecom:")
+        || target.starts_with("weixin:")
+        || target == "local")
+    {
+        return Err("target 要以 qq: / wecom: / weixin: 开头（如 qq:c2c:<openid>），或 \"local\"".into());
+    }
+    if prompt.trim().is_empty() && script.trim().is_empty() {
+        return Err("prompt 与 script 至少给一个".into());
+    }
+    if !script.trim().is_empty() {
+        let n = script.trim();
+        if n.contains("..") || n.starts_with('/') || n.contains('\\') {
+            return Err("script 必须是 <data_dir>/scripts/ 下的相对文件名".into());
+        }
+    }
+    Ok(())
+}
+
+fn cron_run_file(dir: &Path, id: i64) -> PathBuf {
+    dir.join("cron").join(format!(".run-{id}.json"))
+}
+
+/// 手动立即执行的结果（前端轮询）：<dir>/cron/.run-<id>.json
+fn api_cron_run_result(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return prof_reject(&prof_param(ctx, q));
+    };
+    let Some(id) = query_get(q, "id").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0) else {
+        return Resp::err(400, "id 非法");
+    };
+    match std::fs::read_to_string(cron_run_file(&dir, id))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(v) => Resp::json(&v),
+        None => Resp::json(&json!({"never": true, "running": false})),
+    }
+}
+
+/// GET /api/model：生效模型 + 覆盖状态（model_override.json/.txt）+ 配置里的 providers 列表
+fn api_model(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return prof_reject(&prof_param(ctx, q));
+    };
+    let cfgv = match read_cfg_light(&dir) {
+        Ok(v) => v,
+        Err(e) => return Resp::err(500, &e),
+    };
+    let mut providers: Vec<Value> = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(dir.join("config.toml")) {
+        if let Ok(tv) = toml::from_str::<toml::Value>(&txt) {
+            if let Some(arr) = tv
+                .get("model")
+                .and_then(|m| m.get("providers"))
+                .and_then(|x| x.as_array())
+            {
+                for it in arr {
+                    let g = |k: &str| it.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if g("name").is_empty() {
+                        continue;
+                    }
+                    providers.push(json!({
+                        "name": g("name"), "model": g("model"),
+                        "api_base": g("api_base"), "tier": g("tier")
+                    }));
+                }
+            }
+        }
+    }
+    let json_ov = std::fs::read_to_string(dir.join("model_override.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<crate::model::ModelOverride>(&s).ok());
+    let txt_ov = std::fs::read_to_string(dir.join("model_override.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg_model = cfgv["model"].as_str().unwrap_or("").to_string();
+    let cfg_base = cfgv["api_base"].as_str().unwrap_or("").to_string();
+    let (override_v, eff_model, eff_base) = if let Some(o) = json_ov {
+        (
+            json!({"kind": "provider", "model": o.model, "api_base": o.api_base}),
+            o.model.clone(),
+            o.api_base.clone(),
+        )
+    } else if let Some(m) = txt_ov {
+        (
+            json!({"kind": "model", "model": m}),
+            m.clone(),
+            cfg_base.clone(),
+        )
+    } else {
+        (Value::Null, cfg_model.clone(), cfg_base.clone())
+    };
+    Resp::json(&json!({
+        "model": eff_model, "api_base": eff_base,
+        "config_model": cfg_model, "config_api_base": cfg_base,
+        "override": override_v, "providers": providers
+    }))
+}
+
+/// GET /api/approvals：审批白名单（工具 / 规则）+ execpolicy.rules 文本
+fn api_approvals(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return prof_reject(&prof_param(ctx, q));
+    };
+    let mut tools: Vec<Value> = Vec::new();
+    let mut rules: Vec<Value> = Vec::new();
+    if let Ok(c) = ro_conn(&dir.join("lyzbot.db")) {
+        if let Ok(mut st) = c.prepare("SELECT tool, ts FROM approve_allow ORDER BY tool") {
+            if let Ok(it) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for (t, ts) in it.flatten() {
+                    tools.push(json!({"tool": t, "ts": ts}));
+                }
+            }
+        }
+        if let Ok(mut st) = c.prepare("SELECT key, reason, ts FROM approve_rule_allow ORDER BY key") {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            }) {
+                for (k, reason, ts) in it.flatten() {
+                    rules.push(json!({"key": k, "reason": reason, "ts": ts}));
+                }
+            }
+        }
+    }
+    let rf = dir.join("execpolicy.rules");
+    let text = std::fs::read_to_string(&rf).unwrap_or_default();
+    Resp::json(&json!({
+        "tools": tools, "rules": rules,
+        "rules_file": text, "rules_path": rf.display().to_string()
+    }))
+}
+
+/// 已停用技能扫描（<name>.md.disabled）
+fn disabled_skills(sdir: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = vec![(String::new(), sdir.to_path_buf())];
+    if let Ok(rd) = std::fs::read_dir(sdir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(n) = p.file_name().and_then(|x| x.to_str()) {
+                    if !n.starts_with('.') {
+                        dirs.push((n.to_string(), p));
+                    }
+                }
+            }
+        }
+    }
+    for (cat, d) in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let f = e.file_name().to_string_lossy().to_string();
+            if let Some(base) = f.strip_suffix(".md.disabled") {
+                let mut name = base.to_string();
+                if name.eq_ignore_ascii_case("SKILL") && !cat.is_empty() {
+                    name = cat.clone();
+                }
+                if !name.is_empty() {
+                    out.push((name, cat.clone()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// GET /api/extensions：技能（含已停用）+ 插件启停状态
+fn api_extensions(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
+        return prof_reject(&prof_param(ctx, q));
+    };
+    let sdir = dir.join("skills");
+    let mut skills: Vec<Value> = Vec::new();
+    for s in crate::skills::index(&sdir) {
+        skills.push(json!({"name": s.name, "category": s.category, "description": s.description, "enabled": true}));
+    }
+    for (name, cat) in disabled_skills(&sdir) {
+        skills.push(json!({"name": name, "category": cat, "description": "", "enabled": false}));
+    }
+    skills.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    let plugins: Vec<Value> = crate::plugins::scan(&dir)
+        .into_iter()
+        .map(|(n, _p, en)| json!({"name": n, "enabled": en}))
+        .collect();
+    Resp::json(&json!({"skills": skills, "plugins": plugins}))
+}
+
+/// GET /api/doctor：跑 `lyzbot doctor` 自检（只读诊断）
+fn api_doctor() -> Resp {
+    let Ok(exe) = std::env::current_exe() else {
+        return Resp::err(500, "找不到自身可执行文件");
+    };
+    match std::process::Command::new(exe).arg("doctor").output() {
+        Ok(o) => {
+            let mut txt = String::from_utf8_lossy(&o.stdout).to_string();
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                txt.push_str("\n[stderr]\n");
+                txt.push_str(&err);
+            }
+            let txt: String = txt.chars().take(65536).collect();
+            Resp::json(&json!({"ok": o.status.success(), "output": txt}))
+        }
+        Err(e) => Resp::err(500, &format!("执行 doctor 失败: {e}")),
+    }
+}
+
 fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
         return prof_reject(&prof_param(ctx, q));
@@ -1479,6 +1748,334 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
                     Err(e) => Resp::err(500, &format!("更新失败: {e}")),
                 },
                 Err(e) => Resp::err(500, &e),
+            }
+        }
+        "/api/cron/add" => {
+            let cron = bv.get("cron").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let prompt = bv.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let target = bv.get("target").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let script = bv.get("script").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if let Err(e) = check_cron_input(&cron, &prompt, &target, &script) {
+                return Resp::err(400, &e);
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute(
+                    "INSERT INTO cron(cron, prompt, target, enabled, last_run, script) VALUES (?1,?2,?3,1,?4,?5)",
+                    rusqlite::params![cron, prompt, target, crate::cron::minute_key(), script],
+                ) {
+                    Ok(_) => {
+                        let id = c.last_insert_rowid();
+                        dash_audit(&dir, "cron_add", json!({"id": id, "cron": cron, "target": target}));
+                        Resp::json(&json!({"ok": true, "id": id}))
+                    }
+                    Err(e) => Resp::err(500, &format!("添加失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        p if p.starts_with("/api/cron/") && p.ends_with("/edit") => {
+            let Some(id) = p["/api/cron/".len()..p.len() - "/edit".len()].parse::<i64>().ok() else {
+                return Resp::err(400, "cron id 非法");
+            };
+            let cron = bv.get("cron").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let prompt = bv.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let target = bv.get("target").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let script = bv.get("script").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if let Err(e) = check_cron_input(&cron, &prompt, &target, &script) {
+                return Resp::err(400, &e);
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute(
+                    "UPDATE cron SET cron=?2, prompt=?3, target=?4, script=?5, last_run=?6 WHERE id=?1",
+                    rusqlite::params![id, cron, prompt, target, script, crate::cron::minute_key()],
+                ) {
+                    Ok(0) => Resp::err(404, "未找到该定时任务"),
+                    Ok(_) => {
+                        dash_audit(&dir, "cron_edit", json!({"id": id, "cron": cron, "target": target}));
+                        Resp::json(&json!({"ok": true, "id": id}))
+                    }
+                    Err(e) => Resp::err(500, &format!("更新失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        p if p.starts_with("/api/cron/") && p.ends_with("/delete") => {
+            let Some(id) = p["/api/cron/".len()..p.len() - "/delete".len()].parse::<i64>().ok() else {
+                return Resp::err(400, "cron id 非法");
+            };
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute("DELETE FROM cron WHERE id=?1", rusqlite::params![id]) {
+                    Ok(0) => Resp::err(404, "未找到该定时任务"),
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(cron_run_file(&dir, id));
+                        dash_audit(&dir, "cron_delete", json!({"id": id}));
+                        Resp::json(&json!({"ok": true, "id": id}))
+                    }
+                    Err(e) => Resp::err(500, &format!("删除失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        p if p.starts_with("/api/cron/") && p.ends_with("/run") => {
+            let Some(id) = p["/api/cron/".len()..p.len() - "/run".len()].parse::<i64>().ok() else {
+                return Resp::err(400, "cron id 非法");
+            };
+            let exists = ro_conn(&dir.join("lyzbot.db"))
+                .ok()
+                .and_then(|c| {
+                    c.query_row("SELECT COUNT(*) FROM cron WHERE id=?1", rusqlite::params![id], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if !exists {
+                return Resp::err(404, "未找到该定时任务");
+            }
+            let rf = cron_run_file(&dir, id);
+            let now = now_secs();
+            if let Some(v) = std::fs::read_to_string(&rf)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
+                let started = v["started"].as_i64().unwrap_or(0);
+                if v["running"].as_bool().unwrap_or(false) && now - started < 1800 {
+                    return Resp::err(409, "该任务上一次手动执行仍在运行，稍后再试");
+                }
+            }
+            let Ok(exe) = std::env::current_exe() else {
+                return Resp::err(500, "找不到自身可执行文件");
+            };
+            let _ = std::fs::create_dir_all(dir.join("cron"));
+            let _ = std::fs::write(&rf, json!({"running": true, "started": now}).to_string());
+            let prof_name = if prof.is_empty() { "default".to_string() } else { prof.clone() };
+            std::thread::spawn(move || {
+                // 单测（cfg(test)）里 current_exe 是测试二进制：改成 echo stub，避免递归跑测试
+                let mut cmd = if cfg!(test) {
+                    let mut c = std::process::Command::new("sh");
+                    c.arg("-c").arg(format!("echo mock cron run {id}"));
+                    c
+                } else {
+                    let mut c = std::process::Command::new(exe);
+                    if prof_name != "default" {
+                        c.arg("--profile").arg(&prof_name);
+                    }
+                    c.arg("cron").arg("run").arg(id.to_string());
+                    c
+                };
+                let (ok, mut text) = match cmd.output() {
+                    Ok(o) => {
+                        let mut t = String::from_utf8_lossy(&o.stdout).to_string();
+                        let e = String::from_utf8_lossy(&o.stderr);
+                        if !e.trim().is_empty() {
+                            t.push_str("\n[stderr]\n");
+                            t.push_str(&e);
+                        }
+                        (o.status.success(), t)
+                    }
+                    Err(e) => (false, format!("执行失败: {e}")),
+                };
+                text = strip_ansi(&text).chars().take(20000).collect();
+                let _ = std::fs::write(
+                    &rf,
+                    json!({"running": false, "ok": ok, "started": now, "finished": now_secs(), "output": text})
+                        .to_string(),
+                );
+            });
+            dash_audit(&dir, "cron_run", json!({"id": id}));
+            Resp::json(&json!({"started": true}))
+        }
+        "/api/sessions/delete" => {
+            let session = bv.get("session").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if session.trim().is_empty() {
+                return Resp::err(400, "缺 session");
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => {
+                    let mut deleted = 0usize;
+                    for t in ["messages", "summaries", "session_ctx", "session_flags", "goals", "tool_calls", "subagents"] {
+                        if let Ok(n) = c.execute(&format!("DELETE FROM {t} WHERE session=?1"), rusqlite::params![session]) {
+                            deleted += n;
+                        }
+                    }
+                    dash_audit(&dir, "session_delete", json!({"session": session, "rows": deleted}));
+                    Resp::json(&json!({"ok": true, "deleted": deleted}))
+                }
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        "/api/model" => {
+            let arg = bv.get("arg").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if arg.is_empty() || arg.len() > 200 || arg.contains('\n') || arg.contains('\r') {
+                return Resp::err(400, "缺 arg（供应商名 / 模型名 / reset）");
+            }
+            let txt = match std::fs::read_to_string(dir.join("config.toml")) {
+                Ok(t) => t,
+                Err(e) => return Resp::err(500, &format!("读 config.toml 失败: {e}")),
+            };
+            let cfg: crate::config::Config = match toml::from_str(&txt) {
+                Ok(c) => c,
+                Err(e) => return Resp::err(500, &format!("config.toml 解析失败: {e}")),
+            };
+            match crate::model_command_in(&dir, &format!("/model {arg}"), &cfg) {
+                Some(msg) if msg.starts_with("写入失败") => Resp::err(500, &msg),
+                Some(msg) => {
+                    dash_audit(&dir, "model", json!({"arg": arg}));
+                    Resp::json(&json!({"ok": true, "message": msg}))
+                }
+                None => Resp::err(400, "无效的 /model 参数"),
+            }
+        }
+        "/api/approvals/allow/rm" => {
+            let tool = bv.get("tool").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if tool.trim().is_empty() {
+                return Resp::err(400, "缺 tool");
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute("DELETE FROM approve_allow WHERE tool=?1", rusqlite::params![tool]) {
+                    Ok(n) => {
+                        dash_audit(&dir, "approve_allow_rm", json!({"tool": tool}));
+                        Resp::json(&json!({"ok": true, "removed": n > 0}))
+                    }
+                    Err(e) => Resp::err(500, &format!("删除失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        "/api/approvals/rule/rm" => {
+            let key = bv.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if key.trim().is_empty() {
+                return Resp::err(400, "缺 key");
+            }
+            match rw_conn(&dir.join("lyzbot.db")) {
+                Ok(c) => match c.execute("DELETE FROM approve_rule_allow WHERE key=?1", rusqlite::params![key]) {
+                    Ok(n) => {
+                        dash_audit(&dir, "approve_rule_rm", json!({"key": key}));
+                        Resp::json(&json!({"ok": true, "removed": n > 0}))
+                    }
+                    Err(e) => Resp::err(500, &format!("删除失败: {e}")),
+                },
+                Err(e) => Resp::err(500, &e),
+            }
+        }
+        "/api/approvals/rules" => {
+            let content = bv.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            if content.len() > 65536 {
+                return Resp::err(400, "rules 文本过长（>64KB）");
+            }
+            let rf = dir.join("execpolicy.rules");
+            if rf.exists() {
+                let _ = std::fs::copy(&rf, dir.join("execpolicy.rules.bak"));
+            }
+            match std::fs::write(&rf, content) {
+                Ok(_) => {
+                    dash_audit(&dir, "execpolicy_rules", json!({"bytes": content.len()}));
+                    Resp::json(&json!({"ok": true, "path": rf.display().to_string()}))
+                }
+                Err(e) => Resp::err(500, &format!("写 rules 失败: {e}")),
+            }
+        }
+        "/api/skills/toggle" => {
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let enabled = bv.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            if name.is_empty() || name.len() > 128 || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Resp::err(400, "技能名非法");
+            }
+            let sdir = dir.join("skills");
+            if enabled {
+                let mut dirs: Vec<PathBuf> = vec![sdir.clone()];
+                if let Ok(rd) = std::fs::read_dir(&sdir) {
+                    for e in rd.flatten() {
+                        if e.path().is_dir() {
+                            dirs.push(e.path());
+                        }
+                    }
+                }
+                let mut found: Option<PathBuf> = None;
+                for d in &dirs {
+                    let cand = d.join(format!("{name}.md.disabled"));
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break;
+                    }
+                    if d.file_name().and_then(|x| x.to_str()) == Some(name.as_str()) {
+                        let sk = d.join("SKILL.md.disabled");
+                        if sk.is_file() {
+                            found = Some(sk);
+                            break;
+                        }
+                    }
+                }
+                let Some(src) = found else {
+                    return Resp::err(404, "没找到对应的停用技能文件");
+                };
+                let fname = src.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let Some(new_name) = fname.strip_suffix(".disabled") else {
+                    return Resp::err(500, "文件名异常");
+                };
+                match std::fs::rename(&src, src.with_file_name(new_name)) {
+                    Ok(_) => {
+                        dash_audit(&dir, "skill_enable", json!({"name": name}));
+                        Resp::json(&json!({"ok": true, "name": name, "enabled": true}))
+                    }
+                    Err(e) => Resp::err(500, &format!("启用失败: {e}")),
+                }
+            } else {
+                let Some((src, _cat)) = crate::skills::locate(&sdir, &name) else {
+                    return Resp::err(404, "没找到该技能");
+                };
+                let mut os = src.clone().into_os_string();
+                os.push(".disabled");
+                match std::fs::rename(&src, PathBuf::from(os)) {
+                    Ok(_) => {
+                        dash_audit(&dir, "skill_disable", json!({"name": name}));
+                        Resp::json(&json!({"ok": true, "name": name, "enabled": false}))
+                    }
+                    Err(e) => Resp::err(500, &format!("停用失败: {e}")),
+                }
+            }
+        }
+        "/api/plugins/toggle" => {
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let enabled = bv.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            if name.is_empty() || name.len() > 128 || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Resp::err(400, "插件名非法");
+            }
+            if !crate::plugins::scan(&dir).iter().any(|(n, _, _)| n == &name) {
+                return Resp::err(404, "没找到该插件");
+            }
+            let marker = dir.join("plugins").join(&name).join("disabled");
+            if enabled {
+                match std::fs::remove_file(&marker) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Resp::err(500, &format!("启用失败: {e}")),
+                }
+                dash_audit(&dir, "plugin_enable", json!({"name": name}));
+                Resp::json(&json!({"ok": true, "name": name, "enabled": true}))
+            } else {
+                match std::fs::write(&marker, "") {
+                    Ok(_) => {
+                        dash_audit(&dir, "plugin_disable", json!({"name": name}));
+                        Resp::json(&json!({"ok": true, "name": name, "enabled": false}))
+                    }
+                    Err(e) => Resp::err(500, &format!("停用失败: {e}")),
+                }
+            }
+        }
+        "/api/service/restart" => {
+            let unit = bv.get("unit").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let known: Vec<String> = crate::service::installed_agents().into_iter().map(|(u, _, _, _)| u).collect();
+            if unit.is_empty() || !known.contains(&unit) {
+                return Resp::err(404, &format!("未知服务（已安装: {}）", known.join(", ")));
+            }
+            match crate::service::restart_unit(&unit) {
+                Ok(msg) => {
+                    dash_audit(&dir, "service_restart", json!({"unit": unit}));
+                    Resp::json(&json!({"ok": true, "message": msg}))
+                }
+                Err(e) => Resp::err(500, &format!("{e:#}")),
             }
         }
         _ => Resp::err(404, "未知写端点"),
@@ -1714,6 +2311,13 @@ mod tests {
         addr
     }
 
+    #[test]
+    fn strip_ansi_removes_color_codes() {
+        assert_eq!(strip_ansi("\u{1b}[33m WARN\u{1b}[0m ok"), " WARN ok");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("\u{1b}"), "");
+    }
+
     #[tokio::test]
     async fn serve_exits_on_shutdown_signal() {
         // 回归：SIGTERM 后 serve 必须退出（否则 systemd restart 卡到 TimeoutStopSec/SIGKILL）
@@ -1838,6 +2442,185 @@ mod tests {
         assert_eq!(v8["memories"][0]["content"], "新内容");
         let (c9, _) = http_req(addr, "POST", &format!("/api/memory/1?{tok}"), csrf, r#"{"content":"  "}"#).await;
         assert_eq!(c9, 400);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn local_control_cron_model_approvals_extensions() {
+        let base = mk_base("ctl");
+        {
+            std::fs::write(
+                base.join("config.toml"),
+                "[model]\nmodel='m1'\napi_base='https://x/v1'\napi_key='k0'\n[[model.providers]]\nname='qwen4'\napi_base='http://127.0.0.1:8083/v1'\napi_key='k'\nmodel='qwen4-35b'\n",
+            )
+            .unwrap();
+            let c = rusqlite::Connection::open(base.join("lyzbot.db")).unwrap();
+            c.execute("INSERT INTO approve_allow(tool,ts) VALUES('echo',1)", []).unwrap();
+            c.execute("INSERT INTO approve_rule_allow(key,reason,ts) VALUES('rm x','测试',1)", []).unwrap();
+        }
+        std::fs::write(base.join("execpolicy.rules"), "# 注释行\n").unwrap();
+        let sdir = base.join("skills").join("cat1");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("demo.md"), "---\ndescription: demo skill\n---\nbody\n").unwrap();
+        std::fs::write(sdir.join("off.md.disabled"), "---\ndescription: off skill\n---\n").unwrap();
+        let pdir = base.join("plugins").join("p1");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("disabled"), "").unwrap();
+
+        let addr = start_server(mk_ctx(base.clone(), "tok-c-ctl-123456", true, false)).await;
+        let tok = "t=tok-c-ctl-123456";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+
+        // ---- cron add 校验 + 添加 ----
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/add?{tok}"), csrf, r#"{"cron":"0 9 * *","prompt":"x","target":"local"}"#).await;
+        assert_eq!(c, 400, "4 字段 cron 应 400");
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/add?{tok}"), csrf, r#"{"cron":"0 9 * * *","prompt":"x","target":"bad"}"#).await;
+        assert_eq!(c, 400, "非法 target 应 400");
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/add?{tok}"), csrf, r#"{"cron":"0 9 * * *","prompt":"","target":"local"}"#).await;
+        assert_eq!(c, 400, "无 prompt 无 script 应 400");
+        let long_prompt = "p".repeat(250);
+        let body = json!({"cron":"30 9 * * *","prompt":long_prompt,"target":"local","script":""}).to_string();
+        let (c, b) = http_req(addr, "POST", &format!("/api/cron/add?{tok}"), csrf, &body).await;
+        assert_eq!(c, 200, "body={b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let id = v["id"].as_i64().unwrap();
+        // full=1 不截断，默认截 200
+        let (_, bf) = http_req(addr, "GET", &format!("/api/cron?full=1&{tok}"), "", "").await;
+        let vf: Value = serde_json::from_str(&bf).unwrap();
+        assert_eq!(vf["cron"][0]["prompt"].as_str().unwrap().chars().count(), 250);
+        let (_, bt) = http_req(addr, "GET", &format!("/api/cron?{tok}"), "", "").await;
+        let vt: Value = serde_json::from_str(&bt).unwrap();
+        assert_eq!(vt["cron"][0]["prompt"].as_str().unwrap().chars().count(), 200);
+
+        // ---- cron edit + delete ----
+        let body = json!({"cron":"0 8 * * *","prompt":"新提示词","target":"local","script":""}).to_string();
+        let (c, b) = http_req(addr, "POST", &format!("/api/cron/{id}/edit?{tok}"), csrf, &body).await;
+        assert_eq!(c, 200, "body={b}");
+        let (_, bt) = http_req(addr, "GET", &format!("/api/cron?{tok}"), "", "").await;
+        let vt: Value = serde_json::from_str(&bt).unwrap();
+        assert_eq!(vt["cron"][0]["cron"], "0 8 * * *");
+        assert_eq!(vt["cron"][0]["prompt"], "新提示词");
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/999/edit?{tok}"), csrf, &body).await;
+        assert_eq!(c, 404);
+
+        // ---- cron 手动立即执行（子进程在测试里会快速退出，结果文件落盘）----
+        let (c, b) = http_req(addr, "POST", &format!("/api/cron/{id}/run?{tok}"), csrf, "{}").await;
+        assert_eq!(c, 200, "body={b}");
+        let mut done = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (_, br) = http_req(addr, "GET", &format!("/api/cron/run-result?id={id}&{tok}"), "", "").await;
+            let vr: Value = serde_json::from_str(&br).unwrap();
+            if vr["running"] == false {
+                done = true;
+                assert!(vr.get("output").is_some(), "结果应带 output: {br}");
+                assert!(
+                    vr["output"].as_str().unwrap_or("").contains("mock cron run"),
+                    "测试桩应产生输出: {br}"
+                );
+                break;
+            }
+        }
+        assert!(done, "run-result 应最终 running=false");
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/999/run?{tok}"), csrf, "{}").await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/{id}/delete?{tok}"), csrf, "{}").await;
+        assert_eq!(c, 200);
+        assert!(!cron_run_file(&base, id).exists(), "删除任务应清掉 run 结果文件");
+        let (c, _) = http_req(addr, "POST", &format!("/api/cron/{id}/delete?{tok}"), csrf, "{}").await;
+        assert_eq!(c, 404);
+
+        // ---- 会话删除 ----
+        let (c, b) = http_req(addr, "POST", &format!("/api/sessions/delete?{tok}"), csrf, r#"{"session":"qq:c2c:test"}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        let (_, bs) = http_req(addr, "GET", &format!("/api/sessions?{tok}"), "", "").await;
+        let vs: Value = serde_json::from_str(&bs).unwrap();
+        assert_eq!(vs["sessions"].as_array().unwrap().len(), 0, "删后会话为空: {bs}");
+        let (c, _) = http_req(addr, "POST", &format!("/api/sessions/delete?{tok}"), csrf, r#"{"session":""}"#).await;
+        assert_eq!(c, 400);
+
+        // ---- 模型切换（复用 /model：写 model_override.json）----
+        let (_, bm) = http_req(addr, "GET", &format!("/api/model?{tok}"), "", "").await;
+        let vm: Value = serde_json::from_str(&bm).unwrap();
+        assert_eq!(vm["model"], "m1");
+        assert_eq!(vm["providers"][0]["name"], "qwen4");
+        assert!(vm["override"].is_null());
+        let (c, b) = http_req(addr, "POST", &format!("/api/model?{tok}"), csrf, r#"{"arg":"qwen4"}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        let (_, bm) = http_req(addr, "GET", &format!("/api/model?{tok}"), "", "").await;
+        let vm: Value = serde_json::from_str(&bm).unwrap();
+        assert_eq!(vm["model"], "qwen4-35b");
+        assert_eq!(vm["override"]["kind"], "provider");
+        let (c, _) = http_req(addr, "POST", &format!("/api/model?{tok}"), csrf, r#"{"arg":"reset"}"#).await;
+        assert_eq!(c, 200);
+        assert!(!base.join("model_override.json").exists());
+        let (_, bm) = http_req(addr, "GET", &format!("/api/model?{tok}"), "", "").await;
+        let vm: Value = serde_json::from_str(&bm).unwrap();
+        assert_eq!(vm["model"], "m1");
+        assert!(vm["override"].is_null());
+        let (c, _) = http_req(addr, "POST", &format!("/api/model?{tok}"), csrf, r#"{"arg":""}"#).await;
+        assert_eq!(c, 400);
+
+        // ---- 审批白名单：查看 / 删除 / 规则文件保存 ----
+        let (_, ba) = http_req(addr, "GET", &format!("/api/approvals?{tok}"), "", "").await;
+        let va: Value = serde_json::from_str(&ba).unwrap();
+        assert_eq!(va["tools"][0]["tool"], "echo");
+        assert_eq!(va["rules"][0]["key"], "rm x");
+        assert!(va["rules_file"].as_str().unwrap().contains("注释行"));
+        let (c, _) = http_req(addr, "POST", &format!("/api/approvals/allow/rm?{tok}"), csrf, r#"{"tool":"echo"}"#).await;
+        assert_eq!(c, 200);
+        let (_, ba) = http_req(addr, "GET", &format!("/api/approvals?{tok}"), "", "").await;
+        let va: Value = serde_json::from_str(&ba).unwrap();
+        assert!(va["tools"].as_array().unwrap().is_empty());
+        let (c, _) = http_req(addr, "POST", &format!("/api/approvals/rule/rm?{tok}"), csrf, r#"{"key":"rm x"}"#).await;
+        assert_eq!(c, 200);
+        let (c, _) = http_req(addr, "POST", &format!("/api/approvals/rules?{tok}"), csrf, r#"{"content":"allow ls\n"}"#).await;
+        assert_eq!(c, 200);
+        assert_eq!(std::fs::read_to_string(base.join("execpolicy.rules")).unwrap(), "allow ls\n");
+        assert!(base.join("execpolicy.rules.bak").exists(), "保存前应备份旧 rules");
+
+        // ---- 扩展：技能/插件启停 ----
+        let (_, be) = http_req(addr, "GET", &format!("/api/extensions?{tok}"), "", "").await;
+        let ve: Value = serde_json::from_str(&be).unwrap();
+        let sk = |name: &str| ve["skills"].as_array().unwrap().iter().find(|x| x["name"] == name).cloned();
+        assert_eq!(sk("demo").unwrap()["enabled"], true);
+        assert_eq!(sk("off").unwrap()["enabled"], false);
+        assert_eq!(ve["plugins"][0]["name"], "p1");
+        assert_eq!(ve["plugins"][0]["enabled"], false);
+        let (c, b) = http_req(addr, "POST", &format!("/api/skills/toggle?{tok}"), csrf, r#"{"name":"demo","enabled":false}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        assert!(sdir.join("demo.md.disabled").exists());
+        let (c, b) = http_req(addr, "POST", &format!("/api/skills/toggle?{tok}"), csrf, r#"{"name":"demo","enabled":true}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        assert!(sdir.join("demo.md").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/skills/toggle?{tok}"), csrf, r#"{"name":"nope","enabled":false}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", &format!("/api/skills/toggle?{tok}"), csrf, r#"{"name":"../x","enabled":false}"#).await;
+        assert_eq!(c, 400);
+        let (c, b) = http_req(addr, "POST", &format!("/api/plugins/toggle?{tok}"), csrf, r#"{"name":"p1","enabled":true}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        assert!(!pdir.join("disabled").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/plugins/toggle?{tok}"), csrf, r#"{"name":"p1","enabled":false}"#).await;
+        assert_eq!(c, 200);
+        assert!(pdir.join("disabled").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/plugins/toggle?{tok}"), csrf, r#"{"name":"nope","enabled":true}"#).await;
+        assert_eq!(c, 404);
+
+        // ---- 服务重启：未知 unit 404（不会真去重启）----
+        let (c, _) = http_req(addr, "POST", &format!("/api/service/restart?{tok}"), csrf, r#"{"unit":"evil.service"}"#).await;
+        assert_eq!(c, 404);
+
+        // ---- doctor ----
+        let (c, bd) = http_req(addr, "GET", &format!("/api/doctor?{tok}"), "", "").await;
+        assert_eq!(c, 200, "body={bd}");
+        let vd: Value = serde_json::from_str(&bd).unwrap();
+        assert!(vd.get("output").is_some());
+
+        // ---- 写操作都应有审计记录 ----
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("cron_add"), "audit 缺 cron_add: {audit}");
+        assert!(audit.contains("session_delete"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

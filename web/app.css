@@ -274,3 +274,20 @@ pre {
   .bar-val { width: 104px; }
   .brand-text .sub { display: none; }
 }
+
+/* ---------- 表单 / 设置面板 ---------- */
+.form-grid { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.form-grid label { color: var(--dim); font-size: 13px; display: inline-flex; align-items: center; gap: 6px; flex: 1; min-width: 190px; }
+input {
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 9px; font-size: 13px; font-family: inherit; flex: 1; min-width: 0;
+}
+input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+#mdl-arg { max-width: 260px; flex: none; }
+td.ops { white-space: nowrap; }
+td.ops button.mini { margin-left: 4px; }
+#cron-run-out { margin-top: 10px; }
+#set-body .row { margin-top: 8px; }
+#set-body .mem-item { margin: 6px 0 10px; }
+#set-body table { margin-top: 4px; }
+#set-body .table-scroll { margin-bottom: 8px; }

@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### Added
+- **dashboard 本机控制能力强化（设置页 + 定时任务页）**——列表里的 6 项本机控制全部落地（均走 `--allow-write` + CSRF + `<data_dir>/audit.jsonl` 审计）：
+  1. **定时任务 CRUD + 立即执行**：`POST /api/cron/add`、`/api/cron/<id>/edit|delete`、`/api/cron/<id>/run`（后台跑 `lyzbot [--profile P] cron run <id>` 子进程，结果落 `<dir>/cron/.run-<id>.json`，`GET /api/cron/run-result?id=` 轮询，ANSI 颜色剥离）；`/api/cron?full=1` 返回完整 prompt 供编辑；输入校验与 `lyzbot cron add` 一致（5 字段、目标前缀、prompt/script 至少一个、script 相对名）
+  2. **会话清理**：`POST /api/sessions/delete` 删一个会话在 messages/summaries/session_ctx/session_flags/goals/tool_calls/subagents 的全部行（usage 统计保留）；会话列表和会话详情页加删除按钮（确认后执行）
+  3. **模型切换**：`GET /api/model`（生效模型 + 覆盖状态 + providers）；`POST /api/model` 复用 `model_command_in`（等同 `/model <供应商|模型名|reset>`，写 model_override.json/.txt，新对话立即生效，无需重启）
+  4. **审批白名单管理**：`GET /api/approvals`（approve_allow 工具 / approve_rule_allow 规则 / execpolicy.rules 文本）；`POST /api/approvals/allow/rm|rule/rm`；`POST /api/approvals/rules` 保存规则文件（改前自动备份 `execpolicy.rules.bak`；改文件即时生效）
+  5. **服务重启 + 自检**：`POST /api/service/restart`（仅允许 `service::installed_agents()` 里的 unit；Linux `systemctl --user restart`，macOS `launchctl kickstart -k gui/<uid>/<label>`）；`GET /api/doctor` 跑 `lyzbot doctor` 返回文本
+  6. **技能/插件启停**：`GET /api/extensions`（启用 + 已停用技能、插件）；`POST /api/skills/toggle` 把 `<name>.md` 重命名为 `.md.disabled`（模型索引自动不再收录）或反向恢复；`POST /api/plugins/toggle` 写/删 `plugins/<name>/disabled` 标记
+  - 前端：新「设置」标签（模型/审批/扩展/服务/doctor 全图形化，远程节点查看时提示不可用）；定时任务页加新增/编辑表单、立即执行（结果面板轮询）、删除；会话页加删除按钮
+  - 测试：`local_control_cron_model_approvals_extensions` 端到端覆盖上述全部端点（含审计记录断言、`cfg(test)` 下 /run 改用 sh stub 防递归跑测试二进制）；`strip_ansi_removes_color_codes`
+
 ### Changed
 - **dashboard 节点下拉框「本机」也显示别名/主机名**：`/api/nodes` 的 local 项新增 `host`（取 `link::local_hostname()`）与 `alias`（`--link-name`，仅组网客户端有）；下拉选项由 `本机` 改为 `本机 · <alias> · <host>`（缺项自动省略，与远程节点 `name · host` 风格一致）；断言 local 带非空 host 和 alias
 

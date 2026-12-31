@@ -45,6 +45,7 @@
   <button data-tab="memory">记忆</button>
   <button data-tab="subagents">子代理</button>
   <button data-tab="logs">日志</button>
+  <button data-tab="settings">设置</button>
 </nav>
 
 <main>
@@ -70,6 +71,8 @@
 
   <section id="tab-cron" class="tab">
     <div id="cron-list" class="table-scroll"></div>
+    <div id="cron-form"></div>
+    <pre id="cron-run-out" class="hidden"></pre>
   </section>
 
   <section id="tab-memory" class="tab">
@@ -78,6 +81,10 @@
 
   <section id="tab-subagents" class="tab">
     <div id="sub-list" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <div id="set-body"></div>
   </section>
 
   <section id="tab-logs" class="tab">

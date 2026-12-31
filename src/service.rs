@@ -622,6 +622,35 @@ pub fn logs(name: &str, lines: usize) -> Result<()> {
 
 /// doctor 用：列出已安装的 com.lyzbot.* LaunchAgent 及状态
 /// Linux 版：列出 ~/.config/systemd/user/lyzbot-*.service；元素 (unit 名, unit 路径, 是否在跑, 状态)
+/// 重启一个已安装的 unit/agent（dashboard 的「重启服务」用；调用方负责确认 unit 来自 installed_agents）
+pub fn restart_unit(unit: &str) -> Result<String> {
+    if is_linux() {
+        let out = run("systemctl", &["--user", "restart", unit])?;
+        if out.status.success() {
+            Ok(format!("已重启 {unit}"))
+        } else {
+            Err(anyhow::anyhow!(
+                "systemctl --user restart {unit} 失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    } else if is_macos() {
+        let u = uid()?;
+        let target = format!("gui/{u}/{unit}");
+        let out = run("launchctl", &["kickstart", "-k", &target])?;
+        if out.status.success() {
+            Ok(format!("已重启 {unit}"))
+        } else {
+            Err(anyhow::anyhow!(
+                "launchctl kickstart -k {target} 失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    } else {
+        Err(anyhow::anyhow!("当前系统不支持（仅 systemd user / launchd）"))
+    }
+}
+
 pub fn installed_agents() -> Vec<(String, PathBuf, bool, String)> {
     let mut v = Vec::new();
     if is_linux() {

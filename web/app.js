@@ -202,21 +202,50 @@
   let curSession = null;
 
   async function loadSessions() {
+    await ensureStatus().catch(() => {});
     const d = await api("/api/sessions");
     const rows = (d.sessions || [])
       .map(
         (s) =>
           `<tr class="clickable" data-session="${esc(s.session)}"><td class="mono">${esc(s.session)}</td><td>${esc(
             s.messages
-          )}</td><td>${fmtTime(s.last_ts)}</td><td class="dim">${esc(s.preview)}</td></tr>`
+          )}</td><td>${fmtTime(s.last_ts)}</td><td class="dim">${esc(s.preview)}</td>` +
+          (WRITE
+            ? `<td><button class="mini sess-del" data-session="${esc(s.session)}">删除</button></td>`
+            : "") +
+          `</tr>`
       )
       .join("");
-    $("sess-list").innerHTML = `<table><tr><th>会话</th><th>条数</th><th>最后活动</th><th>最后消息</th></tr>${
-      rows || '<tr><td colspan="4" class="empty">（暂无会话）</td></tr>'
-    }</table>`;
+    $("sess-list").innerHTML = `<table><tr><th>会话</th><th>条数</th><th>最后活动</th><th>最后消息</th>${
+      WRITE ? "<th>操作</th>" : ""
+    }</tr>${rows || `<tr><td colspan="${WRITE ? 5 : 4}" class="empty">（暂无会话）</td></tr>`}</table>`;
     document.querySelectorAll("#sess-list tr.clickable").forEach((tr) => {
-      tr.addEventListener("click", () => openSession(tr.dataset.session));
+      tr.addEventListener("click", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest(".sess-del")) return;
+        openSession(tr.dataset.session);
+      });
     });
+    document.querySelectorAll("#sess-list .sess-del").forEach((b) =>
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        deleteSession(b.dataset.session);
+      })
+    );
+  }
+
+  async function deleteSession(key) {
+    if (!confirm(`删除会话「${key}」的全部消息？（不可恢复）`)) return;
+    try {
+      const r = await post("/api/sessions/delete", { session: key });
+      toast(`已删除会话「${key}」（${r.deleted ?? 0} 行）`);
+      curSession = null;
+      $("sess-view").classList.add("hidden");
+      $("sess-list").classList.remove("hidden");
+      loadSessions().catch(() => {});
+      loadStatus().catch(() => {});
+    } catch (e) {
+      toast(String(e));
+    }
   }
 
   async function openSession(key) {
@@ -233,9 +262,13 @@
     const sum = d.summary ? `<h2>会话摘要</h2><div class="mem-item">${esc(d.summary)}</div>` : "";
     $("sess-view").innerHTML =
       `<div class="head"><span class="key">${esc(key)}</span><span class="dim">${(d.messages || []).length} 条（最近 200）</span>` +
+      (WRITE ? `<button id="sess-del-one">🗑 删除会话</button>` : "") +
       `<button id="sess-back">← 返回列表</button></div>${sum}${msgs || '<div class="empty">（暂无消息）</div>'}`;
     $("sess-list").classList.add("hidden");
     $("sess-view").classList.remove("hidden");
+    if (WRITE && $("sess-del-one")) {
+      $("sess-del-one").addEventListener("click", () => deleteSession(key));
+    }
     $("sess-back").addEventListener("click", () => {
       curSession = null;
       $("sess-view").classList.add("hidden");
@@ -281,19 +314,26 @@
   }
 
   // ---------------- 定时任务 ----------------
+  let cronEditId = null;
+  let cronRows = [];
+
   async function loadCron() {
     await ensureStatus().catch(() => {});
-    const d = await api("/api/cron");
-    const rows = (d.cron || [])
+    const d = await api("/api/cron?full=1");
+    cronRows = d.cron || [];
+    const rows = cronRows
       .map(
         (c) =>
           `<tr><td>${esc(c.id)}</td><td class="mono">${esc(c.cron)}</td><td>${c.enabled ? "✅ 启用" : "⛔ 停用"}</td><td class="mono">${esc(
             c.target
           )}</td><td>${fmtTime(c.last_run)}</td><td>${esc(c.script)}</td><td class="dim">${esc(c.prompt)}</td>` +
           (WRITE
-            ? `<td><button class="mini cron-toggle" data-id="${esc(c.id)}" data-en="${c.enabled ? "1" : "0"}">${
+            ? `<td class="ops"><button class="mini cron-run" data-id="${esc(c.id)}" title="立即执行一次（不等到点）">▶ 立即执行</button>` +
+              `<button class="mini cron-edit" data-id="${esc(c.id)}">编辑</button>` +
+              `<button class="mini cron-toggle" data-id="${esc(c.id)}" data-en="${c.enabled ? "1" : "0"}">${
                 c.enabled ? "停用" : "启用"
-              }</button></td>`
+              }</button>` +
+              `<button class="mini cron-del" data-id="${esc(c.id)}">删除</button></td>`
             : "") +
           `</tr>`
       )
@@ -301,6 +341,7 @@
     $("cron-list").innerHTML = `<table><tr><th>编号</th><th>计划（cron）</th><th>状态</th><th>目标</th><th>上次触发</th><th>脚本</th><th>提示词</th>${
       WRITE ? "<th>操作</th>" : ""
     }</tr>${rows || `<tr><td colspan="${WRITE ? 8 : 7}" class="empty">（暂无定时任务）</td></tr>`}</table>`;
+    renderCronForm();
     document.querySelectorAll(".cron-toggle").forEach((b) =>
       b.addEventListener("click", async () => {
         const en = b.dataset.en !== "1";
@@ -313,6 +354,334 @@
         }
       })
     );
+    document.querySelectorAll(".cron-run").forEach((b) =>
+      b.addEventListener("click", () => cronRunNow(b.dataset.id))
+    );
+    document.querySelectorAll(".cron-edit").forEach((b) =>
+      b.addEventListener("click", () => {
+        const c = cronRows.find((x) => String(x.id) === String(b.dataset.id));
+        if (!c) return;
+        cronEditId = c.id;
+        renderCronForm(c);
+        $("cf-cron").scrollIntoView({ block: "center" });
+      })
+    );
+    document.querySelectorAll(".cron-del").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (!confirm(`删除定时任务 #${b.dataset.id}？（不可恢复）`)) return;
+        try {
+          await post(`/api/cron/${b.dataset.id}/delete`, {});
+          toast(`已删除定时任务 #${b.dataset.id}`);
+          if (String(cronEditId) === String(b.dataset.id)) cronEditId = null;
+          loadCron();
+        } catch (e) {
+          toast(String(e));
+        }
+      })
+    );
+  }
+
+  function renderCronForm(c) {
+    const box = $("cron-form");
+    if (!WRITE) {
+      box.innerHTML = "";
+      return;
+    }
+    const editing = cronEditId != null;
+    box.innerHTML =
+      `<h2>${editing ? `编辑定时任务 #${esc(cronEditId)}` : "新增定时任务"}</h2>` +
+      `<div class="form-grid">` +
+      `<label>计划（cron）<input id="cf-cron" placeholder="30 9 * * *" autocomplete="off"></label>` +
+      `<label>目标<input id="cf-target" placeholder="local 或 qq:c2c:<openid>" autocomplete="off"></label>` +
+      `<label>脚本（可选）<input id="cf-script" placeholder="scripts/ 下相对文件名" autocomplete="off"></label>` +
+      `</div>` +
+      `<textarea id="cf-prompt" class="edit-area" placeholder="触发时发给模型的提示词（prompt 与脚本至少给一个）"></textarea>` +
+      `<div class="row">` +
+      `<button id="cf-save">${editing ? "保存修改" : "添加"}</button>` +
+      (editing ? `<button id="cf-cancel">取消编辑</button>` : "") +
+      `</div>`;
+    if (c) {
+      $("cf-cron").value = c.cron || "";
+      $("cf-target").value = c.target || "";
+      $("cf-script").value = c.script || "";
+      $("cf-prompt").value = c.prompt || "";
+    }
+    $("cf-save").addEventListener("click", async () => {
+      const body = {
+        cron: $("cf-cron").value.trim(),
+        target: $("cf-target").value.trim(),
+        script: $("cf-script").value.trim(),
+        prompt: $("cf-prompt").value,
+      };
+      try {
+        if (editing) {
+          await post(`/api/cron/${cronEditId}/edit`, body);
+          toast(`定时任务 #${cronEditId} 已保存`);
+          cronEditId = null;
+        } else {
+          const r = await post("/api/cron/add", body);
+          toast(`已添加定时任务 #${r.id}`);
+        }
+        loadCron();
+      } catch (e) {
+        toast(String(e));
+      }
+    });
+    if (editing && $("cf-cancel")) {
+      $("cf-cancel").addEventListener("click", () => {
+        cronEditId = null;
+        loadCron();
+      });
+    }
+  }
+
+  async function cronRunNow(id) {
+    const out = $("cron-run-out");
+    try {
+      await post(`/api/cron/${id}/run`, {});
+      out.classList.remove("hidden");
+      out.textContent = `#${id} 执行中…（结果会显示在这里，期间可切换其它标签）`;
+      toast(`定时任务 #${id} 已开始手动执行`);
+      for (let i = 0; i < 300; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const r = await api(`/api/cron/run-result?id=${encodeURIComponent(id)}`);
+        if (r.never) {
+          out.textContent = `#${id} 无执行记录`;
+          return;
+        }
+        if (r.running) continue;
+        out.textContent = `#${id} 执行${r.ok ? "完成" : "失败"}（${fmtTime(r.finished)}）\n\n${r.output || "（无输出）"}`;
+        toast(`定时任务 #${id} 执行${r.ok ? "完成" : "失败"}`);
+        return;
+      }
+      out.textContent = `#${id} 仍在运行…稍后重试查看`;
+    } catch (e) {
+      toast(String(e));
+      out.textContent = `#${id} 执行失败：${e}`;
+      out.classList.remove("hidden");
+    }
+  }
+
+  // ---------------- 设置（模型 / 审批白名单 / 扩展 / 运维） ----------------
+  async function loadSettings() {
+    await ensureStatus().catch(() => {});
+    const root = $("set-body");
+    if (CUR_NODE) {
+      root.innerHTML = '<div class="empty">正在查看远程节点：设置面板仅本机可用（远端只读）。</div>';
+      return;
+    }
+    const [m, ap, ex, st] = await Promise.all([
+      api("/api/model"),
+      api("/api/approvals"),
+      api("/api/extensions"),
+      api("/api/status"),
+    ]);
+    const wbtn = (cls, attrs, label) =>
+      WRITE ? `<button class="mini ${cls}" ${attrs}>${label}</button>` : "";
+    // --- 模型 ---
+    const provRows = (m.providers || [])
+      .map(
+        (p) =>
+          `<tr><td class="mono">${esc(p.name)}</td><td class="mono">${esc(p.model)}</td><td class="mono dim">${esc(
+            p.api_base
+          )}</td><td>${wbtn("mdl-set", `data-arg="${esc(p.name)}"`, "切换")}</td></tr>`
+      )
+      .join("");
+    const ov = m.override
+      ? m.override.kind === "provider"
+        ? `provider 覆盖：${esc(m.override.model)} @ ${esc(m.override.api_base)}`
+        : `模型名覆盖：${esc(m.override.model)}`
+      : "无覆盖（使用 config.toml 默认）";
+    const modelHtml =
+      `<h2>模型切换</h2>` +
+      `<div class="cards">` +
+      `<div class="card wide"><div class="k">当前生效</div><div class="v small">${esc(m.model)} @ ${esc(
+        m.api_base
+      )}</div></div>` +
+      `<div class="card wide"><div class="k">配置默认</div><div class="v small">${esc(m.config_model)} @ ${esc(
+        m.config_api_base
+      )}</div></div>` +
+      `</div>` +
+      `<div class="mem-item">${ov}（切换后新对话立即生效）</div>` +
+      (provRows
+        ? `<div class="table-scroll"><table><tr><th>供应商</th><th>模型</th><th>接口</th><th></th></tr>${provRows}</table></div>`
+        : '<div class="empty">config.toml 里没配 [[model.providers]]</div>') +
+      `<div class="row">` +
+      `<input id="mdl-arg" placeholder="手动输入模型名或供应商名" autocomplete="off">` +
+      wbtn("mdl-set", `data-arg="" id="mdl-set-btn"`, "切换") +
+      wbtn("mdl-reset", "", "恢复默认（reset）") +
+      (!WRITE ? '<span class="dim">只读模式：加 --allow-write 才能切换</span>' : "") +
+      `</div>`;
+    // --- 审批白名单 ---
+    const toolRows = (ap.tools || [])
+      .map(
+        (t) =>
+          `<tr><td class="mono">${esc(t.tool)}</td><td class="dim">${fmtTime(t.ts)}</td><td>${wbtn(
+            "ap-allow-rm",
+            `data-tool="${esc(t.tool)}"`,
+            "移除"
+          )}</td></tr>`
+      )
+      .join("");
+    const ruleRows = (ap.rules || [])
+      .map(
+        (r) =>
+          `<tr><td class="mono">${esc(r.key)}</td><td class="dim">${esc(r.reason)}</td><td class="dim">${fmtTime(
+            r.ts
+          )}</td><td>${wbtn("ap-rule-rm", `data-key="${esc(r.key)}"`, "移除")}</td></tr>`
+      )
+      .join("");
+    const apprHtml =
+      `<h2>审批白名单（工具，approve_allow）</h2>` +
+      `<div class="table-scroll"><table><tr><th>工具</th><th>加入时间</th><th></th></tr>${
+        toolRows || '<tr><td colspan="3" class="empty">（空）</td></tr>'
+      }</table></div>` +
+      `<h2>审批白名单（规则，approve_rule_allow）</h2>` +
+      `<div class="table-scroll"><table><tr><th>规则 key</th><th>原因</th><th>加入时间</th><th></th></tr>${
+        ruleRows || '<tr><td colspan="4" class="empty">（空）</td></tr>'
+      }</table></div>` +
+      `<h2>execpolicy.rules（命令审批策略，改文件即时生效）</h2>` +
+      `<textarea id="ap-rules" class="edit-area mono" rows="8"></textarea>` +
+      `<div class="row">${wbtn("ap-save", "", "保存 rules（自动备份 .bak）")}<span class="dim mono">${esc(
+        ap.rules_path || ""
+      )}</span></div>`;
+    // --- 扩展 ---
+    const skRows = (ex.skills || [])
+      .map(
+        (x) =>
+          `<tr><td class="mono${x.enabled ? "" : " dim"}">${esc(x.category ? x.category + "/" : "")}${esc(
+            x.name
+          )}</td><td>${x.enabled ? "✅ 启用" : "⛔ 停用"}</td><td class="dim">${esc(x.description)}</td><td>${wbtn(
+            "ext-toggle",
+            `data-kind="skill" data-name="${esc(x.name)}" data-en="${x.enabled ? "0" : "1"}"`,
+            x.enabled ? "停用" : "启用"
+          )}</td></tr>`
+      )
+      .join("");
+    const pgRows = (ex.plugins || [])
+      .map(
+        (x) =>
+          `<tr><td class="mono${x.enabled ? "" : " dim"}">${esc(x.name)}</td><td>${
+            x.enabled ? "✅ 启用" : "⛔ 停用"
+          }</td><td>${wbtn(
+            "ext-toggle",
+            `data-kind="plugin" data-name="${esc(x.name)}" data-en="${x.enabled ? "0" : "1"}"`,
+            x.enabled ? "停用" : "启用"
+          )}</td></tr>`
+      )
+      .join("");
+    const extHtml =
+      `<h2>技能（停用 = 重命名 .md → .md.disabled，模型索引不再收录）</h2>` +
+      `<div class="table-scroll"><table><tr><th>技能</th><th>状态</th><th>描述</th><th></th></tr>${
+        skRows || '<tr><td colspan="4" class="empty">（暂无技能）</td></tr>'
+      }</table></div>` +
+      `<h2>插件（停用 = 写 disabled 标记文件）</h2>` +
+      `<div class="table-scroll"><table><tr><th>插件</th><th>状态</th><th></th></tr>${
+        pgRows || '<tr><td colspan="3" class="empty">（暂无插件）</td></tr>'
+      }</table></div>`;
+    // --- 运维 ---
+    const svcRows = (st.services || [])
+      .map(
+        (sv) =>
+          `<tr><td class="mono">${esc(sv.unit)}</td><td>${sv.running ? "✅ 运行中" : "⚠️ 未运行"}</td><td class="dim">${esc(
+            sv.state || ""
+          )}</td><td>${wbtn("svc-restart", `data-unit="${esc(sv.unit)}"`, "重启")}</td></tr>`
+      )
+      .join("");
+    const opsHtml =
+      `<h2>服务</h2>` +
+      `<div class="table-scroll"><table><tr><th>unit</th><th>状态</th><th>systemd</th><th></th></tr>${
+        svcRows || '<tr><td colspan="4" class="empty">（未安装任何 lyzbot user unit）</td></tr>'
+      }</table></div>` +
+      `<h2>自检（lyzbot doctor）</h2>` +
+      `<div class="row"><button id="doc-run">运行 doctor</button></div>` +
+      `<pre id="doc-out" class="hidden"></pre>`;
+
+    root.innerHTML = modelHtml + apprHtml + extHtml + opsHtml;
+    $("ap-rules").value = ap.rules_file || "";
+    // 事件
+    const guard = async (fn) => {
+      try {
+        await fn();
+        loadSettings().catch(() => {});
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+    document.querySelectorAll(".mdl-set").forEach((b) =>
+      b.addEventListener("click", () => {
+        const arg = b.id === "mdl-set-btn" ? $("mdl-arg").value.trim() : b.dataset.arg;
+        if (!arg) return toast("输入模型名或供应商名");
+        guard(async () => {
+          const r = await post("/api/model", { arg });
+          toast(r.message || "已切换");
+        });
+      })
+    );
+    const mr = document.querySelector(".mdl-reset");
+    if (mr)
+      mr.addEventListener("click", () =>
+        guard(async () => {
+          const r = await post("/api/model", { arg: "reset" });
+          toast(r.message || "已恢复默认");
+        })
+      );
+    document.querySelectorAll(".ap-allow-rm").forEach((b) =>
+      b.addEventListener("click", () =>
+        guard(async () => {
+          await post("/api/approvals/allow/rm", { tool: b.dataset.tool });
+          toast(`已移除工具白名单：${b.dataset.tool}`);
+        })
+      )
+    );
+    document.querySelectorAll(".ap-rule-rm").forEach((b) =>
+      b.addEventListener("click", () =>
+        guard(async () => {
+          await post("/api/approvals/rule/rm", { key: b.dataset.key });
+          toast(`已移除规则白名单：${b.dataset.key}`);
+        })
+      )
+    );
+    const as = document.querySelector(".ap-save");
+    if (as)
+      as.addEventListener("click", () =>
+        guard(async () => {
+          await post("/api/approvals/rules", { content: $("ap-rules").value });
+          toast("execpolicy.rules 已保存（即时生效）");
+        })
+      );
+    document.querySelectorAll(".ext-toggle").forEach((b) =>
+      b.addEventListener("click", () => {
+        const en = b.dataset.en === "1";
+        guard(async () => {
+          const kind = b.dataset.kind === "plugin" ? "plugins" : "skills";
+          await post(`/api/${kind}/toggle`, { name: b.dataset.name, enabled: en });
+          toast(`${b.dataset.kind === "plugin" ? "插件" : "技能"}「${b.dataset.name}」已${en ? "启用" : "停用"}`);
+        });
+      })
+    );
+    document.querySelectorAll(".svc-restart").forEach((b) =>
+      b.addEventListener("click", () => {
+        if (!confirm(`重启服务 ${b.dataset.unit}？（该服务的会话会短暂中断）`)) return;
+        guard(async () => {
+          const r = await post("/api/service/restart", { unit: b.dataset.unit });
+          toast(r.message || "已重启");
+        });
+      })
+    );
+    const dr = $("doc-run");
+    if (dr)
+      dr.addEventListener("click", async () => {
+        const out = $("doc-out");
+        out.classList.remove("hidden");
+        out.textContent = "运行中…";
+        try {
+          const r = await api("/api/doctor");
+          out.textContent = r.output || "（无输出）";
+        } catch (e) {
+          out.textContent = "失败：" + e;
+        }
+      });
   }
 
   // ---------------- 记忆 ----------------
@@ -552,6 +921,7 @@
     memory: loadMemory,
     subagents: loadSubagents,
     logs: loadLogs,
+    settings: loadSettings,
   };
   let curTab = "overview";
   let loadedTabs = {};
