@@ -105,6 +105,36 @@ pub struct NodesConfig {
     pub nodes: Vec<Node>,
 }
 
+/// 生成一个新 dashboard token（32 位 hex）
+fn gen_dashboard_token() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 写 token 文件（0600）
+fn save_token_file(p: &Path, t: &str) -> Result<(), String> {
+    if let Some(par) = p.parent() {
+        let _ = std::fs::create_dir_all(par);
+    }
+    std::fs::write(p, t).map_err(|e| format!("写 {} 失败: {e}", p.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 轮换 dashboard token：生成新 32 位 hex 覆盖写 <data_dir>/dashboard_token（0600）。
+/// 旧 token / 旧 cookie 在 dashboard 重启后全部失效（token 在启动时读入内存）。
+pub fn rotate_token(data_dir: &Path) -> Result<String, String> {
+    let t = gen_dashboard_token();
+    save_token_file(&data_dir.join("dashboard_token"), &t)?;
+    Ok(t)
+}
+
 /// 读/建 dashboard token：<data_dir>/dashboard_token（0600），32 位 hex
 fn load_or_create_token(data_dir: &Path) -> Result<String> {
     let p = data_dir.join("dashboard_token");
@@ -114,20 +144,37 @@ fn load_or_create_token(data_dir: &Path) -> Result<String> {
             return Ok(t);
         }
     }
-    use rand::RngCore;
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    if let Some(par) = p.parent() {
-        let _ = std::fs::create_dir_all(par);
-    }
-    std::fs::write(&p, &t)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-    }
+    let t = gen_dashboard_token();
+    save_token_file(&p, &t).map_err(std::io::Error::other)?;
     Ok(t)
+}
+
+/// 登录 cookie 的最大寿命（秒）：`[dashboard] cookie_max_age_days`，默认 30 天，夹在 1 天~3650 天
+fn cookie_max_age_secs() -> u64 {
+    let days = crate::config::Config::load()
+        .ok()
+        .and_then(|c| c.dashboard)
+        .and_then(|d| d.cookie_max_age_days)
+        .unwrap_or(30)
+        .clamp(1, 3650);
+    days * 86400
+}
+
+/// 反代 https 时（X-Forwarded-Proto: https）给 cookie 加 Secure
+fn xfp_is_https(xfp: &str) -> bool {
+    xfp.split(',')
+        .next()
+        .map(|p| p.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+/// 登录 cookie 头值
+fn dash_cookie_header(token: &str, secure: bool) -> String {
+    format!(
+        "lyzbot_dash={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        cookie_max_age_secs(),
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 /// `lyzbot dashboard` / `lyzbot serve` 入口
@@ -540,10 +587,53 @@ fn chat_mfa_required(dir: &Path) -> bool {
     cfg_on || crate::totp::secret_path(dir).exists()
 }
 
+/// dashboard 写操作是否要求虚拟 MFA：配置 `[link] write_require_mfa = true`，
+/// 或 <data_dir>/dashboard_write_mfa 存在（文件标记，存在即开；删文件即关）
+fn write_mfa_required(dir: &Path) -> bool {
+    let cfg_on = crate::config::Config::load()
+        .ok()
+        .and_then(|c| c.link)
+        .map(|l| l.write_require_mfa)
+        .unwrap_or(false);
+    cfg_on || dir.join("dashboard_write_mfa").exists()
+}
+
+/// 写操作 MFA 校验（请求头 `X-TOTP: <6 位验证码>`）：None = 放行；Some(Resp) = 拒绝。
+/// /api/node/chat/open 自己校验（body totp），这里跳过。失败记审计（带 IP）。
+fn write_mfa_gate(path: &str, q: &[(String, String)], ctx: &Ctx, code_hdr: &str, ip: &str) -> Option<Resp> {
+    if path == "/api/node/chat/open" {
+        return None;
+    }
+    let prof = prof_param(ctx, q);
+    let dir = prof_dir(ctx, &prof)?;
+    if !write_mfa_required(&dir) {
+        return None;
+    }
+    let now = unix_now();
+    if let Some(wait) = crate::totp::mfa_blocked(now) {
+        dash_audit(&dir, "mfa_fail", json!({"endpoint": path, "reason": "blocked", "ip": ip}));
+        return Some(Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试")));
+    }
+    let Some(secret) = crate::totp::load_secret(&dir) else {
+        return Some(Resp::err(403, "开启了写操作虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成"));
+    };
+    let code = code_hdr.trim();
+    if code.is_empty() {
+        return Some(Resp::err(403, "写操作需要虚拟 MFA 验证码：请求头加 X-TOTP: <6 位验证码>"));
+    }
+    if crate::totp::verify_step(&dir, &secret, code, now).is_none() {
+        crate::totp::mfa_fail(now);
+        dash_audit(&dir, "mfa_fail", json!({"endpoint": path, "reason": "bad_code", "ip": ip}));
+        return Some(Resp::err(403, "MFA 验证码错误或已用过（同一个 30s 验证码只能用一次）"));
+    }
+    crate::totp::mfa_ok();
+    None
+}
+
 /// POST /api/node/chat/open {node, totp?} → {cid}；随后 GET /api/node/chat/stream?cid= 收事件
 /// 开启了虚拟 MFA（见 chat_mfa_required）时，新会话必须带 body `"totp": "<6 位验证码>"`；
 /// 同一 30s 验证码只能用一次（防重放）；连续错 5 次封 60s 起（防枚举）
-fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path) -> Resp {
+fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path, ip: &str) -> Resp {
     let name = bv.get("node").and_then(|x| x.as_str()).unwrap_or("").trim();
     if name.is_empty() {
         return Resp::err(400, "body 需要 {\"node\": \"<节点名或 id>\"}");
@@ -551,6 +641,7 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path) -> Resp {
     if chat_mfa_required(dir) {
         let now = unix_now();
         if let Some(wait) = crate::totp::mfa_blocked(now) {
+            dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/node/chat/open", "reason": "blocked", "ip": ip}));
             return Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试"));
         }
         let Some(secret) = crate::totp::load_secret(dir) else {
@@ -562,6 +653,7 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path) -> Resp {
         }
         if crate::totp::verify_step(dir, &secret, code, now).is_none() {
             crate::totp::mfa_fail(now);
+            dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/node/chat/open", "reason": "bad_code", "ip": ip}));
             return Resp::err(403, "MFA 验证码错误或已用过（同一个 30s 验证码只能用一次）");
         }
         crate::totp::mfa_ok();
@@ -573,7 +665,42 @@ fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path) -> Resp {
     let cid = crate::remote_chat::new_cid();
     crate::remote_chat::hub_open(&cid, &conn.id);
     conn.send_value(&json!({"t": "chat", "op": "open", "cid": cid}));
+    dash_audit(dir, "chat_open", json!({"node": conn.name, "cid": cid, "ip": ip}));
     Resp::json(&json!({"ok": true, "cid": cid, "node": conn.name, "node_id": conn.id}))
+}
+
+/// 单条消息上限（字节）与发送限速：每 cid 10s 内最多 10 条（防灌爆/刷屏）
+const CHAT_SEND_MAX_BYTES: usize = 32 * 1024;
+const CHAT_SEND_WINDOW_SECS: u64 = 10;
+const CHAT_SEND_MAX_PER_WINDOW: u32 = 10;
+
+fn chat_send_rates() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, u64)>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u32, u64)>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 发送限速：Ok=放行；Err(还等几秒)
+fn chat_send_gate(cid: &str, now: u64) -> Result<(), u64> {
+    let mut m = chat_send_rates().lock().unwrap();
+    if m.len() > 512 {
+        m.retain(|_, (_, t0)| now.saturating_sub(*t0) <= CHAT_SEND_WINDOW_SECS);
+        if m.len() > 1024 {
+            m.clear();
+        }
+    }
+    let e = m.entry(cid.to_string()).or_insert((0, now));
+    if now.saturating_sub(e.1) >= CHAT_SEND_WINDOW_SECS {
+        *e = (0, now);
+    }
+    e.0 = e.0.saturating_add(1);
+    if e.0 > CHAT_SEND_MAX_PER_WINDOW {
+        let wait = CHAT_SEND_WINDOW_SECS.saturating_sub(now.saturating_sub(e.1)).max(1);
+        Err(wait)
+    } else {
+        Ok(())
+    }
 }
 
 /// POST /api/node/chat/send {cid, text}
@@ -585,6 +712,13 @@ fn node_chat_send(bv: &Value, ctx: &Ctx) -> Resp {
     let text = bv.get("text").and_then(|x| x.as_str()).unwrap_or("");
     if text.trim().is_empty() {
         return Resp::err(400, "body 需要 {\"cid\": .., \"text\": \"<消息>\"}");
+    }
+    if text.len() > CHAT_SEND_MAX_BYTES {
+        return Resp::err(413, &format!("消息过长（上限 {} KB）", CHAT_SEND_MAX_BYTES / 1024));
+    }
+    if let Err(wait) = chat_send_gate(cid, unix_now()) {
+        return Resp::err(429, &format!("发送过快：10 秒内最多 {CHAT_SEND_MAX_PER_WINDOW} 条，请 {wait}s 后再试"))
+            .with_header("Retry-After", &wait.to_string());
     }
     let conn = match chat_conn_for_cid(ctx, cid) {
         Ok(c) => c,
@@ -1027,9 +1161,18 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
 
     // 登录失败限速（防暴力猜 token）：封禁中的 IP 一律 429（本机回环直连不限）
     let lim_ip = client_ip_for_limit(peer_ip, hget("x-forwarded-for"));
+    let ip_s = lim_ip.map(|i| i.to_string()).unwrap_or_else(|| "local".to_string());
+    // 审计用目录（登录失败/封禁/MFA 失败/写操作都记 <dir>/audit.jsonl，带 IP）
+    let audit_dir = {
+        let prof = prof_param(&ctx, &q);
+        prof_dir(&ctx, &prof)
+    };
     if let Some(ip) = &lim_ip {
         let now = unix_now();
         if let Err(wait) = login_blocked(ip, now) {
+            if let Some(d) = &audit_dir {
+                dash_audit(d, "login_blocked", json!({"ip": ip_s}));
+            }
             let r = Resp::text(429, "text/plain; charset=utf-8", format!("429 登录失败次数过多，请 {wait}s 后再试"))
                 .with_header("Retry-After", &wait.to_string());
             let _ = write_resp(&mut sock, &r, head_only).await;
@@ -1049,6 +1192,9 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         if let Some(ip) = &lim_ip {
             login_fail(ip, unix_now());
         }
+        if let Some(d) = &audit_dir {
+            dash_audit(d, "login_fail", json!({"ip": ip_s, "path": path}));
+        }
         let r = Resp::text(
             401,
             "text/plain; charset=utf-8",
@@ -1064,12 +1210,12 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     // 只对 UI 角色且本机（非 ?node= 远端）生效；serve 角色无 UI（应 404）、远端节点页（应 400）走原路由
     let remote_node_q = query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false);
     if via_query && own_ok && ctx.ui && !remote_node_q && (path == "/" || path == "/index.html") {
+        if let Some(d) = &audit_dir {
+            dash_audit(d, "login_ok", json!({"ip": ip_s, "via": "query_redirect"}));
+        }
         let r = Resp::text(302, "text/plain; charset=utf-8", "已登录，跳转到 /")
             .with_header("Location", "/")
-            .with_header(
-                "Set-Cookie",
-                &format!("lyzbot_dash={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", ctx.token),
-            );
+            .with_header("Set-Cookie", &dash_cookie_header(&ctx.token, xfp_is_https(hget("x-forwarded-proto"))));
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
@@ -1093,10 +1239,13 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
             Resp::err(403, "只读模式：启动时加 --allow-write 才能写操作")
         } else if hget("x-requested-with") != CSRF_HEADER_VALUE {
             Resp::err(403, "缺少 X-Requested-With: lyzbot-dashboard（CSRF 保护）")
+        } else if let Some(r) = write_mfa_gate(&path, &q, &ctx, hget("x-totp"), &ip_s) {
+            // 写操作虚拟 MFA（[link] write_require_mfa=true 或 <dir>/dashboard_write_mfa 存在）
+            r
         } else {
             let cl: usize = hget("content-length").parse().unwrap_or(0);
             match read_body(&mut sock, rest, cl).await {
-                Some(body) => post_route(&path, &body, &q, &ctx),
+                Some(body) => post_route(&path, &body, &q, &ctx, &ip_s),
                 None => Resp::err(413, "body 过大或读取失败"),
             }
         }
@@ -1135,7 +1284,7 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     if via_query {
         resp = resp.with_header(
             "Set-Cookie",
-            &format!("lyzbot_dash={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", ctx.token),
+            &dash_cookie_header(&ctx.token, xfp_is_https(hget("x-forwarded-proto"))),
         );
     }
     let _ = write_resp(&mut sock, &resp, head_only).await;
@@ -2220,7 +2369,7 @@ fn api_env(q: &[(String, String)]) -> Resp {
 
 // ---------------- POST 写操作（仅 --allow-write；调用方已验 token + CSRF 头） ----------------
 
-fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Resp {
+fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &str) -> Resp {
     if let Some(n) = query_get(q, "node") {
         if !n.is_empty() && n != "local" {
             return Resp::err(403, "只读联机：远端节点暂不支持写操作");
@@ -2233,7 +2382,7 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
     let bv: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match path {
         // ---- 远程对话（组网链路 chat 帧；hub 端）----
-        "/api/node/chat/open" => node_chat_open(&bv, ctx, &dir),
+        "/api/node/chat/open" => node_chat_open(&bv, ctx, &dir, ip),
         "/api/node/chat/send" => node_chat_send(&bv, ctx),
         "/api/node/chat/approve" => node_chat_approve(&bv, ctx),
         "/api/node/chat/close" => node_chat_close(&bv, ctx),
@@ -4363,9 +4512,14 @@ token_file = "tok.txt"
         assert_eq!(proxy_timeout_secs("/api/sessions"), 5);
     }
 
+    /// verify_step 的防重放 LAST_STEP 是进程级全局状态：用到 TOTP 成功校验的测试用这把锁串行
+    static TOTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 虚拟 MFA（TOTP）：开新远程对话要 6 位验证码；错码/缺码 403、重放拒、连错 5 次 429、成功后放行
     #[tokio::test]
     async fn node_chat_requires_totp_mfa() {
+        let _g = TOTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::totp::reset_replay_state();
         let base = mk_base("chat-mfa");
         let secret = crate::totp::init_secret(&base).unwrap();
         let ctx = mk_ctx(base.clone(), "tok-mfa-123456", true, false);
@@ -4408,6 +4562,98 @@ token_file = "tok.txt"
             http_req(addr, "POST", "/api/node/chat/open", csrf, &format!(r#"{{"node":"mfanode","totp":"{code}"}}"#)).await;
         assert_eq!(c, 429, "{b}");
         crate::totp::mfa_ok();
+        crate::totp::reset_replay_state();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 写操作虚拟 MFA（<dir>/dashboard_write_mfa 存在即开）：缺/错 X-TOTP → 403 不执行写；
+    /// 正确码放行；同码重放拒；失败记审计（带 IP）
+    #[tokio::test]
+    async fn write_ops_require_totp_mfa() {
+        let _g = TOTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::totp::reset_replay_state();
+        let base = mk_base("write-mfa");
+        let secret = crate::totp::init_secret(&base).unwrap();
+        std::fs::write(base.join("dashboard_write_mfa"), "on").unwrap();
+        let ctx = mk_ctx(base.clone(), "tok-wm-123456", true, false);
+        let addr = start_server(ctx).await;
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-wm-123456\r\nX-Forwarded-For: 198.51.100.66\r\n";
+        // 缺 X-TOTP → 403（提示加头），不执行写
+        let (c, b) = http_req(addr, "POST", "/api/pause", csrf, r#"{"reason":"t"}"#).await;
+        assert_eq!(c, 403, "{b}");
+        assert!(b.contains("X-TOTP"), "{b}");
+        assert!(!base.join("PAUSED").exists(), "MFA 未过不应写入");
+        // 错码 → 403
+        let (c, _) = http_req(addr, "POST", "/api/pause", &format!("{csrf}X-TOTP: 000000\r\n"), r#"{"reason":"t"}"#).await;
+        assert_eq!(c, 403);
+        crate::totp::mfa_ok();
+        // 正确码 → 200 且写入 PAUSED
+        let raw = crate::totp::base32_decode(&secret).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let code = crate::totp::hotp(&raw, now / crate::totp::TOTP_STEP_SECS, 6);
+        let (c, b) =
+            http_req(addr, "POST", "/api/pause", &format!("{csrf}X-TOTP: {code}\r\n"), r#"{"reason":"t"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(base.join("PAUSED").exists());
+        // 同一个码再用（另一写端点）→ 403（防重放）
+        let (c, b) = http_req(addr, "POST", "/api/resume", &format!("{csrf}X-TOTP: {code}\r\n"), "{}").await;
+        assert_eq!(c, 403, "{b}");
+        assert!(base.join("PAUSED").exists(), "重放不应生效");
+        // 审计：mfa_fail 带 IP
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("\"mfa_fail\""), "{audit}");
+        assert!(audit.contains("198.51.100.66"), "{audit}");
+        crate::totp::mfa_ok();
+        crate::totp::reset_replay_state();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 节点对话发送限速与单条上限：>32KB → 413；10s 内第 11 条 → 429
+    #[tokio::test]
+    async fn node_chat_send_size_and_rate_limit() {
+        let base = mk_base("chat-send-limit");
+        let ctx = mk_ctx(base.clone(), "tok-cs-123456", true, false);
+        let links = ctx.links.clone();
+        let addr = start_server(ctx).await;
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-cs-123456\r\n";
+        let (conn, _rx) = crate::link::test_conn("dddddddd44444444", "limnode", "9.9.9.9:3", "pc-l");
+        links.insert(conn);
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"limnode"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        let cid = serde_json::from_str::<Value>(&b).unwrap()["cid"].as_str().unwrap().to_string();
+        // 单条过大 → 413（body 仍 < MAX_BODY 64KB）
+        let big = "a".repeat(CHAT_SEND_MAX_BYTES + 1);
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/send", csrf, &format!(r#"{{"cid":"{cid}","text":"{big}"}}"#)).await;
+        assert_eq!(c, 413, "{b}");
+        // 连续 10 条放行，第 11 条 429
+        for i in 0..CHAT_SEND_MAX_PER_WINDOW {
+            let (c, b) =
+                http_req(addr, "POST", "/api/node/chat/send", csrf, &format!(r#"{{"cid":"{cid}","text":"m{i}"}}"#)).await;
+            assert_eq!(c, 200, "第 {} 条应放行: {b}", i + 1);
+        }
+        let (c, b) =
+            http_req(addr, "POST", "/api/node/chat/send", csrf, &format!(r#"{{"cid":"{cid}","text":"over"}}"#)).await;
+        assert_eq!(c, 429, "{b}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// token 轮换：每次生成新 32 位 hex，0600 写文件，load_or_create_token 读到新值
+    #[test]
+    fn rotate_token_replaces_file() {
+        let base = mk_base("rotate-tok");
+        let t1 = rotate_token(&base).unwrap();
+        assert_eq!(t1.len(), 32);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        let t2 = rotate_token(&base).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(std::fs::read_to_string(base.join("dashboard_token")).unwrap().trim(), t2);
+        assert_eq!(load_or_create_token(&base).unwrap(), t2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(base.join("dashboard_token")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4443,7 +4689,12 @@ token_file = "tok.txt"
         assert!(r.starts_with("HTTP/1.1 302"), "{r}");
         assert!(r.contains("Location: /\r\n"), "{r}");
         assert!(r.contains("Set-Cookie: lyzbot_dash=tok-sec-123456; HttpOnly; SameSite=Strict"), "{r}");
+        assert!(!r.contains("; Secure"), "非 https 不应带 Secure: {r}");
         assert!(!r.contains("<!doctype html>"), "302 不应带页面正文: {r}");
+        // 反代 https（X-Forwarded-Proto: https）→ cookie 带 Secure
+        let r = raw(addr, "GET /?t=tok-sec-123456 HTTP/1.1\r\nHost: x\r\nX-Forwarded-Proto: https\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 302"), "{r}");
+        assert!(r.contains("Max-Age=2592000; Secure"), "{r}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4487,6 +4738,11 @@ token_file = "tok.txt"
         let (c, _) = http_req(addr, "GET", "/api/status?t=wrong", "X-Forwarded-For: 203.0.113.8\r\n", "").await;
         assert_eq!(c, 429);
         login_fails().lock().unwrap().remove(&"203.0.113.8".parse().unwrap());
+        // 审计：登录失败 / 封禁 429 都记 audit.jsonl（带 IP）
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("\"login_fail\""), "{audit}");
+        assert!(audit.contains("\"login_blocked\""), "{audit}");
+        assert!(audit.contains("203.0.113.7"), "{audit}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

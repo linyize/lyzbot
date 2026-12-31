@@ -9,6 +9,12 @@
   - **登录失败限速**：按客户端 IP（`X-Forwarded-For` 第一项优先——nginx 反代场景；否则 TCP peer；**本机回环无 XFF 直连不限**）统计 401：60s 窗口内 ≥5 次 → 429（带 `Retry-After`），封禁 60s 起指数退避封顶 15 分钟，封禁期间正确 token 也先 429；成功登录清零
   - **`?t=` 页面登录 302 去 token**：`GET /?t=<token>`（UI 角色、本机）换完 cookie 立即 302 到 `/`（token 不进浏览器历史；hash 锚点保留）；`/api/*?t=` 行为不变（脚本/测试用）
   - **响应头补全**：CSP 加 `frame-ancestors 'none'` + `X-Frame-Options: DENY`（防 clickjacking）
+- **dashboard 安全加固第二批（5 项）**：
+  - **写操作虚拟 MFA**：`[link] write_require_mfa = true` 或 `<data_dir>/dashboard_write_mfa` 文件（存在即开）→ 所有 POST 写操作（pause/resume/cron/记忆/工具审批放行/删除会话…）必须带请求头 `X-TOTP: <6 位验证码>`；`/api/node/chat/open` 仍走 body totp；失败 403/429 并记审计；网页 POST 遇到 403 X-TOTP 提示会自动弹框输入验证码重试一次
+  - **Cookie Secure + 可配寿命**：`X-Forwarded-Proto: https`（nginx 反代）时 Set-Cookie 自动加 `Secure`；有效期 `[dashboard] cookie_max_age_days`（默认 30 天，夹 1~3650）
+  - **安全事件审计**：登录失败（login_fail）、限速封禁 429（login_blocked）、`?t=` 登录成功（login_ok）、MFA 失败（mfa_fail，含 endpoint/reason）、远程对话开会话（chat_open）全部写 `<dir>/audit.jsonl`，带客户端 IP（XFF 首项，本机回环记 local）
+  - **节点对话发送限速/上限**：单条 >32KB → 413；每 cid 10s 内最多 10 条，超出 429（带 Retry-After）
+  - **`lyzbot token rotate`**：轮换 dashboard token（新 32 位 hex 写 `<data_dir>/dashboard_token` 0600）；重启 dashboard 后旧 token/旧 cookie 全失效
 - **虚拟 MFA（TOTP）保护「节点对话」新会话**：`lyzbot totp init` 生成密钥（`<data_dir>/dashboard_totp.secret` 0600，可 `totp verify <code>` 自测），**存在即生效**（或 config `[link] chat_require_mfa = true` 强制）；生效后 `POST /api/node/chat/open` 必须带 `"totp": "<6 位验证码>"`（RFC 6238：SHA1/6 位/30s，±1 步容错；手写 HMAC-SHA1 零新依赖，`src/totp.rs`）；同一 30s 验证码不可重用（laststep 落盘，跨进程/重启也拦重放）；连错 5 次封 60s 起（防枚举）；`GET /api/node/chat/mfa` 报告是否需要；dashboard「节点对话」页自动显示验证码输入框（一次使用后清空）。单测 287→295（`totp::` 4 个含 RFC 6238 向量/重放/落盘/限速，`dashboard_security_headers_and_login_redirect`、`dashboard_login_rate_limit`、`node_chat_requires_totp_mfa`）
 
 ## [0.5.22] - 2026-12-31

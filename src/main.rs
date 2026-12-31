@@ -197,6 +197,13 @@ enum TotpCmd {
     Verify { code: String },
 }
 
+/// `lyzbot token` 子命令
+#[derive(Debug, Clone, Subcommand)]
+enum TokenCmd {
+    /// 轮换 dashboard token（覆盖写 <data_dir>/dashboard_token；重启 dashboard 生效，旧 cookie 全失效）
+    Rotate,
+}
+
 #[derive(Subcommand)]
 enum CronCmd {
     /// 列出定时任务
@@ -337,6 +344,11 @@ enum Cmd {
     Totp {
         #[command(subcommand)]
         sub: TotpCmd,
+    },
+    /// dashboard 登录 token 管理：rotate 换新 token（重启 dashboard 生效，旧 cookie 全失效）
+    Token {
+        #[command(subcommand)]
+        sub: TokenCmd,
     },
     /// macOS LaunchAgent / Linux systemd --user 常驻服务管理（install / uninstall / status / logs）
     Service {
@@ -1443,6 +1455,15 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 }
             }
         }
+        Cmd::Token { sub } => match sub {
+            TokenCmd::Rotate => {
+                let dir = config::data_dir();
+                let t = dashboard::rotate_token(&dir).map_err(|e| anyhow::anyhow!(e))?;
+                println!("✅ 已轮换 dashboard token: {}", dir.join("dashboard_token").display());
+                println!("新 token: {t}");
+                println!("（重启 dashboard 后生效：旧 token / 旧 cookie 全部失效；访问 /?t=<新 token>）");
+            }
+        },
         Cmd::Service { sub } => match sub {
             ServiceCmd::Install { channel, profile, name } => service::install(&channel, &profile, name.as_deref())?,
             ServiceCmd::Uninstall { name } => service::uninstall(&name)?,
@@ -4391,6 +4412,7 @@ mod tests {
             sandbox: None,
             selfheal: None,
             link: None,
+            dashboard: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,

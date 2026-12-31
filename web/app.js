@@ -60,20 +60,38 @@
     return data;
   }
 
-  // POST 写操作：带 X-Requested-With（服务端 CSRF 校验）
+  // POST 写操作：带 X-Requested-With（服务端 CSRF 校验）；
+  // 若服务端开了写操作虚拟 MFA（403 提示 X-TOTP）→ 弹框输入 6 位验证码后带 X-TOTP 头重试一次
   async function post(path, body) {
-    const r = await fetch(withProfile(path), {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
-      body: JSON.stringify(body || {}),
-    });
-    const text = await r.text();
+    const send = (extra) =>
+      fetch(withProfile(path), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: Object.assign(
+          { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
+          extra || {}
+        ),
+        body: JSON.stringify(body || {}),
+      });
+    let r = await send();
+    let text = await r.text();
     let data;
     try {
       data = JSON.parse(text);
     } catch (e) {
       data = { error: text };
+    }
+    if (r.status === 403 && data && typeof data.error === "string" && data.error.includes("X-TOTP")) {
+      const code = prompt("写操作需要虚拟 MFA 验证码（6 位）");
+      if (code && code.trim()) {
+        r = await send({ "X-TOTP": code.trim() });
+        text = await r.text();
+        try {
+          data = JSON.parse(text);
+        } catch (e) {
+          data = { error: text };
+        }
+      }
     }
     if (!r.ok) throw new Error((data && data.error) || r.status);
     return data;
@@ -1202,15 +1220,28 @@
     return CUR_PROFILE ? path + (path.includes("?") ? "&" : "?") + "profile=" + encodeURIComponent(CUR_PROFILE) : path;
   }
   async function chatPost(path, body) {
-    const r = await fetch(chatPath(path), {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
-      body: JSON.stringify(body || {}),
-    });
-    const text = await r.text();
+    const send = (extra) =>
+      fetch(chatPath(path), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: Object.assign(
+          { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
+          extra || {}
+        ),
+        body: JSON.stringify(body || {}),
+      });
+    let r = await send();
+    let text = await r.text();
     let data;
     try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+    if (r.status === 403 && data && typeof data.error === "string" && data.error.includes("X-TOTP")) {
+      const code = prompt("写操作需要虚拟 MFA 验证码（6 位）");
+      if (code && code.trim()) {
+        r = await send({ "X-TOTP": code.trim() });
+        text = await r.text();
+        try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+      }
+    }
     if (!r.ok) throw new Error((data && data.error) || r.status);
     return data;
   }

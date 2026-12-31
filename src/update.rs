@@ -1035,6 +1035,7 @@ fn empty_cfg() -> crate::config::Config {
         sandbox: None,
         selfheal: None,
         link: None,
+        dashboard: None,
         approvals_mode: None,
         approve_deny: None,
         denial_breaker_threshold: None,

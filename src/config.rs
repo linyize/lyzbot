@@ -23,6 +23,18 @@ pub struct LinkCfg {
     /// 不设也在 `lyzbot totp init` 生成密钥文件后自动生效
     #[serde(default)]
     pub chat_require_mfa: bool,
+    /// hub 侧：dashboard 写操作（pause/resume/cron/记忆/审批放行等）也要求虚拟 MFA（请求头 X-TOTP）。
+    /// 也可用文件标记 <data_dir>/dashboard_write_mfa（存在即开）
+    #[serde(default)]
+    pub write_require_mfa: bool,
+}
+
+/// dashboard 安全相关配置（`[dashboard]`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DashboardCfg {
+    /// 登录 cookie 有效期（天）；默认 30
+    #[serde(default)]
+    pub cookie_max_age_days: Option<u64>,
 }
 
 impl SelfhealCfg {
@@ -110,6 +122,9 @@ pub struct Config {
     /// 组网远程对话权限（`[link] allow_chat = true`，默认关）；见 src/remote_chat.rs
     #[serde(default)]
     pub link: Option<LinkCfg>,
+    /// dashboard 安全配置（`[dashboard] cookie_max_age_days = 30`）
+    #[serde(default)]
+    pub dashboard: Option<DashboardCfg>,
     /// 审批模式："smart" = 被规则/钩子标记的命令先交给辅助 LLM 复核（APPROVE 放行 / DENY 拒绝 /
     /// ESCALATE 或调用失败仍问用户，学 Hermes approvals.mode=smart）；缺省 / "strict" = 当前行为（命中即问人）
     #[serde(default)]

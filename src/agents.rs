@@ -5855,6 +5855,7 @@ mod tests {
             sandbox: None,
             selfheal: None,
             link: None,
+            dashboard: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
