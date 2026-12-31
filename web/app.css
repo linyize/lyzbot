@@ -283,6 +283,8 @@ input {
   border-radius: 8px; padding: 5px 9px; font-size: 13px; font-family: inherit; flex: 1; min-width: 0;
 }
 input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input[type="checkbox"] { flex: none; width: auto; }
+label.chk { flex: none; min-width: 0; white-space: nowrap; }
 #mdl-arg { max-width: 260px; flex: none; }
 td.ops { white-space: nowrap; }
 td.ops button.mini { margin-left: 4px; }

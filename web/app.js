@@ -463,6 +463,7 @@
   }
 
   // ---------------- 设置（模型 / 审批白名单 / 扩展 / 运维） ----------------
+  let provEdit = null;
   async function loadSettings() {
     await ensureStatus().catch(() => {});
     const root = $("set-body");
@@ -484,7 +485,13 @@
         (p) =>
           `<tr><td class="mono">${esc(p.name)}</td><td class="mono">${esc(p.model)}</td><td class="mono dim">${esc(
             p.api_base
-          )}</td><td>${wbtn("mdl-set", `data-arg="${esc(p.name)}"`, "切换")}</td></tr>`
+          )}</td><td class="dim">${esc(p.reasoning_effort || "—")}${p.web_tools ? " · 联网" : ""}${
+            p.has_key ? "" : " · 无key"
+          }</td><td class="ops">${wbtn("mdl-set", `data-arg="${esc(p.name)}"`, "切换")}${wbtn(
+            "pf-edit",
+            `data-name="${esc(p.name)}"`,
+            "编辑"
+          )}${wbtn("pf-rm", `data-name="${esc(p.name)}"`, "删除")}</td></tr>`
       )
       .join("");
     const ov = m.override
@@ -492,6 +499,47 @@
         ? `provider 覆盖：${esc(m.override.model)} @ ${esc(m.override.api_base)}`
         : `模型名覆盖：${esc(m.override.model)}`
       : "无覆盖（使用 config.toml 默认）";
+    const effortOpts = [
+      ["default", "服务器默认（不指定）"],
+      ["none", "none（不思考）"],
+      ["low", "low"],
+      ["high", "high"],
+      ["max", "max"],
+    ]
+      .map(
+        ([v, label]) =>
+          `<option value="${v}"${(m.reasoning_effort || "default") === v ? " selected" : ""}>${esc(label)}</option>`
+      )
+      .join("");
+    const editingP = provEdit ? (m.providers || []).find((x) => x.name === provEdit) : null;
+    const pf = editingP || {};
+    const pfEffOpts = ["", "none", "low", "high", "max"]
+      .map(
+        (v) =>
+          `<option value="${v}"${(pf.reasoning_effort || "") === v ? " selected" : ""}>${esc(
+            v === "" ? "不设" : v
+          )}</option>`
+      )
+      .join("");
+    const providerForm = WRITE
+        ? `<h2>${editingP ? `编辑供应商「${esc(provEdit)}」` : "新增模型供应商"}（写 config.toml，自动备份 .bak）</h2>` +
+          `<div class="form-grid">` +
+          `<label>名称<input id="pf-name" placeholder="如 qwen4-35b" autocomplete="off"${editingP ? " disabled" : ""}></label>` +
+          `<label>接口 api_base<input id="pf-base" placeholder="http://127.0.0.1:8083/v1" autocomplete="off"></label>` +
+          `<label>模型名<input id="pf-model" placeholder="qwen4-35b-a3b" autocomplete="off"></label>` +
+          `</div>` +
+          `<div class="form-grid">` +
+          `<label>api_key<input id="pf-key" type="password" placeholder="${
+            editingP ? (editingP.has_key ? "留空 = 保留现有 key" : "无 key（本地模型可留空）") : "本地模型可留空"
+          }" autocomplete="off"></label>` +
+          `<label>思考强度<select id="pf-eff">${pfEffOpts}</select></label>` +
+          `<label>tier<input id="pf-tier" placeholder="可选" autocomplete="off"></label>` +
+          `<label class="chk"><input id="pf-web" type="checkbox"${pf.web_tools ? " checked" : ""}> 服务端联网工具</label>` +
+          `</div>` +
+          `<div class="row"><button id="pf-save">${editingP ? "保存修改" : "新增供应商"}</button>` +
+          (editingP ? `<button id="pf-cancel">取消编辑</button>` : "") +
+          `</div>`
+        : "";
     const modelHtml =
       `<h2>模型切换</h2>` +
       `<div class="cards">` +
@@ -504,14 +552,22 @@
       `</div>` +
       `<div class="mem-item">${ov}（切换后新对话立即生效）</div>` +
       (provRows
-        ? `<div class="table-scroll"><table><tr><th>供应商</th><th>模型</th><th>接口</th><th></th></tr>${provRows}</table></div>`
+        ? `<div class="table-scroll"><table><tr><th>供应商</th><th>模型</th><th>接口</th><th>思考强度</th><th></th></tr>${provRows}</table></div>`
         : '<div class="empty">config.toml 里没配 [[model.providers]]</div>') +
+      `<div class="row">` +
+      `<label>思考强度（当前生效：<b>${esc(m.reasoning_effort || "未指定（服务器默认）")}</b>）` +
+      (WRITE
+        ? `<select id="mdl-eff">${effortOpts}</select>`
+        : `<span class="dim">${esc(m.reasoning_effort || "服务器默认")}</span>`) +
+      `</label>` +
+      `</div>` +
       `<div class="row">` +
       `<input id="mdl-arg" placeholder="手动输入模型名或供应商名" autocomplete="off">` +
       wbtn("mdl-set", `data-arg="" id="mdl-set-btn"`, "切换") +
       wbtn("mdl-reset", "", "恢复默认（reset）") +
       (!WRITE ? '<span class="dim">只读模式：加 --allow-write 才能切换</span>' : "") +
-      `</div>`;
+      `</div>` +
+      providerForm;
     // --- 审批白名单 ---
     const toolRows = (ap.tools || [])
       .map(
@@ -599,6 +655,12 @@
 
     root.innerHTML = modelHtml + apprHtml + extHtml + opsHtml;
     $("ap-rules").value = ap.rules_file || "";
+    if (WRITE && $("pf-name")) {
+      $("pf-name").value = pf.name || "";
+      $("pf-base").value = pf.api_base || "";
+      $("pf-model").value = pf.model || "";
+      $("pf-tier").value = pf.tier || "";
+    }
     // 事件
     const guard = async (fn) => {
       try {
@@ -608,6 +670,54 @@
         toast(String(e));
       }
     };
+    const effSel = $("mdl-eff");
+    if (effSel)
+      effSel.addEventListener("change", () =>
+        guard(async () => {
+          const r = await post("/api/model/effort", { effort: effSel.value });
+          toast(r.message || "思考强度已更新");
+        })
+      );
+    document.querySelectorAll(".pf-edit").forEach((b) =>
+      b.addEventListener("click", () => {
+        provEdit = b.dataset.name;
+        loadSettings().catch(() => {});
+      })
+    );
+    document.querySelectorAll(".pf-rm").forEach((b) =>
+      b.addEventListener("click", () => {
+        if (!confirm(`从 config.toml 删除供应商「${b.dataset.name}」？`)) return;
+        guard(async () => {
+          const r = await post("/api/model/provider/rm", { name: b.dataset.name });
+          if (provEdit === b.dataset.name) provEdit = null;
+          toast(r.message || "已删除");
+        });
+      })
+    );
+    if (WRITE && $("pf-save")) {
+      $("pf-save").addEventListener("click", () => {
+        const body = {
+          name: $("pf-name").value.trim(),
+          api_base: $("pf-base").value.trim(),
+          api_key: $("pf-key").value,
+          model: $("pf-model").value.trim(),
+          reasoning_effort: $("pf-eff").value,
+          tier: $("pf-tier").value.trim(),
+          web_tools: $("pf-web").checked,
+        };
+        if (!body.name || !body.api_base || !body.model) return toast("名称 / 接口 / 模型名必填");
+        guard(async () => {
+          const r = await post("/api/model/provider", body);
+          provEdit = null;
+          toast(r.message || "已保存");
+        });
+      });
+      if ($("pf-cancel"))
+        $("pf-cancel").addEventListener("click", () => {
+          provEdit = null;
+          loadSettings().catch(() => {});
+        });
+    }
     document.querySelectorAll(".mdl-set").forEach((b) =>
       b.addEventListener("click", () => {
         const arg = b.id === "mdl-set-btn" ? $("mdl-arg").value.trim() : b.dataset.arg;

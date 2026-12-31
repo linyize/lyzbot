@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **模型供应商 CRUD + 思考强度设置（设置页）**：`POST /api/model/provider` 新增/编辑 `[[model.providers]]`（toml_edit 保注释/格式；写前用 Config 反解析校验，防写坏；改前备份 `config.toml.bak`；编辑时 api_key 留空=保留旧值；支持 name/api_base/model/api_key/reasoning_effort/web_tools/tier，名 `[A-Za-z0-9._-]{1,32}` 且不能叫 reset）；`POST /api/model/provider/rm` 删除；`POST /api/model/effort` 设思考强度（default/none/low/high/max，写 model_override.json 的 reasoning_effort，无 override 时以当前生效端点+模型为基底创建；default=清掉 override 的 effort 回服务器默认）；`GET /api/model` 增 `reasoning_effort`（生效）/`config_reasoning_effort`，providers 带 reasoning_effort/web_tools/has_key（**不回传 api_key**）；新依赖 toml_edit 0.22；UI：设置页思考强度下拉 + 供应商表（切换/编辑/删除）+ 新增/编辑供应商表单；单测覆盖新增/编辑保留 key/非法输入/删除/effort 全流程
 - **dashboard 本机控制能力强化（设置页 + 定时任务页）**——列表里的 6 项本机控制全部落地（均走 `--allow-write` + CSRF + `<data_dir>/audit.jsonl` 审计）：
   1. **定时任务 CRUD + 立即执行**：`POST /api/cron/add`、`/api/cron/<id>/edit|delete`、`/api/cron/<id>/run`（后台跑 `lyzbot [--profile P] cron run <id>` 子进程，结果落 `<dir>/cron/.run-<id>.json`，`GET /api/cron/run-result?id=` 轮询，ANSI 颜色剥离）；`/api/cron?full=1` 返回完整 prompt 供编辑；输入校验与 `lyzbot cron add` 一致（5 字段、目标前缀、prompt/script 至少一个、script 相对名）
   2. **会话清理**：`POST /api/sessions/delete` 删一个会话在 messages/summaries/session_ctx/session_flags/goals/tool_calls/subagents 的全部行（usage 统计保留）；会话列表和会话详情页加删除按钮（确认后执行）

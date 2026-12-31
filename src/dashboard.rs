@@ -964,13 +964,19 @@ fn read_cfg_light(dir: &Path) -> Result<Value, String> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let effort = v
+        .get("model")
+        .and_then(|m| m.get("reasoning_effort"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut ch: Vec<&str> = Vec::new();
     for k in ["qq", "wecom", "weixin"] {
         if v.get(k).map(|x| x.is_table()).unwrap_or(false) {
             ch.push(k);
         }
     }
-    Ok(json!({"model": model, "api_base": api_base, "channels": ch}))
+    Ok(json!({"model": model, "api_base": api_base, "channels": ch, "reasoning_effort": effort}))
 }
 
 // ---------------- GET 处理 ----------------
@@ -1425,6 +1431,103 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// 供应商名合法性（用作 /model <name> 与 config 表项）
+fn valid_provider_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 32
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && !n.eq_ignore_ascii_case("reset")
+}
+
+/// 编辑 config.toml 的 [[model.providers]]（toml_edit 保留注释/格式；写前校验能解析成 Config；备份 .bak）
+fn edit_providers_in_config(path: &Path, input: &Value, remove: bool) -> Result<(), String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("读 config.toml 失败: {e}"))?;
+    let mut doc: toml_edit::DocumentMut = txt
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("config.toml 解析失败: {e}"))?;
+    let name = input.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return Err("缺 name".into());
+    }
+    let Some(model_tbl) = doc.get_mut("model").and_then(|m| m.as_table_mut()) else {
+        return Err("config.toml 里没有 [model] 表".into());
+    };
+    let providers_item = model_tbl
+        .entry("providers")
+        .or_insert_with(|| toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    let Some(aot) = providers_item.as_array_of_tables_mut() else {
+        return Err("config.toml 的 model.providers 不是 [[model.providers]] 表数组，无法安全编辑".into());
+    };
+    let idx = aot.iter().position(|t| {
+        t.get("name")
+            .and_then(|i| i.as_str())
+            .map(|n| n.trim().eq_ignore_ascii_case(&name))
+            .unwrap_or(false)
+    });
+    if remove {
+        let Some(i) = idx else {
+            return Err(format!("未找到供应商「{name}」"));
+        };
+        aot.remove(i);
+    } else {
+        use toml_edit::value;
+        let api_base = input.get("api_base").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let model_name = input.get("model").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if !(api_base.starts_with("http://") || api_base.starts_with("https://")) {
+            return Err("api_base 要以 http:// 或 https:// 开头".into());
+        }
+        if model_name.is_empty() {
+            return Err("model 不能为空".into());
+        }
+        let eff = input
+            .get("reasoning_effort")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !eff.is_empty() && !["none", "low", "high", "max"].contains(&eff.as_str()) {
+            return Err("reasoning_effort 只允许 none/low/high/max（留空=不设）".into());
+        }
+        let tier = input.get("tier").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let key_in = input.get("api_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let t = match idx {
+            Some(i) => aot.get_mut(i).ok_or("providers 索引越界")?,
+            None => {
+                aot.push(toml_edit::Table::new());
+                let n = aot.len();
+                aot.get_mut(n - 1).ok_or("providers push 失败")?
+            }
+        };
+        t["name"] = value(name.as_str());
+        t["api_base"] = value(api_base.as_str());
+        t["model"] = value(model_name.as_str());
+        // api_key：编辑时留空 = 保留旧值；新建时留空写空串
+        if !key_in.is_empty() || !t.contains_key("api_key") {
+            t["api_key"] = value(key_in.as_str());
+        }
+        if eff.is_empty() {
+            t.remove("reasoning_effort");
+        } else {
+            t["reasoning_effort"] = value(eff.as_str());
+        }
+        if let Some(wt) = input.get("web_tools").and_then(|x| x.as_bool()) {
+            t["web_tools"] = value(wt);
+        }
+        if tier.is_empty() {
+            t.remove("tier");
+        } else {
+            t["tier"] = value(tier.as_str());
+        }
+    }
+    let out = doc.to_string();
+    // 写前校验：能重新解析成 Config 才落盘（防止把配置写坏）
+    toml::from_str::<crate::config::Config>(&out)
+        .map_err(|e| format!("改动后 config.toml 校验失败（未写入）: {e}"))?;
+    let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+    std::fs::write(path, out).map_err(|e| format!("写 config.toml 失败: {e}"))?;
+    Ok(())
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1507,7 +1610,10 @@ fn api_model(ctx: &Ctx, q: &[(String, String)]) -> Resp {
                     }
                     providers.push(json!({
                         "name": g("name"), "model": g("model"),
-                        "api_base": g("api_base"), "tier": g("tier")
+                        "api_base": g("api_base"), "tier": g("tier"),
+                        "reasoning_effort": g("reasoning_effort"),
+                        "web_tools": it.get("web_tools").and_then(|x| x.as_bool()).unwrap_or(false),
+                        "has_key": !g("api_key").is_empty()
                     }));
                 }
             }
@@ -1522,24 +1628,31 @@ fn api_model(ctx: &Ctx, q: &[(String, String)]) -> Resp {
         .filter(|s| !s.is_empty());
     let cfg_model = cfgv["model"].as_str().unwrap_or("").to_string();
     let cfg_base = cfgv["api_base"].as_str().unwrap_or("").to_string();
-    let (override_v, eff_model, eff_base) = if let Some(o) = json_ov {
+    let cfg_effort = cfgv["reasoning_effort"].as_str().unwrap_or("").to_string();
+    let cfg_effort_opt = if cfg_effort.is_empty() { None } else { Some(cfg_effort.clone()) };
+    let (override_v, eff_model, eff_base, eff_effort) = if let Some(o) = json_ov {
         (
-            json!({"kind": "provider", "model": o.model, "api_base": o.api_base}),
+            json!({"kind": "provider", "model": o.model, "api_base": o.api_base,
+                   "reasoning_effort": o.reasoning_effort}),
             o.model.clone(),
             o.api_base.clone(),
+            o.reasoning_effort.clone(),
         )
     } else if let Some(m) = txt_ov {
         (
             json!({"kind": "model", "model": m}),
             m.clone(),
             cfg_base.clone(),
+            cfg_effort_opt.clone(),
         )
     } else {
-        (Value::Null, cfg_model.clone(), cfg_base.clone())
+        (Value::Null, cfg_model.clone(), cfg_base.clone(), cfg_effort_opt.clone())
     };
     Resp::json(&json!({
         "model": eff_model, "api_base": eff_base,
+        "reasoning_effort": eff_effort,
         "config_model": cfg_model, "config_api_base": cfg_base,
+        "config_reasoning_effort": cfg_effort_opt,
         "override": override_v, "providers": providers
     }))
 }
@@ -1926,6 +2039,105 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
                 }
                 None => Resp::err(400, "无效的 /model 参数"),
             }
+        }
+        "/api/model/provider" => {
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if !valid_provider_name(&name) {
+                return Resp::err(400, "供应商名非法（[A-Za-z0-9._-] 1-32 字符，不能叫 reset）");
+            }
+            match edit_providers_in_config(&dir.join("config.toml"), &bv, false) {
+                Ok(_) => {
+                    dash_audit(&dir, "model_provider_save", json!({"name": name}));
+                    Resp::json(&json!({
+                        "ok": true, "name": name,
+                        "message": "已写入 config.toml（.bak 已备份）；重启服务后成为默认，也可以点「切换」立即生效"
+                    }))
+                }
+                Err(e) => Resp::err(400, &e),
+            }
+        }
+        "/api/model/provider/rm" => {
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "缺 name");
+            }
+            match edit_providers_in_config(&dir.join("config.toml"), &bv, true) {
+                Ok(_) => {
+                    dash_audit(&dir, "model_provider_rm", json!({"name": name}));
+                    Resp::json(&json!({"ok": true, "name": name, "message": "已从 config.toml 删除该供应商（.bak 已备份）"}))
+                }
+                Err(e) => Resp::err(400, &e),
+            }
+        }
+        "/api/model/effort" => {
+            let effort = bv
+                .get("effort")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !["default", "none", "low", "high", "max"].contains(&effort.as_str()) {
+                return Resp::err(400, "effort 只允许 default/none/low/high/max");
+            }
+            let jp = dir.join("model_override.json");
+            let tp = dir.join("model_override.txt");
+            let cur = std::fs::read_to_string(&jp)
+                .ok()
+                .and_then(|s| serde_json::from_str::<crate::model::ModelOverride>(&s).ok());
+            let mut from_txt = false;
+            let mut o = match cur {
+                Some(o) => o,
+                None => {
+                    if effort == "default" {
+                        return Resp::json(&json!({
+                            "ok": true, "message": "当前没有 override，思考强度已按 config 默认"
+                        }));
+                    }
+                    let txt = match std::fs::read_to_string(dir.join("config.toml")) {
+                        Ok(t) => t,
+                        Err(e) => return Resp::err(500, &format!("读 config.toml 失败: {e}")),
+                    };
+                    let cfg: crate::config::Config = match toml::from_str(&txt) {
+                        Ok(c) => c,
+                        Err(e) => return Resp::err(500, &format!("config.toml 解析失败: {e}")),
+                    };
+                    let name_only = std::fs::read_to_string(&tp)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    from_txt = name_only.is_some();
+                    crate::model::ModelOverride {
+                        api_base: cfg.model.api_base.clone(),
+                        api_key: cfg.model.api_key.clone(),
+                        model: name_only.unwrap_or_else(|| cfg.model.model.clone()),
+                        reasoning_effort: None,
+                        web_tools: cfg.model.web_tools,
+                        tier: cfg.model.tier.clone(),
+                    }
+                }
+            };
+            o.reasoning_effort = if effort == "default" {
+                None
+            } else {
+                Some(effort.clone())
+            };
+            let js = match serde_json::to_string_pretty(&o) {
+                Ok(j) => j,
+                Err(e) => return Resp::err(500, &format!("序列化失败: {e}")),
+            };
+            if let Err(e) = std::fs::write(&jp, js) {
+                return Resp::err(500, &format!("写 model_override.json 失败: {e}"));
+            }
+            if from_txt {
+                let _ = std::fs::remove_file(&tp);
+            }
+            dash_audit(&dir, "model_effort", json!({"effort": effort}));
+            let msg = if effort == "default" {
+                "思考强度已清（override 不再指定，回服务器默认）".to_string()
+            } else {
+                format!("思考强度已设为 {effort}（新对话立即生效）")
+            };
+            Resp::json(&json!({"ok": true, "effort": if effort == "default" { Value::Null } else { json!(effort) }, "message": msg}))
         }
         "/api/approvals/allow/rm" => {
             let tool = bv.get("tool").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2560,6 +2772,95 @@ mod tests {
         assert_eq!(vm["model"], "m1");
         assert!(vm["override"].is_null());
         let (c, _) = http_req(addr, "POST", &format!("/api/model?{tok}"), csrf, r#"{"arg":""}"#).await;
+        assert_eq!(c, 400);
+
+        // ---- 供应商 CRUD（写 config.toml，toml_edit 保留结构；写前校验）----
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/model/provider?{tok}"),
+            csrf,
+            r#"{"name":"local-qwen","api_base":"http://127.0.0.1:9000/v1","api_key":"sk-x","model":"qwen-x","reasoning_effort":"high","web_tools":true,"tier":"t1"}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "body={b}");
+        let cfg_txt = std::fs::read_to_string(base.join("config.toml")).unwrap();
+        assert!(cfg_txt.contains("local-qwen"), "{cfg_txt}");
+        assert!(base.join("config.toml.bak").exists(), "改 config 前应备份");
+        let (_, bm) = http_req(addr, "GET", &format!("/api/model?{tok}"), "", "").await;
+        let vm: Value = serde_json::from_str(&bm).unwrap();
+        let pv = vm["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "local-qwen")
+            .cloned()
+            .unwrap();
+        assert_eq!(pv["reasoning_effort"], "high");
+        assert_eq!(pv["web_tools"], true);
+        assert_eq!(pv["has_key"], true);
+        assert!(!bm.contains("sk-x"), "不得泄漏 api_key: {bm}");
+        // 编辑：api_key 留空保留旧值；reasoning_effort 留空删字段
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/model/provider?{tok}"),
+            csrf,
+            r#"{"name":"local-qwen","api_base":"http://127.0.0.1:9001/v1","api_key":"","model":"qwen-y","reasoning_effort":"","web_tools":false}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "body={b}");
+        let cfg_txt = std::fs::read_to_string(base.join("config.toml")).unwrap();
+        assert!(cfg_txt.contains("qwen-y") && cfg_txt.contains("sk-x"), "{cfg_txt}");
+        assert!(!cfg_txt.contains("reasoning_effort"), "留空应删掉字段: {cfg_txt}");
+        // 非法输入
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/model/provider?{tok}"),
+            csrf,
+            r#"{"name":"bad name!","api_base":"x","model":"m"}"#,
+        )
+        .await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/model/provider?{tok}"),
+            csrf,
+            r#"{"name":"ok","api_base":"ftp://x","model":"m"}"#,
+        )
+        .await;
+        assert_eq!(c, 400);
+        // 删除
+        let (c, b) = http_req(addr, "POST", &format!("/api/model/provider/rm?{tok}"), csrf, r#"{"name":"local-qwen"}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        assert!(!std::fs::read_to_string(base.join("config.toml")).unwrap().contains("local-qwen"));
+        let (c, _) = http_req(addr, "POST", &format!("/api/model/provider/rm?{tok}"), csrf, r#"{"name":"local-qwen"}"#).await;
+        assert_eq!(c, 400);
+
+        // ---- 思考强度（写 model_override.json 的 reasoning_effort）----
+        let (c, b) = http_req(addr, "POST", &format!("/api/model/effort?{tok}"), csrf, r#"{"effort":"default"}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        assert!(!base.join("model_override.json").exists(), "无 override 时 default 不应建文件");
+        let (c, b) = http_req(addr, "POST", &format!("/api/model/effort?{tok}"), csrf, r#"{"effort":"high"}"#).await;
+        assert_eq!(c, 200, "body={b}");
+        let (_, bm) = http_req(addr, "GET", &format!("/api/model?{tok}"), "", "").await;
+        let vm: Value = serde_json::from_str(&bm).unwrap();
+        assert_eq!(vm["reasoning_effort"], "high");
+        assert_eq!(vm["model"], "m1");
+        let (c, _) = http_req(addr, "POST", &format!("/api/model/effort?{tok}"), csrf, r#"{"effort":"low"}"#).await;
+        assert_eq!(c, 200);
+        let o: Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("model_override.json")).unwrap()).unwrap();
+        assert_eq!(o["reasoning_effort"], "low");
+        assert_eq!(o["model"], "m1");
+        let (c, _) = http_req(addr, "POST", &format!("/api/model/effort?{tok}"), csrf, r#"{"effort":"default"}"#).await;
+        assert_eq!(c, 200);
+        let o: Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("model_override.json")).unwrap()).unwrap();
+        assert!(o.get("reasoning_effort").map(|x| x.is_null()).unwrap_or(true));
+        let (c, _) = http_req(addr, "POST", &format!("/api/model/effort?{tok}"), csrf, r#"{"effort":"turbo"}"#).await;
         assert_eq!(c, 400);
 
         // ---- 审批白名单：查看 / 删除 / 规则文件保存 ----
