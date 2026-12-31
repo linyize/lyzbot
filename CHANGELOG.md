@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+- **incidents 规范化结构化**：固定枚举 `Kind`（panic/hang/crash-loop/spawn-fail/turn-timeout + 外部类 model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail），每条记录统一 `{ts,kind,role,version,node,fingerprint,summary,fields}`，`fields` 按 kind 固定字段集（`Kind::fields()`），采集点一律走 `record_*` 系列函数（不再手拼字符串）；旧 jsonl 行向后兼容（缺 fields 读作空、未知 kind→unknown）；summary/JSON/导出带 `schema` 版本与 `kinds` legend
+- **外部环境类默认不采集**（免得网络抖动/上游 API 故障刷屏）：model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail 归 `external`，仅 `LYZBOT_INCIDENTS_EXTERNAL=1` 时记录；默认只收自身问题 5 类（panic/hang/crash-loop/spawn-fail/turn-timeout）
+
 ### Added
 - **故障采集 incidents**（`src/incidents.rs`）：全局 panic hook（位置+自身栈帧摘要）、supervise crash-loop（快速退出）/ spawn-fail 自动落 `<data>/incidents/incidents.jsonl`（append-only，多进程安全；只存 kind/role/version/短摘要，不含对话正文/记忆/凭据）；fingerprint = kind+数字归一化 detail 的 md5 前 12 位，读取按指纹聚合
 - **`lyzbot incidents [--days N] [--json]`**：聚合报告（次数/角色/版本/首末时间/样例）

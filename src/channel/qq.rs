@@ -757,12 +757,7 @@ impl QqClient {
         loop {
             if let Err(e) = self.run_once(tx.clone()).await {
                 tracing::error!("QQ ws 断开: {e:#}");
-                crate::incidents::record(
-                    &crate::config::home_dir_default(),
-                    "channel-reconnect",
-                    "qq",
-                    &format!("QQ ws 断开重连: {e:#}"),
-                );
+                crate::incidents::record_channel_reconnect(&crate::config::home_dir_default(), "qq", &format!("{e:#}"));
             }
             tokio::time::sleep(Duration::from_secs(self.cfg.reconnect_backoff_seconds())).await;
         }

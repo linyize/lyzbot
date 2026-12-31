@@ -1042,7 +1042,7 @@
           `<tr><td>${esc(g.count)}</td><td>${esc(g.kind)}</td><td>${esc((g.roles || []).join(","))}</td><td class="mono">${esc(
             g.fingerprint
           )}</td><td class="dim">${fmtTime(g.last_ts)}</td><td style="white-space:normal;word-break:break-all">${esc(
-            (g.sample || "").slice(0, 200)
+            (g.summary || "").slice(0, 200)
           )}</td></tr>`
       )
       .join("");

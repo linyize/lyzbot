@@ -2705,11 +2705,13 @@ async fn api_incidents_export(q: &[(String, String)], ctx: &Ctx) -> Resp {
     }
     let mg = crate::incidents::merge_groups(&merged);
     Resp::json(&json!({
+        "schema": crate::incidents::SCHEMA_VERSION,
         "ok": true,
         "generated_at": crate::incidents::summary_json(&ctx.base, days, 1)["generated_at"],
         "days": days,
         "nodes": nodes_out,
         "merged": mg,
+        "kinds": crate::incidents::kind_legend(),
     }))
 }
 

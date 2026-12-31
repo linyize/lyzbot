@@ -670,12 +670,7 @@ impl<'a> Agent<'a> {
             if turn_budget_secs > 0 && !budget_noted && turn_started.elapsed().as_secs() >= turn_budget_secs {
                 budget_noted = true;
                 tracing::warn!(%session, budget_secs = turn_budget_secs, "单轮运行超过时间预算，注入收尾提示");
-                crate::incidents::record(
-                    &crate::config::home_dir_default(),
-                    "turn-timeout",
-                    "agent",
-                    &format!("单轮超过时间预算 {turn_budget_secs}s 被强制收尾（session={}）", crate::incidents::mask_session(&session)),
-                );
+                crate::incidents::record_turn_timeout(&crate::config::home_dir_default(), &session, turn_budget_secs);
                 msgs.push(Message::text(
                     "user", &ctrl_note("（系统提示：本轮已运行较长时间，达到本轮时间预算上限。请不要再调用新工具，立即基于已有结果给出最终答复：已完成什么、得到什么结果、还有什么没完成。）")));
             }
