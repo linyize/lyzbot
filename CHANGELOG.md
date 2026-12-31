@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.6.3] - 2027-01-01
+
 ### Added
 - **经验教训 lessons（跨集群共享的「故障志」）**：agent 踩坑后调用新内置工具 `record_lesson` 记录经过+分析——`{id, ts, updated_ts, node, nodes, version, role, status(open|fixed|workaround|wontfix), severity(low|medium|high), tags[], fingerprint(关联 incidents 指纹), title, symptom, process, root_cause, fix, session(脱敏)}`，存 `<data_dir>/lessons/lessons.jsonl` + 可读副本 `<data_dir>/lessons/md/<id>.md`；同 title（规范化后 md5 前 12 hex 为 id）再记录 = 更新同一条（保留首次 ts，只覆盖非空字段，可事后补 fix/改 status）
 - lessons 接口与导出：dashboard `GET /api/lessons?days=&limit=`（进集群只读白名单，`?node=` 可远程看）；`/api/incidents/export` 一键导出同时带 `lessons:{nodes,merged}` + `lesson_legend`（跨节点按 id 合并、nodes 并集、正文取 updated_ts 最新）；CLI `lyzbot lessons [--days N] [--json]`；踩坑页新增「经验教训（故障志）」列表（状态/严重度/标签/指纹/节点，可展开经过/根因/修法）
@@ -11,12 +13,6 @@
 - **半自动草稿 `lyzbot lessons --draft [--days N] [--force]`**：聚合窗口内 incidents（按指纹组，剔外部类）+ 失败工具调用（store `tool_calls_failed_since` → 按 tool/state/args 前缀计数）→ 调模型输出 JSON 数组草稿 → 落盘为 status=open、tag=auto-draft、role=draft 的 lesson；同 title 已存在默认跳过（`--force` 才覆盖，防草稿冲掉人工内容）；无素材直接提示不调模型。挂 cron 即可每天自动兜底（例：`lyzbot lessons --draft --days 1`）
 - **lessons 草稿定时任务自动安装**：`lyzbot lessons --install-timer`（Linux systemd user timer / macOS LaunchAgent / Windows schtasks，幂等，每天 09:00 跑 `lessons --draft --days 1`，日志 `<data_dir>/lessons/draft.log`）；任一常驻角色（qq/wecom/weixin/serve）启动时 `lessons::ensure_draft_timer_quiet()` 兜底自动装一次（已装即跳过；`LYZBOT_NO_AUTO_DRAFT_TIMER=1` 可关）→ 各节点升级二进制重启后自动拥有该定时任务
 - **lesson 状态可改**：dashboard 写端点 `POST /api/lessons/<id>`（`{"status":"fixed"|"workaround"|"wontfix"|"open"}`，可选 `severity`；仅 `--allow-write`+CSRF，记 audit `lesson_update`）；踩坑页「经验教训」每条按 `WRITE` 显示状态按钮（标已修复/临时绕过/不做/重开）；`lessons::set_lesson_state` 追加更新记录（保持原 id/首记 ts、其余字段不动），`record_lesson_id` 支持显式 id 防历史 id≠md5(title) 时分裂成新条目
-
-### Changed
-- **incidents 规范化结构化**：固定枚举 `Kind`（panic/hang/crash-loop/spawn-fail/turn-timeout + 外部类 model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail），每条记录统一 `{ts,kind,role,version,node,fingerprint,summary,fields}`，`fields` 按 kind 固定字段集（`Kind::fields()`），采集点一律走 `record_*` 系列函数（不再手拼字符串）；旧 jsonl 行向后兼容（缺 fields 读作空、未知 kind→unknown）；summary/JSON/导出带 `schema` 版本与 `kinds` legend
-- **外部环境类默认不采集**（免得网络抖动/上游 API 故障刷屏）：model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail 归 `external`，仅 `LYZBOT_INCIDENTS_EXTERNAL=1` 时记录；默认只收自身问题 5 类（panic/hang/crash-loop/spawn-fail/turn-timeout）
-
-### Added
 - **故障采集 incidents**（`src/incidents.rs`）：全局 panic hook（位置+自身栈帧摘要）、supervise crash-loop（快速退出）/ spawn-fail 自动落 `<data>/incidents/incidents.jsonl`（append-only，多进程安全；只存 kind/role/version/短摘要，不含对话正文/记忆/凭据）；fingerprint = kind+数字归一化 detail 的 md5 前 12 位，读取按指纹聚合
 - **`lyzbot incidents [--days N] [--json]`**：聚合报告（次数/角色/版本/首末时间/样例）
 - **更多 harness 常见故障类（自动采集）**：
@@ -27,6 +23,11 @@
   - `cron-fail`（定时任务执行失败）
   - `record()` 进程内同指纹 60s 节流（防重连风暴刷爆 jsonl）
 - **dashboard「踩坑」页**：顶部节点选择看任意节点故障聚合（`GET /api/incidents`，加入节点代理白名单）；**「📦 导出整个集群（JSON）」** 按钮调 `GET /api/incidents/export`——本机 + nodes.toml 直连 + 组网链路节点各自拉取，按指纹合并成一个 JSON 下载（不可达节点标 ok:false 逐条列出）
+
+### Changed
+- **incidents 规范化结构化**：固定枚举 `Kind`（panic/hang/crash-loop/spawn-fail/turn-timeout + 外部类 model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail），每条记录统一 `{ts,kind,role,version,node,fingerprint,summary,fields}`，`fields` 按 kind 固定字段集（`Kind::fields()`），采集点一律走 `record_*` 系列函数（不再手拼字符串）；旧 jsonl 行向后兼容（缺 fields 读作空、未知 kind→unknown）；summary/JSON/导出带 `schema` 版本与 `kinds` legend
+- **外部环境类默认不采集**（免得网络抖动/上游 API 故障刷屏）：model-error/model-all-failed/model-dsml/stream-interrupted/channel-reconnect/cron-fail 归 `external`，仅 `LYZBOT_INCIDENTS_EXTERNAL=1` 时记录；默认只收自身问题 5 类（panic/hang/crash-loop/spawn-fail/turn-timeout）
+
 
 ## [0.6.2] - 2026-12-31
 
@@ -712,7 +713,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/linyize/lyzbot/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/linyize/lyzbot/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/linyize/lyzbot/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/linyize/lyzbot/compare/v0.5.24...v0.6.0
