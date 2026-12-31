@@ -3693,6 +3693,7 @@ const PROMPT_TOOL_CATALOG: &[(&str, &str)] = &[
     ("patch_memory", "改一条旧记忆：old_text 是条目内唯一子串，new_text 替换这一段、其余内容保留；用于压缩合并/更新过期事实"),
     ("ask_user", "向用户发 ❓ 文字选择题（编号选项），可一次问 1-4 个问题、每问 2-6 个选项"),
     ("skill_manage", "创建/更新/删除技能"),
+    ("record_lesson", "把踩的坑记成经验教训（现象/经过/根因/修法，跨集群共享）"),
     ("cron_manage", "定时任务：list/add/rm/enable/disable，add 自动投递当前会话"),
     ("delegate_task", "委派隔离子代理并行干活，1-4 个；子代理只能用 JSON 工具"),
     ("tool_search", "按需发现「更多工具」里的 deferred 工具"),
@@ -3711,6 +3712,7 @@ const PROMPT_RULES: &[(&str, &[&str])] = &[
     ("用户说「提醒我/每天X点/到点做…」→ 用 cron_manage add 建定时任务。任务踩坑或形成可复用套路时，用 skill_manage 创建/更新技能。", &["cron_manage", "skill_manage"]),
     ("要并行调研多个来源/批量处理/隔离上下文的独立子问题时，用 delegate_task 委派子代理，汇总它们结论再回答。", &["delegate_task"]),
     ("terminal background 任务结束时系统会自动推送通知，无需反复轮询。", &["terminal"]),
+    ("踩了有教学价值的坑（绕半天才定位、换方案才修好、环境/版本/命令陷阱、工具报错的真实原因）就把经过与分析记下来：调用 record_lesson 写 title/symptom/process/root_cause/fix（已解决 status=fixed；可带 incidents 指纹）；同 title 再调用可只补 fix 或改 status。这是跨集群共享的故障志（和本机个人化的 skill 互补：skill 记流程，record_lesson 记踩坑分析）。", &["record_lesson"]),
     ("复杂任务/踩坑解决后：主动提议把这套流程存成技能（用户同意就用 skill_manage 创建/更新，写清关键命令和踩过的坑）；已有技能需要改进时先 skill_view 读原文，再用 skill_manage old_string/new_string 打补丁。", &["skill_manage"]),
     ("本轮用工具干了活、要宣称「完成/已修复/已创建/已生成/已保存/已上传/已发送」等结果时：先逐条对照用户需求，再在最终答复末尾附证据块（系统校验后从给用户的文本里剥掉，用户看不到）：\n<evidence>\n- 需求：<用户的一条需求> | 证据：file:/绝对路径 或 tool:工具名 或 「本轮工具输出里的原文片段」\n</evidence>\n每条需求一行、每行至少一个真实成立的证据（文件存在 / 本轮该工具成功过 / 片段出自本轮工具输出）；校验不过会被打回重写；凭印象或推测说完成不算，没做到就如实说没做到。若正文声称「已编译/编译通过/已验证/测试通过」之类，证据里必须引用本轮命令输出的原文片段（如「test result: ok. 12 passed」），只写 tool:terminal 不算数。", &[]),
     ("改已有文件前先调用 read_file 看当前内容，再用 patch_file 改；不许凭印象编造文件内容。新建用 write_text_file（会整体覆盖，文件已存在时先读再写）。", &["read_file"]),
@@ -5950,15 +5952,15 @@ mod tests {
         let s2 = prompt_tool_and_rules_section(&all);
         assert!(s2.contains("send_media（"), "{s2}");
         assert!(s2.contains("有多个方案要用户选时"), "{s2}");
-        assert!(s2.contains("27. harness 注入的控制消息"), "{s2}");
-        assert!(s2.contains("26. 绝不编造输出"), "{s2}");
-        assert!(s2.contains("28. 写脚本/多行代码"), "{s2}");
+        assert!(s2.contains("28. harness 注入的控制消息"), "{s2}");
+        assert!(s2.contains("27. 绝不编造输出"), "{s2}");
+        assert!(s2.contains("29. 写脚本/多行代码"), "{s2}");
         assert!(s2.contains("若用户也说不知道/没有"), "不硬凑规则必须在: {s2}");
         assert!(s2.contains("工具因参数被拒"), "参数错重试规则必须在: {s2}");
         assert!(s2.contains("绝不虚构工具名"), "不虚构工具名规则必须在: {s2}");
         assert!(s2.contains("给了骨架就往里填实现"), "stub 契约规则（已与字面量规则合并）必须在: {s2}");
         // 全量 28 条规则（25 + 新 3 条）
-        assert_eq!(PROMPT_RULES.len(), 28, "规则总数（14+15 已合并，+3 澄清/重试/工具名）");
+        assert_eq!(PROMPT_RULES.len(), 29, "规则总数（14+15 已合并，+3 澄清/重试/工具名，+1 record_lesson）");
         assert!(s2.contains("交卷前逐条复述验收标准"), "{s2}");
         assert_ne!(s, s2);
     }

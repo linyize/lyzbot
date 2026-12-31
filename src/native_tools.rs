@@ -24,6 +24,7 @@ pub const NATIVE_NAMES: &[&str] = &[
     "ssh_exec",
     "approve_echo",
     "macos",
+    "record_lesson",
 ];
 
 /// 内置工具的 ToolDef 列表（macos 只在 macOS 目标上注册）
@@ -143,6 +144,32 @@ pub fn defs() -> Vec<ToolDef> {
             protocol: crate::tools::TOOL_PROTOCOL,
             native: true,
         },
+        ToolDef {
+            name: "record_lesson".into(),
+            description: "把这轮踩的坑记成一条「经验教训」（跨集群共享的故障志，持久化到 <data_dir>/lessons/，集群可拉取导出）：写清现象/经过/根因/修法。同 title 再记录 = 更新同一条（只传要补的字段，其余沿用旧值，例如之后补 fix 或改 status=fixed）。踩了有教学价值的坑（绕了半天才定位、换方案才修好、环境/版本陷阱、工具/命令的坑）就记，别只留在会话里。".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "一句话标题（同 title 归一化后为同一条；必填）"},
+                    "symptom": {"type": "string", "description": "现象：报错/表现是什么"},
+                    "process": {"type": "string", "description": "经过：怎么排查的、试了什么、哪条路走不通"},
+                    "root_cause": {"type": "string", "description": "分析/根因：为什么"},
+                    "fix": {"type": "string", "description": "结论/修法/绕过方案"},
+                    "status": {"type": "string", "enum": ["open", "fixed", "workaround", "wontfix"], "description": "当前状态（默认 open；已解决就 fixed）"},
+                    "severity": {"type": "string", "enum": ["low", "medium", "high"], "description": "严重度（默认 medium）"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "标签（最多 8 个）"},
+                    "fingerprint": {"type": "string", "description": "可选：关联 incidents 的 12 位指纹（lyzbot incidents 里看得到）"},
+                    "session": {"type": "string", "description": "可选：会话标识（会脱敏成前缀）"}
+                },
+                "required": ["title"]
+            }),
+            command: vec![],
+            needs_approval: false,
+            deferred: false,
+            mcp: None,
+            protocol: crate::tools::TOOL_PROTOCOL,
+            native: true,
+        },
     ];
     if cfg!(target_os = "macos") {
         v.push(ToolDef {
@@ -200,6 +227,7 @@ pub async fn call(name: &str, args: &Value) -> Result<String, String> {
             sarg(args, "x")
         )),
         "macos" => macos(args).await,
+        "record_lesson" => record_lesson(args),
         _ => Err(format!("未知内置工具: {name}")),
     }
 }
@@ -1107,6 +1135,33 @@ async fn macos(args: &Value) -> Result<String, String> {
 }
 
 // ───────────────────────── 单测 ─────────────────────────
+
+
+/// record_lesson 内置工具：写一条经验教训（lessons.rs）
+fn record_lesson(args: &Value) -> Result<String, String> {
+    let input = crate::lessons::LessonInput {
+        title: sarg(args, "title").to_string(),
+        status: sarg(args, "status").to_string(),
+        severity: sarg(args, "severity").to_string(),
+        tags: crate::lessons::parse_tags(args, "tags"),
+        fingerprint: sarg(args, "fingerprint").to_string(),
+        symptom: sarg(args, "symptom").to_string(),
+        process: sarg(args, "process").to_string(),
+        root_cause: sarg(args, "root_cause").to_string(),
+        fix: sarg(args, "fix").to_string(),
+        session: sarg(args, "session").to_string(),
+        role: "agent".to_string(),
+    };
+    let l = crate::lessons::record_lesson(&crate::config::data_dir(), &input)?;
+    Ok(format!(
+        "已记录 lesson [{}|{}] {}（id={}，共 {} 个字；同 title 再调可补 fix/改 status）",
+        l.status,
+        l.severity,
+        l.title,
+        l.id,
+        l.title.chars().count() + l.symptom.chars().count() + l.process.chars().count() + l.root_cause.chars().count() + l.fix.chars().count()
+    ))
+}
 
 #[cfg(test)]
 mod tests {

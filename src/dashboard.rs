@@ -418,6 +418,7 @@ fn proxy_allowed(path: &str) -> bool {
             | "/api/tools"
             | "/api/env"
             | "/api/incidents"
+            | "/api/lessons"
     ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"))
 }
 
@@ -1571,6 +1572,7 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/tools" => api_tools(ctx, q),
         "/api/env" => api_env(q),
         "/api/incidents" => api_incidents(ctx, q),
+        "/api/lessons" => api_lessons(ctx, q),
         "/api/cron/run-result" => api_cron_run_result(ctx, q),
         "/api/model" => api_model(ctx, q),
         "/api/approvals" => api_approvals(ctx, q),
@@ -2641,6 +2643,17 @@ fn api_incidents(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     Resp::json(&crate::incidents::summary_json(&dir, days, limit))
 }
 
+/// 本机经验教训（踩坑的经过+分析）；`?days=30&limit=200`
+fn api_lessons(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let prof = prof_param(ctx, q);
+    let Some(dir) = prof_dir(ctx, &prof) else {
+        return prof_reject(&prof);
+    };
+    let days = query_get(q, "days").and_then(|v| v.parse::<u64>().ok()).unwrap_or(30);
+    let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 500);
+    Resp::json(&crate::lessons::summary_json(&dir, days, limit))
+}
+
 /// 集群级故障导出：本机 + nodes.toml 直连节点 + 组网链路节点，各自拉 `/api/incidents`，
 /// 合并成 `{nodes:[{node,ok,groups|error}], merged:[跨节点按 fingerprint 合并的组]}`。
 /// 只读；不含对话正文（incident 里只有 kind/role/version/短摘要）。
@@ -2704,6 +2717,54 @@ async fn api_incidents_export(q: &[(String, String)], ctx: &Ctx) -> Resp {
         }
     }
     let mg = crate::incidents::merge_groups(&merged);
+    // 经验教训（lessons）：本机 + 各节点 /api/lessons 拉回合并（同 id 取 updated_ts 最新，nodes 并集）
+    let mut all_lessons: Vec<crate::lessons::Lesson> = crate::lessons::read_all(&ctx.base, days);
+    let local_lessons = all_lessons.clone();
+    let mut lesson_nodes: Vec<serde_json::Value> = vec![json!({
+        "node": "local", "ok": true, "host": crate::link::local_hostname(), "lessons": local_lessons
+    })];
+    let parse_lessons = |body: &str| -> Result<Vec<crate::lessons::Lesson>, String> {
+        let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("解析失败: {e}"))?;
+        let g = v.get("lessons").cloned().unwrap_or(json!([]));
+        serde_json::from_value::<Vec<crate::lessons::Lesson>>(g).map_err(|e| format!("lessons 格式错: {e}"))
+    };
+    for n in &ctx.nodes {
+        let Some((host, port, prefix)) = parse_http_url(&n.url) else {
+            lesson_nodes.push(json!({"node": n.name, "ok": false, "error": "url 非法"}));
+            continue;
+        };
+        let target = format!("{prefix}/api/lessons?days={days}&limit={limit}");
+        match node_get(&host, port, &target, &n.token, 5).await {
+            Ok((200, _, body)) => match parse_lessons(&body) {
+                Ok(ls) => {
+                    let sv: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!(null));
+                    let hostname = sv.get("node").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    all_lessons.extend(ls.clone());
+                    lesson_nodes.push(json!({"node": n.name, "ok": true, "host": hostname, "lessons": ls}));
+                }
+                Err(e) => lesson_nodes.push(json!({"node": n.name, "ok": false, "error": e})),
+            },
+            Ok((code, _, _)) => lesson_nodes.push(json!({"node": n.name, "ok": false, "error": format!("HTTP {code}")})),
+            Err(e) => lesson_nodes.push(json!({"node": n.name, "ok": false, "error": e})),
+        }
+    }
+    for c in ctx.links.all() {
+        let target = format!("/api/lessons?days={days}&limit={limit}");
+        match c.request(&target, Duration::from_secs(5)).await {
+            Ok(r) if r.code == 200 => match parse_lessons(&r.body) {
+                Ok(ls) => {
+                    let sv: serde_json::Value = serde_json::from_str(&r.body).unwrap_or(json!(null));
+                    let hostname = sv.get("node").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    all_lessons.extend(ls.clone());
+                    lesson_nodes.push(json!({"node": c.name, "ok": true, "host": hostname, "lessons": ls}));
+                }
+                Err(e) => lesson_nodes.push(json!({"node": c.name, "ok": false, "error": e})),
+            },
+            Ok(r) => lesson_nodes.push(json!({"node": c.name, "ok": false, "error": format!("HTTP {}", r.code)})),
+            Err(e) => lesson_nodes.push(json!({"node": c.name, "ok": false, "error": e})),
+        }
+    }
+    let merged_lessons = crate::lessons::merge_lessons(&all_lessons);
     Resp::json(&json!({
         "schema": crate::incidents::SCHEMA_VERSION,
         "ok": true,
@@ -2712,6 +2773,8 @@ async fn api_incidents_export(q: &[(String, String)], ctx: &Ctx) -> Resp {
         "nodes": nodes_out,
         "merged": mg,
         "kinds": crate::incidents::kind_legend(),
+        "lessons": { "nodes": lesson_nodes, "merged": merged_lessons },
+        "lesson_legend": crate::lessons::legend(),
     }))
 }
 

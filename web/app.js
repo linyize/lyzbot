@@ -1029,7 +1029,11 @@
   // ---------------- 踩坑（incidents） ----------------
   async function loadIncidents() {
     const days = $("inc-days").value;
-    const d = await api(`/api/incidents?days=${encodeURIComponent(days)}&limit=200`);
+    const [d, ld] = await Promise.all([
+      api(`/api/incidents?days=${encodeURIComponent(days)}&limit=200`),
+      api(`/api/lessons?days=${encodeURIComponent(days)}&limit=200`).catch(() => null),
+    ]);
+    renderLessons(ld);
     const gs = (d && d.groups) || [];
     $("inc-summary").textContent = `${d && d.node ? d.node : ""} · 版本 ${(d && d.version) || "-"} · ${d.total || 0} 条 / ${d.uniq || 0} 个指纹（近 ${d.days == 0 ? "全部" : d.days + " 天"}）`;
     if (!gs.length) {
@@ -1049,6 +1053,48 @@
     $("inc-list").innerHTML = `<table><tr><th>次数</th><th>类型</th><th>角色</th><th>指纹</th><th>最近</th><th>样例</th></tr>${
       rows || '<tr><td colspan="6" class="empty">（无）</td></tr>'
     }</table>`;
+  }
+
+  function renderLessons(ld) {
+    const ls = (ld && ld.lessons) || [];
+    if (!ld) {
+      $("inc-lessons-summary").textContent = "";
+      $("inc-lessons-list").innerHTML = '<div class="empty">（无法获取经验教训）</div>';
+      return;
+    }
+    const c = ld.counts || {};
+    $("inc-lessons-summary").textContent = `${ld.node || ""} · 共 ${ld.total || 0} 条（open ${c.open || 0} / fixed ${
+      c.fixed || 0
+    } / workaround ${c.workaround || 0} / wontfix ${c.wontfix || 0}）`;
+    if (!ls.length) {
+      $("inc-lessons-list").innerHTML = '<div class="empty">（没有经验记录）</div>';
+      return;
+    }
+    const rows = ls
+      .map((l) => {
+        const sev = l.severity === "high" ? "🔴" : l.severity === "low" ? "⚪" : "🟠";
+        const st = l.status === "fixed" ? "✅" : l.status === "workaround" ? "🩹" : l.status === "wontfix" ? "🚫" : "❗";
+        const body = [
+          ["现象", l.symptom],
+          ["经过", l.process],
+          ["根因", l.root_cause],
+          ["修法", l.fix],
+        ]
+          .filter(([, v]) => v && v.trim())
+          .map(([k, v]) => `<div style="margin:4px 0"><b>${k}：</b><br>${esc(v).replace(/\n/g, "<br>")}</div>`)
+          .join("");
+        const meta = [
+          l.tags && l.tags.length ? `标签: ${esc(l.tags.join(", "))}` : "",
+          l.fingerprint ? `指纹: <span class="mono">${esc(l.fingerprint)}</span>` : "",
+          (l.nodes && l.nodes.length ? l.nodes : [l.node]).filter(Boolean).join(",") ? `节点: ${esc((l.nodes && l.nodes.length ? l.nodes : [l.node]).join(","))}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<tr><td>${st} ${esc(l.status)}<br>${sev} ${esc(l.severity)}</td><td>${esc(l.title)}</td><td class="dim" style="white-space:normal">${meta}</td><td class="dim">${fmtTime(l.updated_ts)}</td></tr>
+        <tr><td colspan="4" style="white-space:normal"><details><summary>展开经过/分析</summary>${body || '<span class="dim">（无正文）</span>'}</details></td></tr>`;
+      })
+      .join("");
+    $("inc-lessons-list").innerHTML = `<table><tr><th>状态</th><th>标题</th><th>标签/指纹/节点</th><th>更新</th></tr>${rows}</table>`;
   }
 
   async function exportIncidents() {
@@ -1071,7 +1117,8 @@
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     const ns = data.nodes || [];
-    toast(`已导出：${(data.merged || []).length} 个指纹 / ${ns.length} 个节点（${ns.filter((x) => x.ok).length} 成功）`);
+    const nl = (data.lessons && data.lessons.merged) || [];
+    toast(`已导出：${(data.merged || []).length} 个指纹 + ${nl.length} 条经验教训 / ${ns.length} 个节点（${ns.filter((x) => x.ok).length} 成功）`);
   }
 
   // ---------------- 日志 ----------------

@@ -1,0 +1,671 @@
+//! 经验教训（lessons）：踩坑的经过 + 分析，跨集群共享的「故障志」。
+//!
+//! 与 incidents 互补：incident 是自动采集的**现象**（指纹/次数/节点），
+//! lesson 是模型/人写的**经过、根因、修法**，可通过 `fingerprint` 关联到 incident 指纹。
+//!
+//! 存储：`<data_dir>/lessons/lessons.jsonl`（append-only，多进程并发安全）+ 可读副本
+//! `<data_dir>/lessons/md/<id>.md`（每次记录覆盖）。不含对话正文/凭据（session 一律脱敏）。
+//!
+//! 结构（schema=1）：`{id, ts, updated_ts, node, nodes, version, role, status, severity,
+//! tags[], fingerprint, title, symptom, process, root_cause, fix, session}`
+//! - `id` = md5(规范化 title) 前 12 hex：同 title 再记录 = 更新（保留首次 ts，更新 updated_ts）；
+//! - `status`: open | fixed | workaround | wontfix（默认 open）
+//! - `severity`: low | medium | high（默认 medium）
+//! - 更新时只覆盖非空字段，空字段沿用旧值（先标 open 记录经过，之后补 fix/status 不用重写全文）。
+
+use serde::{Deserialize, Serialize};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// 各正文字段截断上限（字符）
+pub const MAX_FIELD_CHARS: usize = 4000;
+pub const MAX_TITLE_CHARS: usize = 200;
+
+pub const STATUSES: &[&str] = &["open", "fixed", "workaround", "wontfix"];
+pub const SEVERITIES: &[&str] = &["low", "medium", "high"];
+
+// ───────────────────────── 记录结构 ─────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Lesson {
+    #[serde(default)]
+    pub id: String,
+    /// 首次记录时间
+    #[serde(default)]
+    pub ts: u64,
+    /// 最近更新时间
+    #[serde(default)]
+    pub updated_ts: u64,
+    #[serde(default)]
+    pub node: String,
+    /// 参与节点（跨节点合并时并集）
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 关联 incidents 指纹（可空）
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub title: String,
+    /// 现象
+    #[serde(default)]
+    pub symptom: String,
+    /// 经过（怎么排查的、试了什么）
+    #[serde(default)]
+    pub process: String,
+    /// 分析/根因
+    #[serde(default)]
+    pub root_cause: String,
+    /// 结论/修法/绕过
+    #[serde(default)]
+    pub fix: String,
+    /// 会话标识（脱敏，只留前缀）
+    #[serde(default)]
+    pub session: String,
+}
+
+/// `record_lesson` 入参（各字段都可省略，title 必填）
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LessonInput {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub symptom: String,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub root_cause: String,
+    #[serde(default)]
+    pub fix: String,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub role: String,
+}
+
+// ───────────────────────── 路径 / 工具 ─────────────────────────
+
+pub fn lessons_dir(base: &Path) -> PathBuf {
+    base.join("lessons")
+}
+
+pub fn jsonl_path(base: &Path) -> PathBuf {
+    lessons_dir(base).join("lessons.jsonl")
+}
+
+pub fn md_path(base: &Path, id: &str) -> PathBuf {
+    lessons_dir(base).join("md").join(format!("{id}.md"))
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn clamp(s: &str, max: usize) -> String {
+    let t: String = s.trim().chars().take(max).collect();
+    t
+}
+
+/// 规范化 title（小写 + 空白折叠），用于同坑去重指纹
+fn norm_title(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// lesson id：md5(规范化 title) 前 12 hex（同 title 再记 = 更新同一条）
+pub fn lesson_id(title: &str) -> String {
+    use md5::{Digest, Md5};
+    let d = format!("{:x}", Md5::digest(norm_title(title).as_bytes()));
+    d[..12].to_string()
+}
+
+fn norm_status(s: &str) -> Option<String> {
+    let v = s.trim().to_lowercase();
+    if v.is_empty() {
+        return None;
+    }
+    if STATUSES.contains(&v.as_str()) {
+        Some(v)
+    } else {
+        Some(v) // 未知值保留原样（向后兼容），仅校验用
+    }
+}
+
+// ───────────────────────── 写入 ─────────────────────────
+
+/// 写一条 lesson（同 title 已有 → 更新：保留首次 ts，非空字段覆盖，空字段沿用旧值）。
+/// 返回写入后的完整记录。失败（title 为空 / 没有任何正文）返回 Err 原因。
+pub fn record_lesson(base: &Path, input: &LessonInput) -> Result<Lesson, String> {
+    let title = clamp(&input.title, MAX_TITLE_CHARS);
+    if title.is_empty() {
+        return Err("title 不能为空".into());
+    }
+    let symptom = clamp(&input.symptom, MAX_FIELD_CHARS);
+    let process = clamp(&input.process, MAX_FIELD_CHARS);
+    let root_cause = clamp(&input.root_cause, MAX_FIELD_CHARS);
+    let fix = clamp(&input.fix, MAX_FIELD_CHARS);
+    if symptom.is_empty() && process.is_empty() && root_cause.is_empty() && fix.is_empty() {
+        return Err("至少要给 symptom / process / root_cause / fix 之一".into());
+    }
+    let id = lesson_id(&title);
+    let now = now_unix();
+    let old = read_all(base, 0).into_iter().find(|l| l.id == id);
+    let mut tags: Vec<String> = input
+        .tags
+        .iter()
+        .map(|t| clamp(t, 32))
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .collect();
+    tags.dedup();
+    if !tags.is_empty() {
+        tags.sort();
+        tags.dedup();
+    }
+    let existing_tag_pick = |cond: bool, newv: String, oldv: &str, fallback: &str| -> String {
+        if cond && !newv.is_empty() {
+            newv
+        } else if !oldv.is_empty() {
+            oldv.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    let (old_ts, old_status, old_sev, old_tags, old_sym, old_proc, old_rc, old_fix, old_fp, old_sess) =
+        match &old {
+            Some(o) => (
+                o.ts,
+                o.status.clone(),
+                o.severity.clone(),
+                o.tags.clone(),
+                o.symptom.clone(),
+                o.process.clone(),
+                o.root_cause.clone(),
+                o.fix.clone(),
+                o.fingerprint.clone(),
+                o.session.clone(),
+            ),
+            None => Default::default(),
+        };
+    let status = {
+        let v = norm_status(&input.status).unwrap_or_default();
+        existing_tag_pick(!v.is_empty(), v, &old_status, "open")
+    };
+    let severity = {
+        let v = input.severity.trim().to_lowercase();
+        existing_tag_pick(!v.is_empty(), v, &old_sev, "medium")
+    };
+    let lesson = Lesson {
+        id: id.clone(),
+        ts: if old_ts > 0 { old_ts } else { now },
+        updated_ts: now,
+        node: crate::link::local_hostname(),
+        nodes: {
+            let mut n = vec![crate::link::local_hostname()];
+            if let Some(o) = &old {
+                for x in &o.nodes {
+                    if !n.contains(x) {
+                        n.push(x.clone());
+                    }
+                }
+            }
+            n
+        },
+        version: crate::update::current_version().to_string(),
+        role: input.role.trim().to_string(),
+        status,
+        severity,
+        tags: if tags.is_empty() { old_tags } else { tags },
+        fingerprint: existing_tag_pick(
+            !input.fingerprint.trim().is_empty(),
+            clamp(&input.fingerprint, 40),
+            &old_fp,
+            "",
+        ),
+        title: title.clone(),
+        symptom: existing_tag_pick(!symptom.is_empty(), symptom, &old_sym, ""),
+        process: existing_tag_pick(!process.is_empty(), process, &old_proc, ""),
+        root_cause: existing_tag_pick(!root_cause.is_empty(), root_cause, &old_rc, ""),
+        fix: existing_tag_pick(!fix.is_empty(), fix, &old_fix, ""),
+        session: {
+            let s = input.session.trim();
+            if s.is_empty() {
+                old_sess
+            } else {
+                crate::incidents::mask_session(s)
+            }
+        },
+    };
+    let p = jsonl_path(base);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let line = serde_json::to_string(&lesson).map_err(|e| format!("序列化失败: {e}"))?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .and_then(|mut f| writeln!(f, "{line}"))
+        .map_err(|e| format!("写 {} 失败: {e}", p.display()))?;
+    // 可读副本（覆盖）
+    let mp = md_path(base, &id);
+    if let Some(dir) = mp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&mp, lesson_markdown(&lesson));
+    Ok(lesson)
+}
+
+/// 一条 lesson 的 Markdown 渲染（导出/可读副本用）
+pub fn lesson_markdown(l: &Lesson) -> String {
+    let mut s = format!("# {}\n\n", l.title);
+    s.push_str(&format!(
+        "- id: `{}` · status: {} · severity: {} · node: {} · updated: {}\n",
+        l.id,
+        l.status,
+        l.severity,
+        l.node,
+        fmt_ts(l.updated_ts)
+    ));
+    if !l.tags.is_empty() {
+        s.push_str(&format!("- tags: {}\n", l.tags.join(", ")));
+    }
+    if !l.fingerprint.is_empty() {
+        s.push_str(&format!("- incident fingerprint: `{}`\n", l.fingerprint));
+    }
+    if !l.version.is_empty() {
+        s.push_str(&format!("- version: {}\n", l.version));
+    }
+    s.push('\n');
+    for (name, body) in [
+        ("现象", &l.symptom),
+        ("经过", &l.process),
+        ("根因", &l.root_cause),
+        ("修法", &l.fix),
+    ] {
+        if !body.trim().is_empty() {
+            s.push_str(&format!("## {name}\n\n{}\n\n", body.trim()));
+        }
+    }
+    s
+}
+
+pub fn fmt_ts(ts: u64) -> String {
+    // 简易 UTC 日期（只用于可读输出，不引时区库）
+    let days = ts / 86400;
+    let (mut y, mut d) = (1970i64, days as i64);
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let yd = if leap { 366 } else { 365 };
+        if d < yd {
+            break;
+        }
+        d -= yd;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let ml = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut m = 0usize;
+    while m < 12 && d >= ml[m] as i64 {
+        d -= ml[m] as i64;
+        m += 1;
+    }
+    format!("{y:04}-{:02}-{:02}", m + 1, d + 1)
+}
+
+// ───────────────────────── 读取 / 合并 ─────────────────────────
+
+/// 读 JSONL（取文件尾 <=MAX_READ_BYTES），按 id 去重保留 updated_ts 最新，按天数过滤
+pub fn read_all(base: &Path, days: u64) -> Vec<Lesson> {
+    let p = jsonl_path(base);
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return vec![];
+    };
+    let mut txt = String::new();
+    if meta.len() > MAX_READ_BYTES {
+        use std::io::{Read, Seek, SeekFrom};
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let start = meta.len() - MAX_READ_BYTES;
+            if f.seek(SeekFrom::Start(start)).is_ok() {
+                let mut buf = Vec::with_capacity(MAX_READ_BYTES as usize);
+                let _ = f.read_to_end(&mut buf);
+                txt = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(i) = txt.find('\n') {
+                    txt = txt[i + 1..].to_string();
+                }
+            }
+        }
+    } else {
+        txt = std::fs::read_to_string(&p).unwrap_or_default();
+    }
+    let mut map: std::collections::HashMap<String, Lesson> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for l in txt.lines().filter_map(|l| serde_json::from_str::<Lesson>(l).ok()) {
+        let mut x = l;
+        if x.id.is_empty() {
+            x.id = lesson_id(&x.title);
+        }
+        if x.updated_ts == 0 {
+            x.updated_ts = x.ts;
+        }
+        if x.nodes.is_empty() && !x.node.is_empty() {
+            x.nodes = vec![x.node.clone()];
+        }
+        match map.get(&x.id) {
+            Some(prev) if prev.updated_ts > x.updated_ts => {}
+            Some(prev) => {
+                // 保留首次 ts（取更早非零者）；nodes 并集
+                let mut y = x.clone();
+                y.ts = if prev.ts > 0 { prev.ts } else { x.ts };
+                for n in &prev.nodes {
+                    if !y.nodes.contains(n) {
+                        y.nodes.push(n.clone());
+                    }
+                }
+                map.insert(x.id.clone(), y);
+            }
+            None => {
+                order.push(x.id.clone());
+                map.insert(x.id.clone(), x);
+            }
+        }
+    }
+    let cutoff = if days == 0 { 0 } else { now_unix().saturating_sub(days.saturating_mul(86400)) };
+    let mut out: Vec<Lesson> = order
+        .into_iter()
+        .filter_map(|k| map.remove(&k))
+        .filter(|l| l.updated_ts >= cutoff)
+        .collect();
+    out.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
+    out
+}
+
+/// 跨节点合并：按 id 去重，正文取 updated_ts 最新的那条，ts 取最小，nodes 并集
+pub fn merge_lessons(all: &[Lesson]) -> Vec<Lesson> {
+    let mut map: std::collections::HashMap<String, Lesson> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for l in all {
+        let mut x = l.clone();
+        if x.id.is_empty() {
+            x.id = lesson_id(&x.title);
+        }
+        if x.updated_ts == 0 {
+            x.updated_ts = x.ts;
+        }
+        if x.nodes.is_empty() && !x.node.is_empty() {
+            x.nodes = vec![x.node.clone()];
+        }
+        match map.get_mut(&x.id) {
+            Some(prev) => {
+                let mut merged_nodes = prev.nodes.clone();
+                for n in &x.nodes {
+                    if !merged_nodes.contains(n) {
+                        merged_nodes.push(n.clone());
+                    }
+                }
+                let ts_min = if prev.ts > 0 && x.ts > 0 { prev.ts.min(x.ts) } else { prev.ts.max(x.ts) };
+                if x.updated_ts > prev.updated_ts {
+                    *prev = x;
+                }
+                prev.ts = if ts_min > 0 { ts_min } else { prev.ts };
+                prev.nodes = merged_nodes;
+                if prev.nodes.is_empty() && !prev.node.is_empty() {
+                    prev.nodes = vec![prev.node.clone()];
+                }
+            }
+            None => {
+                order.push(x.id.clone());
+                map.insert(x.id.clone(), x);
+            }
+        }
+    }
+    let mut out: Vec<Lesson> = order.into_iter().filter_map(|k| map.remove(&k)).collect();
+    out.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
+    out
+}
+
+/// 聚合 JSON（dashboard `/api/lessons` 与 `lyzbot lessons --json` 用）
+pub fn summary_json(base: &Path, days: u64, limit: usize) -> serde_json::Value {
+    let ls = read_all(base, days);
+    let total = ls.len();
+    let count = |s: &str| ls.iter().filter(|l| l.status == s).count();
+    let counts = serde_json::json!({
+        "open": count("open"), "fixed": count("fixed"),
+        "workaround": count("workaround"), "wontfix": count("wontfix"),
+    });
+    let shown: Vec<Lesson> = ls.into_iter().take(limit.max(1)).collect();
+    serde_json::json!({
+        "schema": SCHEMA_VERSION,
+        "ok": true,
+        "node": crate::link::local_hostname(),
+        "version": crate::update::current_version(),
+        "generated_at": now_unix(),
+        "days": days,
+        "total": total,
+        "counts": counts,
+        "lessons": shown,
+        "legend": legend(),
+    })
+}
+
+pub fn legend() -> serde_json::Value {
+    serde_json::json!({
+        "status": STATUSES,
+        "severity": SEVERITIES,
+        "fields": ["id", "ts", "updated_ts", "node", "nodes", "version", "role", "status",
+                   "severity", "tags", "fingerprint", "title", "symptom", "process",
+                   "root_cause", "fix", "session"],
+    })
+}
+
+/// 文本报告（`lyzbot lessons` 用）
+pub fn report_text(base: &Path, days: u64) -> String {
+    let ls = read_all(base, days);
+    if ls.is_empty() {
+        return format!("无经验记录（最近 {days} 天；文件 {}）", jsonl_path(base).display());
+    }
+    let mut out = format!("经验记录 {} 条（最近 {} 天）：\n", ls.len(), if days == 0 { 0 } else { days });
+    for l in &ls {
+        let nodes = if l.nodes.is_empty() { l.node.clone() } else { l.nodes.join(",") };
+        out.push_str(&format!(
+            "\n[{}|{}] {} ({}) node={} updated={}\n",
+            l.status,
+            l.severity,
+            l.title,
+            l.id,
+            nodes,
+            fmt_ts(l.updated_ts)
+        ));
+        if !l.tags.is_empty() {
+            out.push_str(&format!("  tags: {}\n", l.tags.join(", ")));
+        }
+        if !l.fingerprint.is_empty() {
+            out.push_str(&format!("  fingerprint: {}\n", l.fingerprint));
+        }
+        for (name, body) in [("现象", &l.symptom), ("经过", &l.process), ("根因", &l.root_cause), ("修法", &l.fix)] {
+            if !body.is_empty() {
+                out.push_str(&format!("  {name}: {}\n", body.replace('\n', "\n    ")));
+            }
+        }
+    }
+    out
+}
+
+/// 从 LessonInput 解析 tags：接受 JSON 数组或逗号/顿号分隔字符串
+pub fn parse_tags(v: &serde_json::Value, key: &str) -> Vec<String> {
+    match v.get(key) {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split([',', '，', ';', '；'])
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "lyzbot-lesson-{tag}-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn inp(title: &str) -> LessonInput {
+        LessonInput { title: title.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn record_requires_title_and_body() {
+        let d = tmpdir("req");
+        assert!(record_lesson(&d, &inp("")).is_err());
+        assert!(record_lesson(&d, &inp("只有标题")).is_err());
+        let mut i = inp("有正文");
+        i.root_cause = "根因".into();
+        assert!(record_lesson(&d, &i).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn same_title_updates_keeps_ts_and_merges_fields() {
+        let d = tmpdir("upd");
+        let mut a = inp("ROCm 下 llama.cpp 编译失败");
+        a.symptom = "hipcc 报错".into();
+        a.process = "试了两版".into();
+        let l1 = record_lesson(&d, &a).unwrap();
+        assert_eq!(l1.status, "open");
+        assert_eq!(l1.severity, "medium");
+        // 再记同 title（大小写/空白不同+不同分隔符）：只补 fix/status
+        let mut b = inp("  rocm 下 llama.cpp   编译失败 ");
+        b.status = "fixed".into();
+        b.fix = "换 ROCm 6.2".into();
+        let l2 = record_lesson(&d, &b).unwrap();
+        assert_eq!(l2.id, l1.id);
+        assert_eq!(l2.status, "fixed");
+        assert_eq!(l2.symptom, "hipcc 报错", "空字段应沿用旧值");
+        assert_eq!(l2.fix, "换 ROCm 6.2");
+        assert_eq!(l2.ts, l1.ts, "首次 ts 保留");
+        let all = read_all(&d, 0);
+        assert_eq!(all.len(), 1, "同 title 去重为一条");
+        assert!(md_path(&d, &l1.id).is_file());
+        let md = std::fs::read_to_string(md_path(&d, &l1.id)).unwrap();
+        assert!(md.contains("## 现象") && md.contains("## 修法"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn days_filter_and_session_masked() {
+        let d = tmpdir("days");
+        let mut a = inp("很旧的坑");
+        a.process = "x".into();
+        let l = record_lesson(&d, &a).unwrap();
+        // 手工把 jsonl 里该条时间改到 30 天前
+        let p = jsonl_path(&d);
+        let txt = std::fs::read_to_string(&p).unwrap();
+        let old = now_unix() - 30 * 86400;
+        let txt = txt.replace(&format!("\"ts\":{}", l.ts), &format!("\"ts\":{old}"))
+            .replace(&format!("\"updated_ts\":{}", l.updated_ts), &format!("\"updated_ts\":{old}"));
+        std::fs::write(&p, txt).unwrap();
+        assert!(read_all(&d, 7).is_empty());
+        assert_eq!(read_all(&d, 0).len(), 1);
+
+        let mut b = inp("会话脱敏");
+        b.process = "y".into();
+        b.session = "qq:c2c:18E1BDD1SECRET".into();
+        let lb = record_lesson(&d, &b).unwrap();
+        assert_eq!(lb.session, "qq:c2c:…");
+        assert!(!serde_json::to_string(&lb).unwrap().contains("SECRET"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_across_nodes_keeps_newest_body() {
+        let a = Lesson {
+            id: "aaa".into(),
+            ts: 100,
+            updated_ts: 100,
+            node: "A".into(),
+            nodes: vec!["A".into()],
+            status: "open".into(),
+            title: "t".into(),
+            root_cause: "old".into(),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.updated_ts = 200;
+        b.node = "B".into();
+        b.nodes = vec!["B".into()];
+        b.status = "fixed".into();
+        b.root_cause = "new".into();
+        let m = merge_lessons(&[a.clone(), b]);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].root_cause, "new");
+        assert_eq!(m[0].ts, 100, "ts 取最早");
+        assert_eq!(m[0].nodes, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn summary_json_shape() {
+        let d = tmpdir("sum");
+        let mut a = inp("坑一");
+        a.process = "p".into();
+        a.tags = vec!["borrow".into(), "rust".into()];
+        a.fingerprint = "abc123def456".into();
+        record_lesson(&d, &a).unwrap();
+        let j = summary_json(&d, 7, 50);
+        assert_eq!(j["total"], 1);
+        assert_eq!(j["counts"]["open"], 1);
+        assert_eq!(j["lessons"][0]["tags"][0], "borrow");
+        assert_eq!(j["lessons"][0]["fingerprint"], "abc123def456");
+        assert_eq!(j["legend"]["status"][0], "open");
+        let txt = report_text(&d, 7);
+        assert!(txt.contains("坑一") && txt.contains("经过: p"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_tags_accepts_array_and_string() {
+        let v = serde_json::json!({"tags": "a, b，c"});
+        assert_eq!(parse_tags(&v, "tags"), vec!["a", "b", "c"]);
+        let v = serde_json::json!({"tags": ["x", "y"]});
+        assert_eq!(parse_tags(&v, "tags"), vec!["x", "y"]);
+    }
+}

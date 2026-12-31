@@ -22,6 +22,7 @@ mod evidence;
 mod execpolicy;
 mod gate;
 mod incidents;
+mod lessons;
 mod mcp;
 mod outbox;
 mod ctrlframe;
@@ -374,6 +375,15 @@ enum Cmd {
     Incidents {
         /// 只看最近 N 天（0 = 全部）
         #[arg(long, default_value_t = 7)]
+        days: u64,
+        /// 输出 JSON（给脚本/导出用）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 经验教训（踩坑的经过+分析，跨集群共享的故障志）；--json 输出原始 JSON
+    Lessons {
+        /// 只看最近 N 天（0 = 全部）
+        #[arg(long, default_value_t = 30)]
         days: u64,
         /// 输出 JSON（给脚本/导出用）
         #[arg(long)]
@@ -1550,6 +1560,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 println!("{}", serde_json::to_string_pretty(&incidents::summary_json(&base, days, 500))?);
             } else {
                 print!("{}", incidents::report_text(&base, days));
+            }
+        }
+        Cmd::Lessons { days, json } => {
+            let base = config::data_dir();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&lessons::summary_json(&base, days, 500))?);
+            } else {
+                print!("{}", lessons::report_text(&base, days));
             }
         }
         Cmd::Qq { sub } => {
