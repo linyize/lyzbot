@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.19] - 2026-12-31
+
 ### Added
 - **工具启停 + 环境可用性状态（dashboard 设置页）**：`GET /api/tools` 每行增 `source`(native/json/mcp)/`enabled`/`available`/`reason`——可用性做静态环境检查（`ssh_exec`：`machines.json` 是否登记 + ssh 是否在；`web_search`：模型 api_key/`DEEPSEEK_API_KEY` 是否空；JSON 工具：解释器在 PATH + 脚本存在；MCP 标记为依赖 server 可达=未知）；`POST /api/tools/toggle`（`--allow-write`+CSRF+audit `tool_disable`/`tool_enable`）写 `<profile>/tools/.disabled`（每行一个名字，# 注释，去重排序 tmp+rename）；`ToolRegistry::discover` 按名单过滤（native/JSON/MCP 一视同仁，规则文件即时生效、下一轮对话起生效）；设置页新增「工具」表（来源/状态/环境/描述 + 停用/启用按钮）
 - **本机环境采集 + dashboard 环境卡片（`/api/env`）**：`src/env.rs` 采集硬件配置/OS/硬件状态（hostname/OS/内核/运行时长、CPU 型号核数负载占用、内存、磁盘、温度、网卡、lyzbot 版本；GPU 暂 null）。**按需采集 + 60s TTL 缓存**（`ENV_TTL_SECS`，`?refresh=1` 强制重采）——没人看 dashboard 零开销。Linux 纯读 `/proc` `/sys` `statvfs` 零子进程；macOS（sysctl/vm_stat/df）与 Windows（PowerShell CIM）用一次性短子进程兜底，字段缺失=null 不报错。`/api/env` 加入只读代理白名单：`?node=` 与 link 链路即可看远程节点环境；概览页新增「环境信息」卡片区（主机/系统/运行时长/平台/CPU/负载/内存/磁盘/温度/版本）
@@ -610,7 +612,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.18...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.19...HEAD
+[0.5.19]: https://github.com/linyize/lyzbot/compare/v0.5.18...v0.5.19
 [0.5.18]: https://github.com/linyize/lyzbot/compare/v0.5.17...v0.5.18
 [0.5.17]: https://github.com/linyize/lyzbot/compare/v0.5.16...v0.5.17
 [0.5.16]: https://github.com/linyize/lyzbot/compare/v0.5.15...v0.5.16
