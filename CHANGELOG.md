@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-31
+
 ### Added
 - **dashboard markdown 渲染**：聊天/会话详情助手消息渲染 markdown——标题、围栏代码块、有序/无序列表、引用、分隔线、表格（横向滚动容器）、`行内 code`、粗体、斜体、删除线、http(s) 链接；先整体转义再替换（防 XSS，javascript: 链接不生成）；会话摘要卡片长路径自动换行（`overflow-wrap: anywhere`）
 ### Fixed
@@ -676,7 +678,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/linyize/lyzbot/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/linyize/lyzbot/compare/v0.5.24...v0.6.0
 [0.5.24]: https://github.com/linyize/lyzbot/compare/v0.5.23...v0.5.24
 [0.5.23]: https://github.com/linyize/lyzbot/compare/v0.5.22...v0.5.23
