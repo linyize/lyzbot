@@ -161,6 +161,11 @@ fn norm_status(s: &str) -> Option<String> {
 /// 写一条 lesson（同 title 已有 → 更新：保留首次 ts，非空字段覆盖，空字段沿用旧值）。
 /// 返回写入后的完整记录。失败（title 为空 / 没有任何正文）返回 Err 原因。
 pub fn record_lesson(base: &Path, input: &LessonInput) -> Result<Lesson, String> {
+    record_lesson_id(base, input, None)
+}
+
+/// 同 `record_lesson`，但可显式指定 id（更新历史记录时保持原 id，避免 title 与 id 不一致时产生新条目）
+pub fn record_lesson_id(base: &Path, input: &LessonInput, id_override: Option<&str>) -> Result<Lesson, String> {
     let title = clamp(&input.title, MAX_TITLE_CHARS);
     if title.is_empty() {
         return Err("title 不能为空".into());
@@ -172,7 +177,7 @@ pub fn record_lesson(base: &Path, input: &LessonInput) -> Result<Lesson, String>
     if symptom.is_empty() && process.is_empty() && root_cause.is_empty() && fix.is_empty() {
         return Err("至少要给 symptom / process / root_cause / fix 之一".into());
     }
-    let id = lesson_id(&title);
+    let id = id_override.filter(|x| !x.is_empty()).map(|x| x.to_string()).unwrap_or_else(|| lesson_id(&title));
     let now = now_unix();
     let old = read_all(base, 0).into_iter().find(|l| l.id == id);
     let mut tags: Vec<String> = input
@@ -762,6 +767,51 @@ pub async fn run_draft(
     Ok(rep)
 }
 
+
+/// dashboard 写操作用：按 id 改一条已有 lesson 的 status / severity（其余字段保持不变，追加一条更新记录）
+pub fn set_lesson_state(
+    base: &Path,
+    id: &str,
+    status: Option<&str>,
+    severity: Option<&str>,
+) -> Result<Lesson, String> {
+    let cur = read_all(base, 0)
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or_else(|| "未找到该 lesson".to_string())?;
+    let mut inp = LessonInput {
+        title: cur.title.clone(),
+        status: cur.status.clone(),
+        severity: cur.severity.clone(),
+        tags: cur.tags.clone(),
+        fingerprint: cur.fingerprint.clone(),
+        symptom: cur.symptom.clone(),
+        process: cur.process.clone(),
+        root_cause: cur.root_cause.clone(),
+        fix: cur.fix.clone(),
+        session: cur.session.clone(),
+        role: cur.role.clone(),
+    };
+    if let Some(st) = status {
+        let v = st.trim().to_lowercase();
+        if !STATUSES.contains(&v.as_str()) {
+            return Err(format!("status 非法（应为 {}）", STATUSES.join("/")));
+        }
+        inp.status = v;
+    }
+    if let Some(sev) = severity {
+        let v = sev.trim().to_lowercase();
+        if !SEVERITIES.contains(&v.as_str()) {
+            return Err(format!("severity 非法（应为 {}）", SEVERITIES.join("/")));
+        }
+        inp.severity = v;
+    }
+    if status.is_none() && severity.is_none() {
+        return Err("至少给 status 或 severity".into());
+    }
+    record_lesson_id(base, &inp, Some(&cur.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +936,45 @@ mod tests {
         assert_eq!(j["legend"]["status"][0], "open");
         let txt = report_text(&d, 7);
         assert!(txt.contains("坑一") && txt.contains("经过: p"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_lesson_state_updates_status_and_validates() {
+        let d = tmpdir("state");
+        let mut a = inp("状态可改的坑");
+        a.process = "过程".into();
+        let l = record_lesson(&d, &a).unwrap();
+        let l2 = set_lesson_state(&d, &l.id, Some("fixed"), None).unwrap();
+        assert_eq!(l2.status, "fixed");
+        assert_eq!(l2.process, "过程", "其余字段保持");
+        assert_eq!(l2.ts, l.ts);
+        assert!(set_lesson_state(&d, &l.id, Some("bogus"), None).is_err());
+        assert!(set_lesson_state(&d, "000000000000", Some("fixed"), None).is_err());
+        assert!(set_lesson_state(&d, &l.id, None, None).is_err());
+        let l3 = set_lesson_state(&d, &l.id, None, Some("high")).unwrap();
+        assert_eq!(l3.status, "fixed");
+        assert_eq!(l3.severity, "high");
+        assert_eq!(read_all(&d, 0).len(), 1, "更新不产生新条目");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn record_lesson_id_preserves_explicit_id() {
+        let d = tmpdir("idkeep");
+        let mut a = inp("标题甲");
+        a.process = "p".into();
+        let l = record_lesson_id(&d, &a, Some("deadbeef1234")).unwrap();
+        assert_eq!(l.id, "deadbeef1234");
+        // 更新同 id 不产生新条目
+        let mut b = inp("标题甲");
+        b.fix = "f".into();
+        let l2 = record_lesson_id(&d, &b, Some("deadbeef1234")).unwrap();
+        assert_eq!(l2.id, "deadbeef1234");
+        let all = read_all(&d, 0);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].process, "p");
+        assert_eq!(all[0].fix, "f");
         let _ = std::fs::remove_dir_all(&d);
     }
 

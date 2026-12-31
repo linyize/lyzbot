@@ -1090,11 +1090,31 @@
         ]
           .filter(Boolean)
           .join(" · ");
-        return `<tr><td>${st} ${esc(l.status)}<br>${sev} ${esc(l.severity)}</td><td>${esc(l.title)}</td><td class="dim" style="white-space:normal">${meta}</td><td class="dim">${fmtTime(l.updated_ts)}</td></tr>
+        const btnLabel = { fixed: "✅ 标已修复", workaround: "🩹 临时绕过", wontfix: "🚫 不做", open: "❗ 重开" };
+        const btns = WRITE
+          ? `<div style="margin-top:4px">${["fixed", "workaround", "wontfix", "open"]
+              .filter((x) => x !== l.status)
+              .map((x) => `<button class="ls-btn" data-ls-id="${esc(l.id)}" data-ls-status="${x}">${btnLabel[x]}</button>`)
+              .join(" ")}</div>`
+          : "";
+        return `<tr><td>${st} ${esc(l.status)}<br>${sev} ${esc(l.severity)}${btns}</td><td>${esc(l.title)}</td><td class="dim" style="white-space:normal">${meta}</td><td class="dim">${fmtTime(l.updated_ts)}</td></tr>
         <tr><td colspan="4" style="white-space:normal"><details><summary>展开经过/分析</summary>${body || '<span class="dim">（无正文）</span>'}</details></td></tr>`;
       })
       .join("");
     $("inc-lessons-list").innerHTML = `<table><tr><th>状态</th><th>标题</th><th>标签/指纹/节点</th><th>更新</th></tr>${rows}</table>`;
+    $("inc-lessons-list")
+      .querySelectorAll("button.ls-btn")
+      .forEach((b) =>
+        b.addEventListener("click", async () => {
+          try {
+            await post(`/api/lessons/${encodeURIComponent(b.dataset.lsId)}`, { status: b.dataset.lsStatus });
+            toast(`lesson 已更新为 ${b.dataset.lsStatus}`);
+            await loadIncidents();
+          } catch (e) {
+            toast(String(e));
+          }
+        })
+      );
   }
 
   async function exportIncidents() {

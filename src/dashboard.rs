@@ -2860,6 +2860,23 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
                 Err(e) => Resp::err(500, &e),
             }
         }
+        p if p.starts_with("/api/lessons/") => {
+            let id = p["/api/lessons/".len()..].trim_matches('/');
+            if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Resp::err(400, "lesson id 非法");
+            }
+            let status = bv.get("status").and_then(|x| x.as_str());
+            let severity = bv.get("severity").and_then(|x| x.as_str());
+            match crate::lessons::set_lesson_state(&dir, id, status, severity) {
+                Ok(l) => {
+                    dash_audit(&dir, "lesson_update", json!({"id": id, "status": l.status, "severity": l.severity}));
+                    Resp::json(&json!({"ok": true, "lesson": l}))
+                }
+                Err(e) if e.contains("未找到") => Resp::err(404, &e),
+                Err(e) if e.contains("非法") || e.contains("至少") => Resp::err(400, &e),
+                Err(e) => Resp::err(500, &e),
+            }
+        }
         "/api/cron/add" => {
             let cron = bv.get("cron").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let prompt = bv.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string();
