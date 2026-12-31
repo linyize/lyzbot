@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.17] - 2026-12-31
+
 ### Fixed
 - **审批文字回答自锁死锁 → 整个通道进程卡死**（sg-master 企微 0.5.16 现场：审批 pending 时用户回「1」，之后所有消息只停留在「送模型」、审批超时也不生效、线程全等锁）：
   - 根因：QQ/企微/微信三处分发分支 `if let Some(kind) = pend2.lock().await.get(&sess0) { … pend2.lock().await.remove(&sess0) }` —— `if let` 条件里的临时 `MutexGuard` 活到整个块结束，块内重入同一个 tokio Mutex 永不返回
@@ -577,7 +579,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.16...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.17...HEAD
+[0.5.17]: https://github.com/linyize/lyzbot/compare/v0.5.16...v0.5.17
 [0.5.16]: https://github.com/linyize/lyzbot/compare/v0.5.15...v0.5.16
 [0.5.15]: https://github.com/linyize/lyzbot/compare/v0.5.14...v0.5.15
 [0.5.14]: https://github.com/linyize/lyzbot/compare/v0.5.13...v0.5.14
