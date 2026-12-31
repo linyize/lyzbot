@@ -134,6 +134,11 @@ pub struct LinkConn {
 }
 
 impl LinkConn {
+    /// 发一帧任意 JSON（chat 帧 / chat_ev 事件等）
+    pub fn send_value(&self, v: &Value) {
+        let _ = self.tx.send(format!("{}\n", v));
+    }
+
     /// 向对端发只读请求；超时/断开都返回 Err
     pub async fn request(&self, target: &str, timeout: Duration) -> Result<FrameResp, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst).max(1);
@@ -259,8 +264,29 @@ pub fn load_or_create_node_id(dir: &Path) -> Result<String> {
 
 // ---------------- 帧循环 ----------------
 
+/// 测试用：造一条不连网的 LinkConn（返回的 rx 收它发出的帧）
+#[cfg(test)]
+pub fn test_conn(id: &str, name: &str, peer: &str, host: &str) -> (Arc<LinkConn>, mpsc::UnboundedReceiver<String>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let conn = Arc::new(LinkConn {
+        id: id.to_string(),
+        name: name.to_string(),
+        peer: peer.to_string(),
+        host: host.to_string(),
+        tx,
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        last_rx: AtomicU64::new(now_secs()),
+    });
+    (conn, rx)
+}
+
 /// 处理一帧入站请求的异步 handler（由 dashboard 提供：只读分派）
 pub type Handler = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = FrameResp> + Send>> + Send + Sync>;
+
+/// 远程对话帧回调（`t: "chat"` / `"chat_ev"`，由 src/remote_chat.rs 提供）：
+/// hub 侧收 chat_ev 分发到订阅者；节点侧收 chat 命令（open/send/approve/…）跑远程对话
+pub type ChatHandler = Arc<dyn Fn(Arc<LinkConn>, Value) + Send + Sync>;
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -278,8 +304,13 @@ fn ct_eq(a: &str, b: &str) -> bool {
     d == 0
 }
 
-fn handle_frame(conn: &Arc<LinkConn>, v: &Value, handler: &Handler) {
+fn handle_frame(conn: &Arc<LinkConn>, v: &Value, handler: &Handler, chat: &Option<ChatHandler>) {
     match v["t"].as_str().unwrap_or("") {
+        "chat" | "chat_ev" => {
+            if let Some(ch) = chat {
+                ch(conn.clone(), v.clone());
+            }
+        }
         "req" => {
             let id = v["id"].as_u64().unwrap_or(0);
             let path = v["path"].as_str().unwrap_or("").to_string();
@@ -314,7 +345,7 @@ fn handle_frame(conn: &Arc<LinkConn>, v: &Value, handler: &Handler) {
 }
 
 /// 在一条已握手的流上跑帧循环。返回 (LinkConn, 读任务句柄)；读任务结束 = 连接结束
-pub fn spawn_peer<S>(stream: S, id: &str, name: &str, peer: &str, host: &str, handler: Handler) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
+pub fn spawn_peer<S>(stream: S, id: &str, name: &str, peer: &str, host: &str, handler: Handler, chat: Option<ChatHandler>) -> (Arc<LinkConn>, tokio::task::JoinHandle<()>)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -348,7 +379,7 @@ where
                     let s = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
                     conn2.last_rx.store(now_secs(), Ordering::Relaxed);
                     if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                        handle_frame(&conn2, &v, &handler);
+                        handle_frame(&conn2, &v, &handler, &chat);
                     }
                     continue;
                 }
@@ -476,7 +507,8 @@ pub async fn serve_link_listener(
             };
             let peer_s = peer.to_string();
             let handler = crate::dashboard::make_link_handler(ctx.clone());
-            let (conn, reader) = spawn_peer(stream, &id, &name, &peer_s, &host, handler);
+            let chat = Some(crate::remote_chat::hub_dispatcher());
+            let (conn, reader) = spawn_peer(stream, &id, &name, &peer_s, &host, handler, chat);
             if let Some(old) = ctx.links.get(&id) {
                 tracing::warn!(
                     "link 同 id 节点重连替换: id={id} 别名={name} 旧 {}（别名 {} host={}）→ 新 {peer_s}（host={host}）",
@@ -708,7 +740,8 @@ async fn link_client_once(opts: &LinkClientOpts, ctx: &Arc<crate::dashboard::Ctx
     let hub_host = sanitize_host(v["host"].as_str().unwrap_or(""));
     tracing::info!("link 已连上 hub {}（本节点 id={} 别名={}）", opts.to, opts.id, opts.name);
     let handler = crate::dashboard::make_link_handler(ctx.clone());
-    let (conn, reader) = spawn_peer(stream, &hub_id, HUB_NODE_NAME, &opts.to, &hub_host, handler);
+    let chat = Some(crate::remote_chat::node_dispatcher());
+    let (conn, reader) = spawn_peer(stream, &hub_id, HUB_NODE_NAME, &opts.to, &hub_host, handler, chat);
     // 本地 dashboard 也能经这条链路看 hub（别名 hub，键是 hub 的 id）
     ctx.links.insert(conn.clone());
     wait_with_heartbeat(&conn, reader).await;

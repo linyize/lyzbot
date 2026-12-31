@@ -504,6 +504,126 @@ async fn node_get(host: &str, port: u16, path_and_query: &str, token: &str, wait
 /// 最多几跳（node=a:b:c）
 const MAX_HOPS: usize = 3;
 
+// ---------------- 远程对话（组网链路 chat 帧；hub 端） ----------------
+
+/// 按节点名/id 找组网链路连接（远程对话只支持 link 节点）
+fn link_conn_for_node(ctx: &Ctx, name: &str) -> Result<Arc<crate::link::LinkConn>, Resp> {
+    match ctx.links.resolve(name) {
+        crate::link::Resolved::Found(c) => Ok(c),
+        crate::link::Resolved::Ambiguous(list) => Err(Resp::err(
+            400,
+            &format!("节点别名重复: {name} 有 {} 个在线，请改用节点 id", list.len()),
+        )),
+        crate::link::Resolved::None => Err(Resp::err(
+            404,
+            &format!("节点 {name} 不在组网链路上（远程对话只支持 --link-to 连上来的节点）"),
+        )),
+    }
+}
+
+fn chat_conn_for_cid(ctx: &Ctx, cid: &str) -> Result<Arc<crate::link::LinkConn>, Resp> {
+    let Some(node_id) = crate::remote_chat::hub_node_of(cid) else {
+        return Err(Resp::err(404, "未知对话 cid（先 POST /api/node/chat/open）"));
+    };
+    ctx.links.get(&node_id).ok_or_else(|| Resp::err(502, "节点链路已断开"))
+}
+
+/// POST /api/node/chat/open {node} → {cid}；随后 GET /api/node/chat/stream?cid= 收事件
+fn node_chat_open(bv: &Value, ctx: &Ctx) -> Resp {
+    let name = bv.get("node").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if name.is_empty() {
+        return Resp::err(400, "body 需要 {\"node\": \"<节点名或 id>\"}");
+    }
+    let conn = match link_conn_for_node(ctx, name) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let cid = crate::remote_chat::new_cid();
+    crate::remote_chat::hub_open(&cid, &conn.id);
+    conn.send_value(&json!({"t": "chat", "op": "open", "cid": cid}));
+    Resp::json(&json!({"ok": true, "cid": cid, "node": conn.name, "node_id": conn.id}))
+}
+
+/// POST /api/node/chat/send {cid, text}
+fn node_chat_send(bv: &Value, ctx: &Ctx) -> Resp {
+    let cid = bv.get("cid").and_then(|x| x.as_str()).unwrap_or("");
+    if !crate::remote_chat::valid_cid(cid) {
+        return Resp::err(400, "cid 非法");
+    }
+    let text = bv.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    if text.trim().is_empty() {
+        return Resp::err(400, "body 需要 {\"cid\": .., \"text\": \"<消息>\"}");
+    }
+    let conn = match chat_conn_for_cid(ctx, cid) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    conn.send_value(&json!({"t": "chat", "op": "send", "cid": cid, "text": text}));
+    Resp::json(&json!({"ok": true}))
+}
+
+/// POST /api/node/chat/approve {cid, decision: allow_once|allow_always|deny}
+fn node_chat_approve(bv: &Value, ctx: &Ctx) -> Resp {
+    let cid = bv.get("cid").and_then(|x| x.as_str()).unwrap_or("");
+    if !crate::remote_chat::valid_cid(cid) {
+        return Resp::err(400, "cid 非法");
+    }
+    let d = bv.get("decision").and_then(|x| x.as_str()).unwrap_or("");
+    if !matches!(d, "allow_once" | "allow_always" | "deny") {
+        return Resp::err(400, "decision 只能是 allow_once / allow_always / deny");
+    }
+    let conn = match chat_conn_for_cid(ctx, cid) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    conn.send_value(&json!({"t": "chat", "op": "approve", "cid": cid, "decision": d}));
+    Resp::json(&json!({"ok": true}))
+}
+
+/// POST /api/node/chat/close {cid}
+fn node_chat_close(bv: &Value, ctx: &Ctx) -> Resp {
+    let cid = bv.get("cid").and_then(|x| x.as_str()).unwrap_or("");
+    if !crate::remote_chat::valid_cid(cid) {
+        return Resp::err(400, "cid 非法");
+    }
+    if let Ok(conn) = chat_conn_for_cid(ctx, cid) {
+        conn.send_value(&json!({"t": "chat", "op": "close", "cid": cid}));
+    }
+    crate::remote_chat::hub_close(cid);
+    Resp::json(&json!({"ok": true}))
+}
+
+/// GET /api/node/chat/stream?cid= → SSE：把节点 chat_ev 逐个 `data:` 推给网页
+async fn handle_node_chat_sse(mut sock: TcpStream, cid: String) {
+    let Some(mut rx) = crate::remote_chat::hub_take_stream(&cid) else {
+        let r = Resp::err(404, "未知对话 cid（先 POST /api/node/chat/open 再连 stream；stream 只能连一次）");
+        let _ = write_resp(&mut sock, &r, false).await;
+        return;
+    };
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if sock.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(v) => {
+                    if sock.write_all(format!("data: {v}\n\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                if sock.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    crate::remote_chat::hub_close(&cid);
+}
+
 /// 节点代理超时（秒）：默认 5s；`/api/env` 放宽到 30s——Windows 节点冷采集（PowerShell CIM）
 /// 约 6s，5s 必然超时（TTL 过期那次同步重采每个周期复现一次 502「链路不可达: 超时（5s）」）。
 /// 注：节点端 TTL 过期已改 stale-while-revalidate（见 src/env.rs），此超时只为兜住冷采集。
@@ -859,6 +979,15 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
             return;
         }
         handle_sse(sock, ctx, prof).await;
+        return;
+    } else if path == "/api/node/chat/stream" {
+        let cid = query_get(&q, "cid").unwrap_or_default();
+        if !crate::remote_chat::valid_cid(&cid) {
+            let r = Resp::err(400, "cid 非法");
+            let _ = write_resp(&mut sock, &r, head_only).await;
+            return;
+        }
+        handle_node_chat_sse(sock, cid.to_string()).await;
         return;
     } else if let Some(n) = query_get(&q, "node").filter(|n| !n.is_empty() && *n != "local") {
         proxy_node(&path, &q, &ctx, n).await
@@ -1960,6 +2089,11 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
     };
     let bv: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match path {
+        // ---- 远程对话（组网链路 chat 帧；hub 端）----
+        "/api/node/chat/open" => node_chat_open(&bv, ctx),
+        "/api/node/chat/send" => node_chat_send(&bv, ctx),
+        "/api/node/chat/approve" => node_chat_approve(&bv, ctx),
+        "/api/node/chat/close" => node_chat_close(&bv, ctx),
         "/api/pause" => {
             let reason = bv.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let secs = std::time::SystemTime::now()
@@ -4076,6 +4210,79 @@ token_file = "tok.txt"
         assert_eq!(proxy_timeout_secs("/api/env?refresh=1"), 30);
         assert_eq!(proxy_timeout_secs("/api/tools"), 5);
         assert_eq!(proxy_timeout_secs("/api/sessions"), 5);
+    }
+
+    /// 远程对话（hub 端）：open 发 chat 帧并登记订阅；send/approve/close 转发；SSE stream 转发节点 chat_ev
+    #[tokio::test]
+    async fn node_chat_hub_routes_and_stream() {
+        let base = mk_base("node-chat");
+        let ctx = mk_ctx(base.clone(), "tok-nc-123456", true, false);
+        let links = ctx.links.clone();
+        let addr = start_server(ctx).await;
+        let tok = "tok-nc-123456";
+        let csrf =
+            "X-Requested-With: lyzbot-dashboard\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-nc-123456\r\n";
+        // 造一个「在线节点」链路连接（收到帧写进 rx）
+        let (conn, mut rx) = crate::link::test_conn("bbbbbbbb22222222", "winnode", "9.9.9.9:1", "pc-w");
+        links.insert(conn.clone());
+        // open
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"winnode"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let cid = v["cid"].as_str().unwrap().to_string();
+        assert_eq!(cid.len(), 16);
+        let frame: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(frame["t"], "chat");
+        assert_eq!(frame["op"], "open");
+        assert_eq!(frame["cid"], cid.as_str());
+        // send
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/send", csrf, &format!(r#"{{"cid":"{cid}","text":"你好"}}"#)).await;
+        assert_eq!(c, 200, "{b}");
+        let frame: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(frame["op"], "send");
+        assert_eq!(frame["text"], "你好");
+        // approve：非法 decision 400；合法转发
+        let (c, _) = http_req(addr, "POST", "/api/node/chat/approve", csrf, &format!(r#"{{"cid":"{cid}","decision":"yes"}}"#)).await;
+        assert_eq!(c, 400);
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/approve", csrf, &format!(r#"{{"cid":"{cid}","decision":"allow_once"}}"#)).await;
+        assert_eq!(c, 200, "{b}");
+        let frame: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(frame["op"], "approve");
+        assert_eq!(frame["decision"], "allow_once");
+        // 未知 cid / 未知节点 / 非法 cid
+        let (c, _) = http_req(addr, "POST", "/api/node/chat/send", csrf, r#"{"cid":"nosuchcid","text":"x"}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"ghostnode"}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", "/api/node/chat/send", csrf, r#"{"cid":"../x","text":"x"}"#).await;
+        assert_eq!(c, 400);
+        // 节点侧 chat_ev → SSE 转发（先连 SSE，再让节点 dispatcher 推事件）
+        let d = crate::remote_chat::hub_dispatcher();
+        let sse_cid = cid.clone();
+        let ev_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            d(conn.clone(), json!({"t":"chat_ev","cid":sse_cid,"ev":"say","text":"模型在说话"}));
+            d(conn, json!({"t":"chat_ev","cid":sse_cid,"ev":"done","text":"完成"}));
+        });
+        let txt = sse_first_data(addr, &format!("/api/node/chat/stream?cid={cid}&t={tok}")).await;
+        assert!(txt.contains("text/event-stream"), "{txt}");
+        assert!(txt.contains("模型在说话"), "{txt}");
+        ev_task.await.unwrap();
+        // close 后 cid 失效
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/close", csrf, &format!(r#"{{"cid":"{cid}"}}"#)).await;
+        assert_eq!(c, 200, "{b}");
+        let frame: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(frame["op"], "close");
+        let (c, _) = http_req(addr, "POST", "/api/node/chat/send", csrf, &format!(r#"{{"cid":"{cid}","text":"late"}}"#)).await;
+        assert_eq!(c, 404);
+        // 写操作门禁：只读模式 403
+        let base2 = mk_base("node-chat-ro");
+        let addr2 = start_server(mk_ctx(base2.clone(), "tok-nc-ro-1234", false, false)).await;
+        let (c, b2) = http_req(addr2, "POST", "/api/node/chat/open?t=tok-nc-ro-1234", "X-Requested-With: lyzbot-dashboard\r\n", r#"{"node":"x"}"#).await;
+        assert_eq!(c, 403, "{b2}");
+        assert!(b2.contains("--allow-write"), "{b2}");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 
     /// /api/env：本机环境快照（需 token；TTL 内带 cached_age_secs，refresh=1 强制重采）

@@ -1176,6 +1176,7 @@
     subagents: loadSubagents,
     logs: loadLogs,
     settings: loadSettings,
+    chat: loadChat,
   };
   let curTab = "overview";
   let loadedTabs = {};
@@ -1190,6 +1191,144 @@
     }
   }
   document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+  // ---------------- 节点对话（远程对话通道：组网链路 chat 帧） ----------------
+  let chatCid = null;
+  let chatEs = null;
+  let chatBusy = false;
+
+  // 只带 profile，不带 node（POST 带 node 会被服务端当"只读联机"拒绝）
+  function chatPath(path) {
+    return CUR_PROFILE ? path + (path.includes("?") ? "&" : "?") + "profile=" + encodeURIComponent(CUR_PROFILE) : path;
+  }
+  async function chatPost(path, body) {
+    const r = await fetch(chatPath(path), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
+      body: JSON.stringify(body || {}),
+    });
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+    if (!r.ok) throw new Error((data && data.error) || r.status);
+    return data;
+  }
+  // 极简 markdown → HTML（先转义再替换：``` 代码块、`行内`、**粗体**、换行）
+  function mdToHtml(src) {
+    const s = esc(src || "");
+    const parts = s.split(/```/);
+    let out = "";
+    parts.forEach((p, i) => {
+      if (i % 2 === 1) {
+        out += `<pre>${p.replace(/^[a-zA-Z0-9_-]*\n/, "")}</pre>`;
+      } else {
+        out += p
+          .replace(/`([^`]+)`/g, "<code>$1</code>")
+          .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+          .replace(/\n/g, "<br>");
+      }
+    });
+    return out;
+  }
+  function chatAdd(kind, html) {
+    const log = $("chat-log");
+    const d = document.createElement("div");
+    d.className = "chat-msg " + kind;
+    d.innerHTML = html;
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+    return d;
+  }
+  function chatReset(on) {
+    chatBusy = on;
+    const inp = $("chat-input"), btn = $("chat-send");
+    if (inp) inp.disabled = on;
+    if (btn) btn.disabled = on;
+  }
+  async function loadChat() {
+    const sel = $("chat-node");
+    if (!sel) return;
+    const rr = await fetch(chatPath("/api/nodes"), { credentials: "same-origin" });
+    const ns = await rr.json();
+    const links = (ns.nodes || []).filter((n) => n.link);
+    sel.innerHTML = links.length
+      ? links
+          .map(
+            (n) =>
+              `<option value="${esc(n.id || n.name)}">${esc(n.name)}${n.host ? " · " + esc(n.host) : ""}</option>`
+          )
+          .join("")
+      : `<option value="">（无组网节点在线）</option>`;
+  }
+  function chatCloseStream() {
+    if (chatEs) {
+      chatEs.close();
+      chatEs = null;
+    }
+    const cid = chatCid;
+    chatCid = null;
+    if (cid) chatPost("/api/node/chat/close", { cid }).catch(() => {});
+  }
+  async function chatStart() {
+    const node = $("chat-node").value;
+    if (!node) return toast("没有可用的组网节点");
+    chatCloseStream();
+    $("chat-log").innerHTML = "";
+    const r = await chatPost("/api/node/chat/open", { node });
+    chatCid = r.cid;
+    chatAdd("sys", `对话已打开：${esc(r.node || node)}`);
+    const es = new EventSource(chatPath(`/api/node/chat/stream?cid=${encodeURIComponent(r.cid)}`));
+    chatEs = es;
+    es.onmessage = (m) => {
+      let v;
+      try { v = JSON.parse(m.data); } catch (e) { return; }
+      if (v.ev === "opened") chatAdd("sys", `节点会话：<span class="mono">${esc(v.session || "")}</span>`);
+      else if (v.ev === "say") chatAdd("bot", mdToHtml(v.text));
+      else if (v.ev === "tool") chatAdd("tool", `🔧 ${esc(v.names || "")}`);
+      else if (v.ev === "done") { chatAdd("bot", mdToHtml(v.text)); chatReset(false); }
+      else if (v.ev === "error") { chatAdd("err", esc(v.msg || "出错")); chatReset(false); }
+      else if (v.ev === "approval") {
+        const box = chatAdd(
+          "appr",
+          `⚠️ 需要审批：<br>${mdToHtml(v.text || "")}<div class="appr-btns"><button data-d="allow_once">✅ 允许一次</button><button data-d="allow_always">⭐ 始终允许</button><button data-d="deny">❌ 拒绝</button></div>`
+        );
+        box.querySelectorAll("button").forEach((b) =>
+          b.addEventListener("click", async () => {
+            const d = b.dataset.d;
+            box.querySelectorAll("button").forEach((x) => (x.disabled = true));
+            try {
+              await chatPost("/api/node/chat/approve", { cid: chatCid, decision: d });
+              chatAdd("sys", `已答复：${d}`);
+            } catch (e) {
+              toast(String(e));
+            }
+          })
+        );
+      }
+    };
+    es.onerror = () => {
+      if (chatEs === es) chatAdd("err", "事件流断开（可能节点断线）；重新点「开始对话」");
+    };
+  }
+  async function chatSendText() {
+    const inp = $("chat-input");
+    const text = inp.value.trim();
+    if (!text || !chatCid || chatBusy) return;
+    chatAdd("me", mdToHtml(text));
+    inp.value = "";
+    chatReset(true);
+    try {
+      await chatPost("/api/node/chat/send", { cid: chatCid, text });
+    } catch (e) {
+      chatAdd("err", String(e));
+      chatReset(false);
+    }
+  }
+  $("chat-start").addEventListener("click", () => chatStart().catch((e) => toast(String(e))));
+  $("chat-stop").addEventListener("click", () => { chatCloseStream(); chatAdd("sys", "已结束对话"); chatReset(false); });
+  $("chat-send").addEventListener("click", () => chatSendText());
+  $("chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); chatSendText(); } });
   $("btn-pause").addEventListener("click", async () => {
     try {
       const paused = $("btn-pause").dataset.paused === "1";

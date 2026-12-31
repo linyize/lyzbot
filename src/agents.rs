@@ -42,7 +42,7 @@ pub fn spawn_subagent_task(
                 tools: &reg_c,
                 outbox: &outbox_c,
                 bg_jobs: &bg_c,
-                selfheal: false,
+                selfheal: false, observer: None,
                 approve: None,
             };
             ag.run_subagent(Some(&sid), &goal, &ctx, schema.as_ref())
@@ -411,6 +411,8 @@ pub struct Agent<'a> {
     pub approve: Option<&'a crate::approve::Approver>,
     /// 自愈合同模式（cron --selfheal）：system prompt 注入自愈契约 + 工具白名单门禁（见 selfheal_deny）
     pub selfheal: bool,
+    /// 实时事件观察者（远程对话用；None = 不观察）：kind = "say"（模型中间叙述）/"tool"（本轮将调用的工具名）
+    pub observer: Option<&'a (dyn Fn(&str, serde_json::Value) + Send + Sync)>,
 }
 
 /// 自愈合同（cron --selfheal 时注入 system prompt；参考 dsh 跑的「检查→分流→自愈→挂验证」闭环）
@@ -901,6 +903,13 @@ impl<'a> Agent<'a> {
             };
             // 工具执行期间进度也显示本轮工具名（看门狗文案用）
             crate::progress::update(session, pg_turn, (_step + 1) as u32, &last_tool_summary);
+            // 实时事件观察者（远程对话）：中间叙述 + 本轮工具名
+            if let Some(obs) = self.observer {
+                if let Some(t) = reply.content.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    obs("say", serde_json::json!({ "text": t }));
+                }
+                obs("tool", serde_json::json!({ "names": last_tool_summary }));
+            }
             msgs.push(Message::assistant_raw(&reply.message));
             // 工具循环护栏（学 OpenClaw loop-detection）：连续相同调用第 3 次 → 提醒换方法；第 20 次 → 拦截并结束本轮
             let verdicts: Vec<RepeatVerdict> = reply
@@ -5845,6 +5854,7 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             selfheal: None,
+            link: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
@@ -5868,7 +5878,7 @@ mod tests {
         let reg = ToolRegistry::discover(&cfg.tools_dir()).unwrap();
         let outbox = std::sync::Mutex::new(Vec::new());
         let bg = std::sync::Mutex::new(Vec::new());
-        let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, selfheal: false, approve: None };
+        let agent = Agent { cfg: &cfg, store: &st, tools: &reg, outbox: &outbox, bg_jobs: &bg, selfheal: false, observer: None, approve: None };
         // 空历史：force 也返回 None（不触发模型调用）
         assert!(agent.maybe_compact("test:compact", true).await.unwrap().is_none());
         // 只有 1 条消息也不压

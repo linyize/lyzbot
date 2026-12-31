@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+- **远程对话通道（节点对话）**：hub 网页经组网链路对节点 agent 开多轮对话（文本+markdown，不支持多媒体/文件）
+  - 链路帧新增 `t:"chat"`（hub→节点：`open`/`send`/`approve`/`close`，带 `cid`）与 `t:"chat_ev"`（节点→hub：`opened`/`say`/`tool`/`approval`/`done`/`error`）；link 侧 `ChatHandler` 回调 + `LinkConn::send_value`，hub/client 两端接入（`src/link.rs`）
+  - 新模块 `src/remote_chat.rs`：hub 侧订阅表（cid→事件队列，SSE 取走）+ 节点侧对话登记与 worker（串行队列、逐轮 `Config::load`→`Store::open`→`Agent::run`）；session=`link:<cid>` 落在节点本地
+  - **节点侧新权限** `config.toml` `[link] allow_chat = true`（`LinkCfg`，默认关；未开回 `节点未开启远程对话`）
+  - **审批在 hub 网页确认**：`Agent.observer`（新字段，`say`/`tool` 实时事件）+ Approver Prompt 转发为 `approval` 事件，等 `approve` 帧决定（超时拒绝）；`ask_user` 跳过
+  - hub 端点（写操作门禁同现有 POST：own token + `--allow-write` + CSRF）：`POST /api/node/chat/open|send|approve|close`、`GET /api/node/chat/stream?cid=`（SSE，一次性）；dashboard 新「节点对话」标签（节点下拉/聊天记录/markdown 简渲染/审批按钮）
+  - 单测 281→287：`remote_chat`（cid/session 规则、hub 转发、节点未开拒绝、approve 决议、非法帧）、`dashboard::node_chat_hub_routes_and_stream`（open/send/approve/close/SSE 全链路）；两进程实机 e2e：open→opened、send→agent 回复（含 tool 事件）、未开 allow_chat 节点回 error、hub `?node=` 可看节点会话列表
 ## [0.5.21] - 2026-12-31
 
 ### Changed

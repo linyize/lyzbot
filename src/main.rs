@@ -15,6 +15,7 @@ mod ctxplan;
 mod dashboard;
 mod env;
 mod link;
+mod remote_chat;
 mod exec;
 mod evidence;
 mod execpolicy;
@@ -123,7 +124,7 @@ async fn goal_round_turn(cfg: &Arc<config::Config>, session: &str) -> Option<Str
         tools: &reg,
         outbox: &outbox,
         bg_jobs: &bg_jobs,
-        selfheal: false,
+        selfheal: false, observer: None,
         approve: None,
     };
     tracing::info!(%session, round, cap, "/goal 自动续跑第 {round} 轮");
@@ -1090,7 +1091,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let reg = tools::ToolRegistry::discover(&cfg.tools_dir())?;
             let outbox = std::sync::Mutex::new(Vec::new());
             let bg_jobs = std::sync::Mutex::new(Vec::new());
-            let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
+            let agent = agents::Agent { cfg: &cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: None };
             let out = if let Some(q) = exec::parse_btw(&prompt) {
                 if q.is_empty() {
                     exec::BTW_HELP.to_string()
@@ -1795,7 +1796,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: Some(&approver) };
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
                             Err(e) => format!("出错: {e}"),
@@ -2245,7 +2246,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: Some(&approver) };
                         let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
@@ -2688,7 +2689,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             });
                         }
                         let approver = approve::Approver { session: session.clone(), pending: pend3, notify: ntx };
-                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: Some(&approver) };
+                        let agent = agents::Agent { cfg: &cfg3, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: Some(&approver) };
                         let user_text = crate::skills::expand_slash_skill(&cfg3.skills_dir(), inb.content.clone());
                         let mut reply = match agent.run(&session, &user_text).await {
                             Ok(r) => r,
@@ -2782,7 +2783,7 @@ async fn compress_command(cfg: &Arc<config::Config>, session: &str) -> String {
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: None };
     match agent.maybe_compact(session, true).await {
         Ok(Some(info)) => format!("✅ {info}（原文已存档，摘要已生效）"),
         Ok(None) => "没有可压缩的历史（消息太少或摘要为空）".to_string(),
@@ -3107,7 +3108,7 @@ async fn bg_followup(
     let reg = tools::ToolRegistry::discover(&cfg.tools_dir()).ok()?;
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: None };
     let notice = bg_notice_text(job, rc, tail);
     let prompt = if bg_looks_ok(rc) {
         format!("{notice}\n\n（后台任务刚结束，成功。请向用户简洁汇报结论：做了什么、关键数字；可疑的话可看日志核实）")
@@ -3306,7 +3307,7 @@ async fn run_subagent_followup(
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: false, observer: None, approve: None };
     match agent.run(session, &prompt).await {
         Ok(r) => {
             // 结果已整合送达 → 删持久化子代理行（防止重启后重复补送）
@@ -3596,7 +3597,7 @@ async fn exec_cron_job(
     };
     let outbox = std::sync::Mutex::new(Vec::new());
     let bg_jobs = std::sync::Mutex::new(Vec::new());
-    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: row.selfheal, approve: None };
+    let agent = agents::Agent { cfg, store: &store, tools: &reg, outbox: &outbox, bg_jobs: &bg_jobs, selfheal: row.selfheal, observer: None, approve: None };
     // 可选脚本：<data_dir>/scripts/<name>（相对名，拒 .. / 绝对路径）。先跑脚本，stdout 拼进 prompt
     let mut script_out = String::new();
     if !row.script.trim().is_empty() {
@@ -4345,6 +4346,7 @@ mod tests {
             mcp_servers: vec![],
             sandbox: None,
             selfheal: None,
+            link: None,
             approvals_mode: None,
             approve_deny: None,
             denial_breaker_threshold: None,
@@ -4400,7 +4402,7 @@ mod tests {
             tools: &reg,
             outbox: &outbox,
             bg_jobs: &bg,
-            selfheal: false,
+            selfheal: false, observer: None,
             approve: None,
         };
         let session = format!("test:steer:e2e:{}", std::process::id());
@@ -4598,7 +4600,7 @@ mod tests {
             tools: &reg,
             outbox: &outbox,
             bg_jobs: &bg,
-            selfheal: false,
+            selfheal: false, observer: None,
             approve: None,
         };
         let l = ag.builtin_safe("skills_list", "{}").unwrap();

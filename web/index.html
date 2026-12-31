@@ -44,6 +44,7 @@
   <button data-tab="cron">定时任务</button>
   <button data-tab="memory">记忆</button>
   <button data-tab="subagents">子代理</button>
+  <button data-tab="chat">节点对话</button>
   <button data-tab="logs">日志</button>
   <button data-tab="settings">设置</button>
 </nav>
@@ -87,6 +88,22 @@
 
   <section id="tab-settings" class="tab">
     <div id="set-body"></div>
+  </section>
+
+  <section id="tab-chat" class="tab">
+    <div class="row">
+      <label>节点（组网链路）
+        <select id="chat-node"></select>
+      </label>
+      <button id="chat-start">开始对话</button>
+      <button id="chat-stop" class="mini">结束</button>
+    </div>
+    <div id="chat-log"></div>
+    <div class="row">
+      <input id="chat-input" placeholder="输入消息（markdown 文本，Enter 发送）…" style="flex:1" />
+      <button id="chat-send">发送</button>
+    </div>
+    <div class="dim" style="font-size:12px">远程对话经组网链路在节点本机跑 agent（需节点 config.toml 设 <span class="mono">[link] allow_chat = true</span>）；工具审批在网页确认、节点记审计。仅文本/markdown，不支持多媒体文件。</div>
   </section>
 
   <section id="tab-logs" class="tab">

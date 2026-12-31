@@ -142,6 +142,17 @@ lyzbot serve --link-to hub.example.com:8788 --link-name home \
 - 链路节点在 `/api/nodes` 里带 `"link": true`、`"id"`（同 `chain`）、别名 `name`、`host`（客户端主机名）、`peer`（对端 ip:port）、`url` 为空；同 id 重连自动替换旧连接；断开后自动从节点列表摘除
 - 帧格式：换行分隔 JSON（`hello`/`welcome`/`req`/`res`/`ping`/`pong`），单帧上限 8MB；每 20s ping、65s 无入站帧判死
 
+### 远程对话（节点对话：网页 ↔ 节点 agent，经链路 chat 帧）
+
+hub 的 dashboard 新增「节点对话」标签：选一个**组网链路节点**开对话，网页聊天框直接跟节点本机的 lyzbot agent 多轮对话（文本 + markdown，不支持多媒体/文件），回复流式推送（中间叙述 `say` + 工具步骤 `tool` + 最终 `done`）。
+
+- **新权限在节点侧**：节点 `config.toml` 加 `[link] allow_chat = true`（**默认关**）；没开的节点收到 chat 帧直接回 `节点未开启远程对话`。开着 = 授权 hub 经链路在本节点跑 agent 全套工具
+- **帧**（复用 link 长连接，复用 TLS/token 鉴权）：hub→节点 `{"t":"chat","op":"open|send|approve|close","cid":..}`；节点→hub `{"t":"chat_ev","cid":..,"ev":"opened|say|tool|approval|done|error",...}`
+- **审批在 hub 网页确认**，节点侧记审计：危险工具 → 节点 Approver 发 `approval` 事件 → 网页出现「允许一次 / 始终允许 / 拒绝」→ `POST /api/node/chat/approve` 回帧决定（超时按拒绝）。`ask_user` 在远程对话里跳过
+- **会话落在节点本地**：session = `link:<cid>`，hub 上 `?node=<节点>` 走只读代理即可看历史
+- **hub 端端点**（写操作：需 hub 开 `--allow-write` + 本机 dashboard_token + CSRF 头）：`POST /api/node/chat/open {node}` → `{cid}`；`GET /api/node/chat/stream?cid=`（SSE，只能连一次）；`POST /api/node/chat/send {cid,text}`；`POST /api/node/chat/approve {cid,decision}`；`POST /api/node/chat/close {cid}`
+- 仅 link 节点可用（`nodes.toml` 的 HTTP 只读节点没有长连接，不能对话）
+
 ## 工具协议（子进程 JSONL）
 
 `~/.lyzbot/tools/<name>.json`：

@@ -12,6 +12,15 @@ pub struct SelfhealCfg {
     pub allow: Vec<String>,
 }
 
+/// 组网远程对话权限（`[link] allow_chat = true`）：允许 hub 经 TLS 链路向本节点
+/// 发 chat 帧、在本节点跑一个对话（agent 全套工具，审批回传 hub 网页确认并记审计）。
+/// 默认 false：未开启时节点收到 chat 帧直接回「节点未开启远程对话」。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LinkCfg {
+    #[serde(default)]
+    pub allow_chat: bool,
+}
+
 impl SelfhealCfg {
     pub fn effective_allow(&self) -> Vec<String> {
         if self.allow.is_empty() {
@@ -94,6 +103,9 @@ pub struct Config {
     /// 自愈模式（cron --selfheal）动作白名单；未配置时默认 allow=["cron","restart_unit"]
     #[serde(default)]
     pub selfheal: Option<SelfhealCfg>,
+    /// 组网远程对话权限（`[link] allow_chat = true`，默认关）；见 src/remote_chat.rs
+    #[serde(default)]
+    pub link: Option<LinkCfg>,
     /// 审批模式："smart" = 被规则/钩子标记的命令先交给辅助 LLM 复核（APPROVE 放行 / DENY 拒绝 /
     /// ESCALATE 或调用失败仍问用户，学 Hermes approvals.mode=smart）；缺省 / "strict" = 当前行为（命中即问人）
     #[serde(default)]
