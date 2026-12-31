@@ -111,6 +111,7 @@ impl Approver {
             self.session.clone(),
             PendingEntry { tx: done, kind: PendingKind::Approval },
         );
+        tracing::debug!(session = %self.session, "审批 pending 已插入，等用户回答（超时 {}s）", approval_timeout_secs());
         if self
             .notify
             .send(Prompt::Approval { text: prompt.to_string() })
@@ -134,6 +135,7 @@ impl Approver {
             }
             Err(_) => {
                 self.pending.lock().await.remove(&self.session);
+                tracing::info!(session = %self.session, "审批等待超时（{}s），按拒绝处理", approval_timeout_secs());
                 AskOutcome::Timeout
             }
         }
@@ -205,6 +207,59 @@ pub fn multi_prompt_text(question: &str, options: &[String]) -> String {
     }
     s.push_str("\n\n回复编号、选项文字，或你自己的答案。");
     s
+}
+
+/// 通道层把一条入站文字消息当「待答项的回答」消费掉（审批回答 / 选择题 / 多选题 / 自由作答）。
+/// 返回 `Some(reply)`：已消费，调用方把 reply 发回用户并跳过后续正常分发；
+/// 返回 `None`：不是回答（或 pending 已被并发消费），按普通消息继续分发。
+/// `prefix` 只进日志（如 "企微" / "微信"；QQ 传空串）。
+///
+/// ⚠️ 历史 bug（0.5.16 线上卡死根因）：曾写
+/// `if let Some(kind) = pending.lock().await.get(..) { … pending.lock().await.remove(..) }`
+/// —— `if let` 条件里的临时 `MutexGuard` 活到整个块结束，块内再 `lock().await` 同一个
+/// tokio Mutex 永不返回 → 整个通道分发任务永久卡死（审批超时分支同样拿不到锁）。
+/// 必须先把 kind 取到独立变量（语句结束 Guard 即释放）再进 `if let`。改这里前先看本注释。
+pub async fn take_pending_text(
+    pending: &Pending,
+    sess: &str,
+    content: &str,
+    prefix: &str,
+) -> Option<String> {
+    let kind = { pending.lock().await.get(sess).map(|e| e.kind.clone()) };
+    let kind = kind?;
+    match kind {
+        PendingKind::Approval => {
+            let v = approval_answer(content)?;
+            let pend = pending.lock().await.remove(sess)?;
+            tracing::info!(sess = %sess, "{prefix}审批回答: {v:?}");
+            let _ = pend.tx.send(Answer::Decision(v));
+            Some(if matches!(v, Decision::Deny) { "已拒绝。".to_string() } else { "已确认。".to_string() })
+        }
+        PendingKind::Choice { options } => {
+            // 文字回编号 / 选项文字 → 选中；其它文字 → 当自由文本作答
+            if let Some(i) = choice_index(content, &options) {
+                let label = options[i].clone();
+                let pend = pending.lock().await.remove(sess)?;
+                tracing::info!(sess = %sess, "{prefix}文字选择: {label}");
+                let _ = pend.tx.send(Answer::Choice(i));
+                Some(format!("✅ 已选择：{label}"))
+            } else {
+                let free: String = content.trim().chars().take(200).collect();
+                let pend = pending.lock().await.remove(sess)?;
+                tracing::info!(sess = %sess, "{prefix}文字作答(自由): {free}");
+                let _ = pend.tx.send(Answer::Text(free));
+                Some("✅ 已收到你的作答。".to_string())
+            }
+        }
+        PendingKind::Multi { options } => {
+            // 多选/自由文本：下一条文字消息即作答
+            let ans = multi_answer_text(content, &options);
+            let pend = pending.lock().await.remove(sess)?;
+            tracing::info!(sess = %sess, "{prefix}文字作答(多选): {}", content.trim());
+            let _ = pend.tx.send(Answer::Text(ans));
+            Some("✅ 已收到你的作答。".to_string())
+        }
+    }
 }
 
 /// 单选题的文本提示（通道层发送）：❓ 文本选择题
@@ -628,5 +683,93 @@ mod tests {
         // 超长原因截 120 字
         let long = "a".repeat(500);
         assert_eq!(rule_key("terminal", &long).chars().count(), "terminal|".chars().count() + 120);
+    }
+
+    // ── 0.5.16 线上卡死根因回归（sg-master 企微，2026-12-31）────────────────────
+    // 旧实现：`if let Some(kind) = pending.lock().await.get(..) { … pending.lock().await.remove(..) }`
+    // —— if let 条件里的临时 MutexGuard 活到块结束 → 块内重入同一个 tokio Mutex 自锁，
+    // 整个通道分发任务永久卡死（审批超时分支也拿不到锁）。现在统一走 take_pending_text，
+    // 用 1s timeout 包住：若回归成自锁，测试会超时失败而不是挂死。
+    #[tokio::test]
+    async fn take_pending_text_approval_no_deadlock() {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert("s1".to_string(), PendingEntry { tx, kind: PendingKind::Approval });
+        let out = tokio::time::timeout(
+            Duration::from_secs(1),
+            take_pending_text(&pending, "s1", "1", "企微"),
+        )
+        .await;
+        let reply = out.expect("take_pending_text 卡住/自锁（1s 超时）");
+        assert_eq!(reply.as_deref(), Some("已确认。"));
+        assert!(pending.lock().await.get("s1").is_none(), "pend 未消费");
+        match tokio::time::timeout(Duration::from_secs(1), rx).await {
+            Ok(Ok(Answer::Decision(Decision::AllowOnce))) => {}
+            other => panic!("审批等待方没收到 AllowOnce: {other:?}"),
+        }
+        // pending 已空 → 下一条普通消息返回 None（不会被当成回答消费）
+        assert!(take_pending_text(&pending, "s1", "1", "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn take_pending_text_choice_multi_and_fallthrough() {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+
+        // 选择题：文字编号 → 选中
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(
+            "s".to_string(),
+            PendingEntry {
+                tx,
+                kind: PendingKind::Choice { options: vec!["甲".into(), "乙".into()] },
+            },
+        );
+        let rep = tokio::time::timeout(
+            Duration::from_secs(1),
+            take_pending_text(&pending, "s", "2", "企微"),
+        )
+        .await
+        .expect("choice 卡住");
+        assert_eq!(rep.as_deref(), Some("✅ 已选择：乙"));
+        assert!(matches!(rx.await.unwrap(), Answer::Choice(1)));
+        assert!(pending.lock().await.is_empty());
+
+        // 选择题：非编号文字 → 当自由文本作答
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(
+            "s".to_string(),
+            PendingEntry {
+                tx,
+                kind: PendingKind::Choice { options: vec!["甲".into(), "乙".into()] },
+            },
+        );
+        let rep = take_pending_text(&pending, "s", "都不选", "企微").await;
+        assert_eq!(rep.as_deref(), Some("✅ 已收到你的作答。"));
+        assert!(matches!(rx.await.unwrap(), Answer::Text(t) if t == "都不选"));
+
+        // 多选：编号列表 → 选项文字
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(
+            "s".to_string(),
+            PendingEntry {
+                tx,
+                kind: PendingKind::Multi { options: vec!["甲".into(), "乙".into()] },
+            },
+        );
+        let rep = take_pending_text(&pending, "s", "1", "").await;
+        assert_eq!(rep.as_deref(), Some("✅ 已收到你的作答。"));
+        assert!(matches!(rx.await.unwrap(), Answer::Text(t) if t == "甲"));
+
+        // 审批 pending 但用户回的不是答案 → None 且 pend 保留（走正常分发）
+        let (tx, _rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert("s".to_string(), PendingEntry { tx, kind: PendingKind::Approval });
+        assert!(take_pending_text(&pending, "s", "今天天气怎么样", "").await.is_none());
+        assert!(pending.lock().await.get("s").is_some());
     }
 }

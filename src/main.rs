@@ -1663,51 +1663,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                             .await;
                         continue;
                     }
-                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
-                        match kind {
-                            approve::PendingKind::Approval => {
-                                if let Some(v) = approve::approval_answer(&inb.content) {
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "审批回答: {v:?}");
-                                        let _ = pend.tx.send(approve::Answer::Decision(v));
-                                        let _ = c2
-                                            .send(&inb.target, &inb.msg_id, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" })
-                                            .await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Choice { options } => {
-                                // 文字回编号 / 选项文字 → 选中；其它文字 → 当自由文本作答
-                                if let Some(i) = approve::choice_index(&inb.content, &options) {
-                                    let label = options[i].clone();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "文字选择: {label}");
-                                        let _ = pend.tx.send(approve::Answer::Choice(i));
-                                        let _ = c2.send(&inb.target, &inb.msg_id, &format!("✅ 已选择：{label}")).await;
-                                        continue;
-                                    }
-                                } else {
-                                    let free: String = inb.content.trim().chars().take(200).collect();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "文字作答(自由): {free}");
-                                        let _ = pend.tx.send(approve::Answer::Text(free));
-                                        let _ = c2.send(&inb.target, &inb.msg_id, "✅ 已收到你的作答。").await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Multi { options } => {
-                                // 多选/自由文本：下一条文字消息即作答
-                                let ans = approve::multi_answer_text(&inb.content, &options);
-                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                    tracing::info!(%sess0, "文字作答(多选): {}", inb.content.trim());
-                                    let _ = pend.tx.send(approve::Answer::Text(ans));
-                                    let _ = c2.send(&inb.target, &inb.msg_id, "✅ 已收到你的作答。").await;
-                                    continue;
-                                }
-                            }
-                        }
+                    // 待答项文字回答统一走 approve::take_pending_text（内部先取 kind 再进 if let，
+                    // 避免 MutexGuard 临时量跨块持有导致自锁死锁——0.5.16 线上卡死根因）
+                    if let Some(reply) = approve::take_pending_text(&pend2, &sess0, &inb.content, "").await {
+                        let _ = c2.send(&inb.target, &inb.msg_id, &reply).await;
+                        continue;
                     }
                     let cfg3 = cfg2.clone();
                     let c3 = c2.clone();
@@ -2162,48 +2122,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         let _ = c2.respond(&inb.req_id, &format!("本会话运行/排队中的任务: {n} 个")).await;
                         continue;
                     }
-                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
-                        match kind {
-                            approve::PendingKind::Approval => {
-                                if let Some(v) = approve::approval_answer(&inb.content) {
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "企微审批回答: {v:?}");
-                                        let _ = pend.tx.send(approve::Answer::Decision(v));
-                                        let _ = c2.respond(&inb.req_id, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" }).await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Choice { options } => {
-                                // 企微：文字回编号 / 选项文字 → 选中；其它文字 → 自由文本作答
-                                if let Some(i) = approve::choice_index(&inb.content, &options) {
-                                    let label = options[i].clone();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "企微文字选择: {label}");
-                                        let _ = pend.tx.send(approve::Answer::Choice(i));
-                                        let _ = c2.respond(&inb.req_id, &format!("✅ 已选择：{label}")).await;
-                                        continue;
-                                    }
-                                } else {
-                                    let free: String = inb.content.trim().chars().take(200).collect();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "企微文字作答(自由): {free}");
-                                        let _ = pend.tx.send(approve::Answer::Text(free));
-                                        let _ = c2.respond(&inb.req_id, "✅ 已收到你的作答。").await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Multi { options } => {
-                                let ans = approve::multi_answer_text(&inb.content, &options);
-                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                    tracing::info!(%sess0, "企微文字作答(多选): {}", inb.content.trim());
-                                    let _ = pend.tx.send(approve::Answer::Text(ans));
-                                    let _ = c2.respond(&inb.req_id, "✅ 已收到你的作答。").await;
-                                    continue;
-                                }
-                            }
-                        }
+                    // 待答项文字回答统一走 approve::take_pending_text（内部先取 kind 再进 if let，
+                    // 避免 MutexGuard 临时量跨块持有导致自锁死锁——0.5.16 线上卡死根因）
+                    if let Some(reply) = approve::take_pending_text(&pend2, &sess0, &inb.content, "企微").await {
+                        let _ = c2.respond(&inb.req_id, &reply).await;
+                        continue;
                     }
                     let cfg3 = cfg2.clone();
                     let c3 = c2.clone();
@@ -2641,47 +2564,11 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                         let _ = c2.respond(&inb.target, &inb.context_token, &format!("本会话运行/排队中的任务: {n} 个")).await;
                         continue;
                     }
-                    if let Some(kind) = pend2.lock().await.get(&sess0).map(|e| e.kind.clone()) {
-                        match kind {
-                            approve::PendingKind::Approval => {
-                                if let Some(v) = approve::approval_answer(&inb.content) {
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "微信审批回答: {v:?}");
-                                        let _ = pend.tx.send(approve::Answer::Decision(v));
-                                        let _ = c2.respond(&inb.target, &inb.context_token, if matches!(v, approve::Decision::Deny) { "已拒绝。" } else { "已确认。" }).await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Choice { options } => {
-                                if let Some(i) = approve::choice_index(&inb.content, &options) {
-                                    let label = options[i].clone();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "微信文字选择: {label}");
-                                        let _ = pend.tx.send(approve::Answer::Choice(i));
-                                        let _ = c2.respond(&inb.target, &inb.context_token, &format!("✅ 已选择：{label}")).await;
-                                        continue;
-                                    }
-                                } else {
-                                    let free: String = inb.content.trim().chars().take(200).collect();
-                                    if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                        tracing::info!(%sess0, "微信文字作答(自由): {free}");
-                                        let _ = pend.tx.send(approve::Answer::Text(free));
-                                        let _ = c2.respond(&inb.target, &inb.context_token, "✅ 已收到你的作答。").await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            approve::PendingKind::Multi { options } => {
-                                let ans = approve::multi_answer_text(&inb.content, &options);
-                                if let Some(pend) = pend2.lock().await.remove(&sess0) {
-                                    tracing::info!(%sess0, "微信文字作答(多选): {}", inb.content.trim());
-                                    let _ = pend.tx.send(approve::Answer::Text(ans));
-                                    let _ = c2.respond(&inb.target, &inb.context_token, "✅ 已收到你的作答。").await;
-                                    continue;
-                                }
-                            }
-                        }
+                    // 待答项文字回答统一走 approve::take_pending_text（内部先取 kind 再进 if let，
+                    // 避免 MutexGuard 临时量跨块持有导致自锁死锁——0.5.16 线上卡死根因）
+                    if let Some(reply) = approve::take_pending_text(&pend2, &sess0, &inb.content, "微信").await {
+                        let _ = c2.respond(&inb.target, &inb.context_token, &reply).await;
+                        continue;
                     }
                     let cfg3 = cfg2.clone();
                     let c3 = c2.clone();

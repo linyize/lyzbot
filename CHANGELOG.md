@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- **审批文字回答自锁死锁 → 整个通道进程卡死**（sg-master 企微 0.5.16 现场：审批 pending 时用户回「1」，之后所有消息只停留在「送模型」、审批超时也不生效、线程全等锁）：
+  - 根因：QQ/企微/微信三处分发分支 `if let Some(kind) = pend2.lock().await.get(&sess0) { … pend2.lock().await.remove(&sess0) }` —— `if let` 条件里的临时 `MutexGuard` 活到整个块结束，块内重入同一个 tokio Mutex 永不返回
+  - 修法：抽出 `approve::take_pending_text(pending, sess, content, prefix) -> Option<String>`（先把 kind 取到独立变量再进 `if let`；审批/单选/自由文本/多选四种消费逻辑 + 通道日志前缀都在里面），QQ/企微/微信三处统一改调它，顺带消掉三份重复代码
+  - 加固：`Approver::ask()` 插入 pending 加 debug 日志、超时分支加 info 日志；新增 2 个回归单测（`take_pending_text_approval_no_deadlock` 用 1s `tokio::time::timeout` 包住——若回归自锁则超时失败而非挂死；`take_pending_text_choice_multi_and_fallthrough` 覆盖单选/自由文本/多选/非答案不误消费）
+  - 已在本机装二进制并重启 4 个 unit；sg-master 需升级到含本修复的版本
+
 ## [0.5.16] - 2026-12-31
 
 ### Changed
