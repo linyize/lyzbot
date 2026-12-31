@@ -254,6 +254,76 @@
         true
       );
     }
+    // 网络：接口/MAC/IP、网关/DNS、监听端口、当前连接、防火墙
+    const nw = d.network || {};
+    const nif = Array.isArray(nw.interfaces) ? nw.interfaces : [];
+    if (nif.length) {
+      const lines = nif
+        .map((i) => {
+          const st = String(i.state || "").toLowerCase();
+          const up = st === "up";
+          const ips = []
+            .concat(i.ipv4 || [])
+            .concat((i.ipv6 || []).slice(0, 2))
+            .join(", ");
+          return `<div><span class="${up ? "" : "dim"}">${esc(i.name)}</span> <span class="dim">${esc(
+            i.mac || ""
+          )}</span>${ips ? ` · ${esc(ips)}` : ""}${up || !st ? "" : ` <span class="dim">(${esc(st)})</span>`}</div>`;
+        })
+        .join("");
+      add(`网络接口（${nif.length}）`, `<div class="env-scroll">${lines}</div>`, true, true);
+    } else {
+      add("网络接口", "不可用");
+    }
+    if (nw.gateway || (Array.isArray(nw.dns) && nw.dns.length)) {
+      add(
+        "网关 / DNS",
+        `网关 <span class="mono">${esc(nw.gateway || "—")}</span> · DNS <span class="mono dim">${esc(
+          (nw.dns || []).join(", ") || "—"
+        )}</span>`,
+        true,
+        true
+      );
+    }
+    const lis = Array.isArray(nw.listen) ? nw.listen : [];
+    if (lis.length) {
+      const lines = lis
+        .map(
+          (x) =>
+            `<div><span class="mono">${esc(x.addr)}</span> <span class="dim">${esc(x.proto)}${
+              x.proc ? " · " + esc(x.proc) : ""
+            }</span></div>`
+        )
+        .join("");
+      add(`监听端口（${lis.length}）`, `<div class="env-scroll">${lines}</div>`, true, true);
+    }
+    const cn = nw.connections;
+    if (cn && cn.established != null) {
+      const top = (cn.top_remote || []).map((r) => `${r.addr}×${r.count}`).join(" · ");
+      add(
+        "当前连接",
+        `已建立 ${esc(String(cn.established))} 条${top ? ` <span class="dim">· 远端 Top：${esc(top)}</span>` : ""}`,
+        true,
+        true
+      );
+    }
+    const fw = nw.firewall;
+    if (fw) {
+      const parts = [];
+      if (fw.ufw_installed) {
+        const en = fw.ufw_conf_enabled;
+        parts.push(
+          `ufw 已安装（配置 ENABLED=${en == null ? "?" : en}${fw.ufw_user_rules_bytes != null ? `，user.rules ${fw.ufw_user_rules_bytes} 字节` : ""}）`
+        );
+      }
+      if (fw.nftables_conf) parts.push("存在 /etc/nftables.conf");
+      parts.push(
+        fw.iptables_tables == null
+          ? "iptables 表：需 root 查看"
+          : `iptables 表：${(fw.iptables_tables || []).join(",") || "无"}`
+      );
+      add("防火墙", esc(parts.join(" · ")) + `<div class="dim">${esc(fw.note || "")}</div>`, true, true);
+    }
     if (d.lyzbot_version)
       add(
         "lyzbot 版本",

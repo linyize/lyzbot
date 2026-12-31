@@ -5,6 +5,8 @@
 ## [Unreleased]
 
 ### Added
+- **环境信息补网络（`/api/env` → `network`）**：`src/env.rs` 各平台快照新增 `network` 块——Linux 全零子进程：`interfaces`（/sys/class/net + libc `getifaddrs`：名称/MAC/operstate/IPv4+前缀/IPv6，up 优先排序、上限 16）、`gateway`（/proc/net/route 默认路由）、`dns`（/etc/resolv.conf）、`listen`（/proc/net/tcp{,6}·udp{,6} 监听端口 + inode→/proc/*/fd→comm 进程名，上限 48）、`connections`（ESTABLISHED 计数 + 远端 Top8）、`firewall`（ufw 安装/ufw.conf ENABLED/user.rules 字节数、nftables.conf、iptables_tables 需 root；附说明「非 root 只能看开关，细则需 root」）；macOS（ifconfig/netstat -rn/resolv.conf）与 Windows（PowerShell Get-NetAdapter/Get-NetIPConfiguration/Get-NetRoute/DNS）best-effort 兜底（listen/connections/firewall 留空/null）。概览页环境卡片新增：网络接口（多行，state=up 不带标记、其余标 `(down)/(unknown)`，长列表 `.env-scroll` 内部滚动不拉高同排）、网关/DNS、监听端口（addr·proto·进程）、当前连接（已建立 N 条·远端 Top）、防火墙说明；单测 +1（`proc_net_addr_decoding` 解 /proc hex 地址）+ `collect_real_snapshot` 补网络断言（接口 MAC/IPv4、监听非空、connections/firewall 结构），总计 279
+### Added
 - **cron 自愈模式（`--selfheal` / `cron_manage selfheal:true`）**——参考 dsh 运行的「检查→分流→白名单自愈→挂验证」闭环自愈机制，最小落地：
   1. `cron` 表加 `selfheal` 列（SCHEMA_VERSION 4→5，旧库 ALTER 自动迁移）；`lyzbot cron add ... --selfheal`、`cron list` 显示「自愈」、`cron_manage` 增 `selfheal` 参数；`Store::cron_add_ex`
   2. 自愈模式运行：system prompt 注入 `SELFHEAL_CONTRACT`（①检查 ②分流：可自愈动作直接修并写「已自愈：<动作>+<原因>」／其余写「⚠️ 待裁决：问题+根因+建议」一律不执行 ③修完必须用 cron_manage 挂验证任务 ④正常只回「✅ 正常」）
