@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.18] - 2026-12-31
+
 ### Fixed
 - **macOS 复测 0.5.16 的 guard 两项（P1-1/P1-2）+ 测试固定 HOME（P3-1）**：
   - P1-1：`/private/etc`、`/private/var` 是 macOS 上 `/etc` `/var` 的真实路径（符号链接），此前 `rm -rf /private/etc` 等被放行 → `terminal_guard._is_protected` 先把 `/private/<x>` 归一成 `/<x>` 再判；rules.py 的 `_P_SYS`/`_ROOTS`/重定向/`mv` 规则同步加 `(?:private/)?`（ask tier）
@@ -591,7 +593,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.17...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.18...HEAD
+[0.5.18]: https://github.com/linyize/lyzbot/compare/v0.5.17...v0.5.18
 [0.5.17]: https://github.com/linyize/lyzbot/compare/v0.5.16...v0.5.17
 [0.5.16]: https://github.com/linyize/lyzbot/compare/v0.5.15...v0.5.16
 [0.5.15]: https://github.com/linyize/lyzbot/compare/v0.5.14...v0.5.15
