@@ -305,7 +305,7 @@ td.ops button.mini { margin-left: 4px; }
 .env-scroll { max-height: 200px; overflow-y: auto; }
 /* 节点对话 */
 #chat-log { display: flex; flex-direction: column; gap: 8px; padding: 10px; min-height: 220px; max-height: 58vh; overflow-y: auto; border: 1px solid var(--border, #30363d); border-radius: 8px; margin-bottom: 10px; }
-#chat-log:empty::before { content: "选择节点后点「开始对话」"; color: var(--dim); margin: auto; }
+#chat-log:empty::before { content: "选好「对话运行在」后点「开始对话」"; color: var(--dim); margin: auto; }
 .chat-msg { padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; max-width: 90%; line-height: 1.5; }
 .chat-msg.me { align-self: flex-end; background: #1f6feb33; border: 1px solid #1f6feb66; }
 .chat-msg.bot { align-self: flex-start; background: #ffffff10; border: 1px solid #ffffff22; }
