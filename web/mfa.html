@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>lyzbot · 二次验证</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="mfa-wrap">
+  <h2>lyzbot 控制台 · 二次验证</h2>
+  <div class="mfa-box">
+    <p class="dim">登录 dashboard 需要通过虚拟 MFA（TOTP）：输入 6 位验证码进入。</p>
+    <div class="row">
+      <input id="mfa-code" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码" autofocus />
+      <button id="mfa-go">验证</button>
+    </div>
+    <div id="mfa-msg" class="dim"></div>
+  </div>
+</main>
+<script src="/mfa.js"></script>
+</body>
+</html>

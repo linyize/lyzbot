@@ -1323,6 +1323,7 @@
     }
     const cid = chatCid;
     chatCid = null;
+    document.body.classList.remove("chat-live");
     if (cid) chatPost("/api/node/chat/close", { cid }).catch(() => {});
   }
   async function chatStart() {
@@ -1342,6 +1343,7 @@
     }
     if (totpEl) totpEl.value = ""; // 一次性：开了就清掉（同一验证码不可重用）
     chatCid = r.cid;
+    document.body.classList.add("chat-live");
     chatAdd("sys", `对话已打开：${esc(r.node || node)}`);
     const es = new EventSource(chatPath(`/api/node/chat/stream?cid=${encodeURIComponent(r.cid)}`));
     chatEs = es;

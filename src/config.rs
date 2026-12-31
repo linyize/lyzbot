@@ -35,6 +35,11 @@ pub struct DashboardCfg {
     /// 登录 cookie 有效期（天）；默认 30
     #[serde(default)]
     pub cookie_max_age_days: Option<u64>,
+    /// 登录（进入 dashboard 页面）是否必须过虚拟 MFA（TOTP）。
+    /// 不设：节点有 TOTP 密钥（`lyzbot totp init` 生成 <dir>/dashboard_totp.secret）就默认开启；
+    /// true 强制开（没密钥时提示先 init）；false 强制关
+    #[serde(default)]
+    pub login_mfa: Option<bool>,
 }
 
 impl SelfhealCfg {

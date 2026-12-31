@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **dashboard 登录二次验证（虚拟 MFA / TOTP）**：进入 dashboard 页面默认多一道 6 位验证码——有 TOTP 密钥（`lyzbot totp init`）即自动生效（`[dashboard] login_mfa = true/false` 可强制开/关）。流程：`/?t=<token>` 校验后 302 `/mfa`（带 5 分钟 `lyzbot_dash_pending` cookie，不发正式 cookie）→ 输入验证码 POST `/api/login/mfa` → 才发会话 cookie（值 `token.mfa`，裸 token cookie 一律 401）并清 pending；`/api/*?t=` 仍可用但不种 cookie；验码复用 TOTP 限速/防重放/审计（`login_mfa_ok` / `login_mfa_pending`）。流程页 `/mfa` + `/mfa.js`（CSP 兼容，无内联脚本）
+- **dashboard 手机端：会话中对话区占满全屏**：点「开始对话」后 body 加 `chat-live`，窄屏（≤640px）`#tab-chat` 固定 100dvh 全屏覆盖顶栏/标签栏，消息区自适应撑满、输入框 16px 防 iOS 缩放、安全区留白；「结束」后恢复常规布局
 ### Changed
 - **dashboard 只保留一个节点切换（顶部「节点」）**：「节点对话」页不再有自己的下拉，对话对象跟随顶部节点选择——本机=同进程跑（web:<cid>，不用验证码）；组网节点=经链路对端跑（MFA 打开时显示验证码框）；只读 HTTP 节点无链路→「开始对话」禁用并注明原因；切节点会自动关掉正在进行的对话，对话区显示「对话对象：…」；远程只读横幅提示「节点对话」可与该节点对话
 

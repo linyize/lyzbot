@@ -154,6 +154,7 @@ hub 的 dashboard 新增「节点对话」标签：选一个**组网链路节点
 - 全页只有一个节点切换（顶部「节点」），「节点对话」跟随它：选本机 = dashboard 进程内直接跑 agent（session 记 `web:<cid>`，不需要组网/`allow_chat`，也**不要虚拟 MFA 验证码**）；选组网节点 = 经链路在对端执行（开 MFA 时需 6 位码，输入框仅此时显示）；只读 HTTP 节点无链路不能对话（按钮禁用并注明）
 - 组网节点需 link 连接（`nodes.toml` 的 HTTP 只读节点没有长连接，不能对话）
 - **虚拟 MFA（TOTP，可选但推荐）**：`lyzbot totp init` → 把打印的 base32 密钥录进手机验证器（或 otpauth URI）；**密钥文件存在即生效**（也可 `[link] chat_require_mfa = true` 强制）。生效后开新会话必须带 6 位验证码（`POST /api/node/chat/open` body 加 `"totp"`；网页自动出现输入框）；同一 30s 码不可重用（落盘防重放，跨重启）；连错 5 次封 60s 起。删除 `<data_dir>/dashboard_totp.secret` 即关闭；`lyzbot totp verify <code>` 可测试
+- **登录虚拟 MFA（默认开启）**：节点有 TOTP 密钥（`lyzbot totp init`）后，**进入 dashboard 页面本身**也要过一道 6 位验证码（`[dashboard] login_mfa = true/false` 可强制开/关）：`/?t=` → 302 `/mfa`（5 分钟 pending cookie）→ 验码后发会话 cookie（值 `token.mfa`）；裸 token cookie 一律 401；`/api/*?t=` 脚本照常可用但不种 cookie
 - **写操作虚拟 MFA**：`[link] write_require_mfa = true` 或 `touch <data_dir>/dashboard_write_mfa` 后，所有 POST 写操作需请求头 `X-TOTP: <6 位验证码>`（网页自动弹框输入）；失败记审计
 - **token 轮换**：`lyzbot token rotate`（重启 dashboard 生效，旧 cookie 全失效）；登录 cookie 有效期 `[dashboard] cookie_max_age_days`（默认 30）；反代 https（`X-Forwarded-Proto: https`）时 cookie 自动带 `Secure`
 - **安全事件审计**：登录失败/限速封禁/MFA 失败/登录成功/chat_open 记 `<dir>/audit.jsonl`（带 IP）；节点对话发送限速（10s/10 条、单条 32KB 上限）

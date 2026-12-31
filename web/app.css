@@ -273,6 +273,22 @@ pre {
   th, td { padding: 6px 8px; }
   .bar-val { width: 104px; }
   .brand-text .sub { display: none; }
+  /* 会话中：对话区占满手机全屏（覆盖顶栏/标签栏），键盘弹起用 dvh 自适应 */
+  body.chat-live #tab-chat {
+    position: fixed; inset: 0; z-index: 60;
+    display: flex; flex-direction: column;
+    height: 100vh; height: 100dvh; max-height: none;
+    margin: 0; max-width: none;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg); background-image: var(--bg-grad);
+  }
+  body.chat-live #tab-chat #chat-log { flex: 1; min-height: 0; max-height: none; margin-bottom: 0; }
+  body.chat-live #tab-chat > .dim { display: none; }
+  body.chat-live #tab-chat .row { margin-bottom: 8px; }
+  body.chat-live #tab-chat .row:first-child { flex-wrap: nowrap; overflow-x: auto; }
+  body.chat-live #chat-target { white-space: nowrap; flex: none; }
+  body.chat-live #chat-input { font-size: 16px; }
+  body.chat-live { overflow: hidden; }
 }
 
 /* ---------- 表单 / 设置面板 ---------- */
@@ -316,3 +332,10 @@ td.ops button.mini { margin-left: 4px; }
 .chat-msg code { background: #ffffff1a; padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px; }
 .chat-msg pre { background: #ffffff10; padding: 8px; border-radius: 6px; overflow-x: auto; white-space: pre; margin: 6px 0; }
 .chat-msg .appr-btns { display: flex; gap: 8px; margin-top: 8px; }
+
+/* ---------- 登录二次验证（虚拟 MFA）页 ---------- */
+.mfa-wrap { max-width: 420px; margin: 12vh auto 0; padding: 0 16px; }
+.mfa-box { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+.mfa-box .row { margin-bottom: 8px; }
+#mfa-code { font-size: 18px; letter-spacing: 4px; max-width: 170px; flex: none; }
+#mfa-msg { min-height: 20px; font-size: 13px; }

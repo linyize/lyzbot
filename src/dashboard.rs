@@ -31,6 +31,8 @@ use tokio::net::{TcpListener, TcpStream};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
+const MFA_HTML: &str = include_str!("../web/mfa.html");
+const MFA_JS: &str = include_str!("../web/mfa.js");
 
 /// 日志端点允许的 unit 短名
 pub const LOG_UNITS: &[&str] = &["qq", "wecom", "weixin"];
@@ -1027,21 +1029,69 @@ fn login_ok(ip: &std::net::IpAddr) {
 }
 
 /// 从 query / Cookie / Authorization 提取候选 token
-fn extract_tokens(q: &[(String, String)], cookies: &str, auth: &str) -> (Option<String>, bool) {
-    // (候选 token, 是否带了 query token —— 用于决定是否种 cookie)
+fn extract_tokens(q: &[(String, String)], cookies: &str, auth: &str) -> (Option<String>, bool, bool) {
+    // (候选 token, 是否带了 query token —— 用于决定是否种 cookie, 是否来自 cookie)
     let from_q = query_get(q, "t").map(|s| s.to_string());
     if from_q.is_some() {
-        return (from_q, true);
+        return (from_q, true, false);
     }
     if let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
-        return (Some(rest.trim().to_string()), false);
+        return (Some(rest.trim().to_string()), false, false);
     }
     for kv in cookies.split(';') {
         if let Some(v) = kv.trim().strip_prefix("lyzbot_dash=") {
-            return (Some(v.trim().to_string()), false);
+            return (Some(v.trim().to_string()), false, true);
         }
     }
-    (None, false)
+    (None, false, false)
+}
+
+/// 从 Cookie 头取某个 cookie 的值
+fn cookie_val(cookies: &str, name: &str) -> Option<String> {
+    for kv in cookies.split(';') {
+        if let Some(v) = kv.trim().strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// 登录二次验证（虚拟 MFA）是否生效：`[dashboard] login_mfa` 显式开关优先；
+/// 不设时节点有 TOTP 密钥（<dir>/dashboard_totp.secret，`lyzbot totp init` 生成）就默认开启
+fn login_mfa_required(dir: &Path) -> bool {
+    let cfg = crate::config::Config::load()
+        .ok()
+        .and_then(|c| c.dashboard)
+        .and_then(|d| d.login_mfa);
+    match cfg {
+        Some(v) => v,
+        None => crate::totp::secret_path(dir).exists(),
+    }
+}
+
+/// 过了虚拟 MFA 之后的会话 cookie 值（带 .mfa 后缀，与裸 token 区分：
+/// 开启登录 MFA 后，裸 token cookie 一律不认，逼着走一次 /mfa 验证）
+fn dash_session_value(token: &str) -> String {
+    format!("{token}.mfa")
+}
+
+/// 等待输入验证码阶段的临时 cookie 名（5 分钟生命周期）
+const PENDING_COOKIE: &str = "lyzbot_dash_pending";
+
+/// pending cookie 头值（/?t= 校验通过、还没过 MFA）
+fn dash_pending_header(token: &str, secure: bool) -> String {
+    format!(
+        "{PENDING_COOKIE}={token}.pending; HttpOnly; SameSite=Strict; Path=/; Max-Age=300{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// 清除 pending cookie
+fn dash_pending_clear_header(secure: bool) -> String {
+    format!(
+        "{PENDING_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 struct Resp {
@@ -1194,13 +1244,75 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
 
     // 鉴权（所有方法）：本机 dashboard_token，或集群只读 token（cluster_token）
-    let (tok, via_query) = extract_tokens(&q, hget("cookie"), hget("authorization"));
-    let own_ok = tok.as_deref().map(|t| ct_eq(t, &ctx.token)).unwrap_or(false);
+    let (tok, via_query, from_cookie) = extract_tokens(&q, hget("cookie"), hget("authorization"));
+    // 登录二次验证（虚拟 MFA）：开启时 cookie 只认过了 MFA 的会话值（token.mfa），裸 token cookie 不算
+    let mfa_gate = audit_dir.as_deref().map(login_mfa_required).unwrap_or(false);
+    let own_ok = match tok.as_deref() {
+        Some(t) if from_cookie && mfa_gate => ct_eq(t, &dash_session_value(&ctx.token)),
+        Some(t) => ct_eq(t, &ctx.token),
+        None => false,
+    };
     let cluster_ok = ctx
         .cluster_token
         .as_deref()
         .map(|c| tok.as_deref().map(|t| ct_eq(t, c)).unwrap_or(false))
         .unwrap_or(false);
+    // ---- 登录二次验证（虚拟 MFA）端点：未过 MFA 前只认 pending cookie ----
+    // 页面 /?t= → 302 /mfa（带 5 分钟 pending cookie）→ 输 6 位码 POST /api/login/mfa → 发正式会话 cookie（token.mfa）
+    if ctx.ui && method == "GET" && path == "/mfa" {
+        let pending_ok = cookie_val(hget("cookie"), PENDING_COOKIE)
+            .as_deref()
+            .map(|v| ct_eq(v, &format!("{}.pending", ctx.token)))
+            .unwrap_or(false);
+        let session_ok = cookie_val(hget("cookie"), "lyzbot_dash")
+            .as_deref()
+            .map(|v| ct_eq(v, &dash_session_value(&ctx.token)))
+            .unwrap_or(false);
+        let r = if mfa_gate && (pending_ok || session_ok) {
+            Resp::text(200, "text/html; charset=utf-8", MFA_HTML)
+        } else {
+            Resp::text(401, "text/plain; charset=utf-8", "401 需要先通过 /?t=<dashboard_token> 登录")
+        };
+        let _ = write_resp(&mut sock, &r, head_only).await;
+        return;
+    }
+    if ctx.ui && method == "GET" && path == "/mfa.js" {
+        let r = Resp::text(200, "text/javascript; charset=utf-8", MFA_JS);
+        let _ = write_resp(&mut sock, &r, head_only).await;
+        return;
+    }
+    // /mfa 页面要加载 /app.css：未过 MFA 前带着 pending cookie 也放行样式表（无敏感数据）
+    if ctx.ui && method == "GET" && path == "/app.css" {
+        let pending_ok = cookie_val(hget("cookie"), PENDING_COOKIE)
+            .as_deref()
+            .map(|v| ct_eq(v, &format!("{}.pending", ctx.token)))
+            .unwrap_or(false);
+        let session_ok = cookie_val(hget("cookie"), "lyzbot_dash")
+            .as_deref()
+            .map(|v| ct_eq(v, &dash_session_value(&ctx.token)))
+            .unwrap_or(false);
+        if mfa_gate && (pending_ok || session_ok) {
+            let r = Resp::text(200, "text/css; charset=utf-8", APP_CSS);
+            let _ = write_resp(&mut sock, &r, head_only).await;
+            return;
+        }
+    }
+    if method == "POST" && path == "/api/login/mfa" {
+        let r = login_mfa_post(
+            &mut sock,
+            rest,
+            hget("content-length"),
+            hget("cookie"),
+            hget("x-requested-with"),
+            xfp_is_https(hget("x-forwarded-proto")),
+            &ctx,
+            audit_dir.as_deref(),
+            &ip_s,
+        )
+        .await;
+        let _ = write_resp(&mut sock, &r, head_only).await;
+        return;
+    }
     if !own_ok && !cluster_ok {
         if let Some(ip) = &lim_ip {
             login_fail(ip, unix_now());
@@ -1223,12 +1335,31 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     // 只对 UI 角色且本机（非 ?node= 远端）生效；serve 角色无 UI（应 404）、远端节点页（应 400）走原路由
     let remote_node_q = query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false);
     if via_query && own_ok && ctx.ui && !remote_node_q && (path == "/" || path == "/index.html") {
+        let secure = xfp_is_https(hget("x-forwarded-proto"));
+        let session_val = dash_session_value(&ctx.token);
+        if mfa_gate {
+            let has_session = cookie_val(hget("cookie"), "lyzbot_dash")
+                .as_deref()
+                .map(|v| ct_eq(v, &session_val))
+                .unwrap_or(false);
+            if !has_session {
+                if let Some(d) = &audit_dir {
+                    dash_audit(d, "login_mfa_pending", json!({"ip": ip_s}));
+                }
+                let r = Resp::text(302, "text/plain; charset=utf-8", "需要虚拟 MFA 验证码，跳转到 /mfa")
+                    .with_header("Location", "/mfa")
+                    .with_header("Set-Cookie", &dash_pending_header(&ctx.token, secure));
+                let _ = write_resp(&mut sock, &r, head_only).await;
+                return;
+            }
+        }
         if let Some(d) = &audit_dir {
             dash_audit(d, "login_ok", json!({"ip": ip_s, "via": "query_redirect"}));
         }
+        let cookie_v = if mfa_gate { session_val } else { ctx.token.clone() };
         let r = Resp::text(302, "text/plain; charset=utf-8", "已登录，跳转到 /")
             .with_header("Location", "/")
-            .with_header("Set-Cookie", &dash_cookie_header(&ctx.token, xfp_is_https(hget("x-forwarded-proto"))));
+            .with_header("Set-Cookie", &dash_cookie_header(&cookie_v, secure));
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
@@ -1294,13 +1425,73 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     } else {
         route(&path, &q, &ctx)
     };
-    if via_query {
+    if via_query && !mfa_gate {
         resp = resp.with_header(
             "Set-Cookie",
             &dash_cookie_header(&ctx.token, xfp_is_https(hget("x-forwarded-proto"))),
         );
     }
     let _ = write_resp(&mut sock, &resp, head_only).await;
+}
+
+/// POST /api/login/mfa：虚拟 MFA 验证码换正式会话 cookie。
+/// 需要 pending cookie（/?t= 换来的 5 分钟临时 cookie）或已过 MFA 的会话 cookie；CSRF 头同其他写操作。
+async fn login_mfa_post(
+    sock: &mut TcpStream,
+    rest: Vec<u8>,
+    content_len: &str,
+    cookies: &str,
+    csrf: &str,
+    secure: bool,
+    ctx: &Ctx,
+    dir: Option<&Path>,
+    ip: &str,
+) -> Resp {
+    if csrf != CSRF_HEADER_VALUE {
+        return Resp::err(403, "缺少 X-Requested-With: lyzbot-dashboard（CSRF 保护）");
+    }
+    let pending_val = format!("{}.pending", ctx.token);
+    let pending_ok = cookie_val(cookies, PENDING_COOKIE)
+        .as_deref()
+        .map(|v| ct_eq(v, &pending_val))
+        .unwrap_or(false);
+    let session_ok = cookie_val(cookies, "lyzbot_dash")
+        .as_deref()
+        .map(|v| ct_eq(v, &dash_session_value(&ctx.token)))
+        .unwrap_or(false);
+    if !pending_ok && !session_ok {
+        return Resp::err(401, "登录已过期：重新打开 /?t=<dashboard_token>");
+    }
+    let Some(dir) = dir else {
+        return Resp::err(400, "profile 名非法");
+    };
+    if !login_mfa_required(dir) {
+        return Resp::err(403, "未开启登录二次验证（虚拟 MFA）");
+    }
+    let cl: usize = content_len.parse().unwrap_or(0);
+    let Some(body) = read_body(sock, rest, cl).await else {
+        return Resp::err(413, "body 过大或读取失败");
+    };
+    let bv: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let code = bv.get("code").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let now = unix_now();
+    if let Some(wait) = crate::totp::mfa_blocked(now) {
+        dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/login/mfa", "reason": "blocked", "ip": ip}));
+        return Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试"));
+    }
+    let Some(secret) = crate::totp::load_secret(dir) else {
+        return Resp::err(403, "开启了虚拟 MFA 但还没有密钥：先跑 lyzbot totp init 生成");
+    };
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) || crate::totp::verify_step(dir, &secret, &code, now).is_none() {
+        crate::totp::mfa_fail(now);
+        dash_audit(dir, "mfa_fail", json!({"endpoint": "/api/login/mfa", "reason": "bad_code", "ip": ip}));
+        return Resp::err(403, "MFA 验证码错误或已用过（同一个 30s 验证码只能用一次）");
+    }
+    crate::totp::mfa_ok();
+    dash_audit(dir, "login_mfa_ok", json!({"ip": ip}));
+    Resp::json(&json!({ "ok": true }))
+        .with_header("Set-Cookie", &dash_cookie_header(&dash_session_value(&ctx.token), secure))
+        .with_header("Set-Cookie", &dash_pending_clear_header(secure))
 }
 
 // ---------------- GET 路由 ----------------
@@ -3065,15 +3256,16 @@ mod tests {
     #[test]
     fn token_extraction_sources() {
         let q = vec![("t".to_string(), "abc".to_string())];
-        let (t, via_q) = extract_tokens(&q, "", "");
+        let (t, via_q, _) = extract_tokens(&q, "", "");
         assert_eq!(t.as_deref(), Some("abc"));
         assert!(via_q);
-        let (t2, via_q2) = extract_tokens(&[], "a=1; lyzbot_dash=xyz; b=2", "");
+        let (t2, via_q2, c2) = extract_tokens(&[], "a=1; lyzbot_dash=xyz; b=2", "");
         assert_eq!(t2.as_deref(), Some("xyz"));
         assert!(!via_q2);
-        let (t3, _) = extract_tokens(&[], "", "Bearer tok123");
+        assert!(c2);
+        let (t3, _, _) = extract_tokens(&[], "", "Bearer tok123");
         assert_eq!(t3.as_deref(), Some("tok123"));
-        let (t4, _) = extract_tokens(&[], "", "");
+        let (t4, _, _) = extract_tokens(&[], "", "");
         assert!(t4.is_none());
     }
 
@@ -4577,6 +4769,101 @@ token_file = "tok.txt"
         let (c, b) =
             http_req(addr, "POST", "/api/node/chat/open", csrf, &format!(r#"{{"node":"mfanode","totp":"{code}"}}"#)).await;
         assert_eq!(c, 429, "{b}");
+        crate::totp::mfa_ok();
+        crate::totp::reset_replay_state();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 进入 dashboard 的登录二次验证（虚拟 MFA）：有 TOTP 密钥默认开启——
+    /// /?t= → 302 /mfa + 5 分钟 pending cookie（不发正式 cookie）；裸 token cookie 401；
+    /// POST /api/login/mfa 缺 CSRF/错码/无 pending 拒，正确码 → 200 + 会话 cookie（token.mfa）+ 清 pending；
+    /// 会话 cookie 可进页面和 /api/*；/api/status?t= 不再种 cookie（防绕过）；同码重放拒
+    #[tokio::test]
+    async fn dashboard_login_requires_totp_mfa() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _g = TOTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::totp::reset_replay_state();
+        let base = mk_base("login-mfa");
+        let secret = crate::totp::init_secret(&base).unwrap();
+        let tok = "tok-lmfa-123456";
+        let ctx = mk_ctx(base.clone(), tok, true, false);
+        let addr = start_server(ctx).await;
+        async fn raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        }
+        let pending_val = format!("{tok}.pending");
+        let pending = format!("Cookie: lyzbot_dash_pending={pending_val}\r\n");
+        let session = format!("Cookie: lyzbot_dash={tok}.mfa\r\n");
+        // 1) /?t= → 302 /mfa + pending cookie，不发正式会话 cookie
+        let r = raw(addr, &format!("GET /?t={tok} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 302"), "{r}");
+        assert!(r.contains("Location: /mfa\r\n"), "{r}");
+        assert!(
+            r.contains(&format!("lyzbot_dash_pending={pending_val}; HttpOnly; SameSite=Strict; Path=/; Max-Age=300")),
+            "{r}"
+        );
+        assert!(!r.contains(&format!("lyzbot_dash={tok}.mfa")), "验证前不应发会话 cookie: {r}");
+        // 2) pending cookie 能看 /mfa 页面；裸 token cookie 进不了页面/接口
+        let r = raw(addr, &format!("GET /mfa HTTP/1.1\r\nHost: x\r\n{pending}Connection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("mfa.js"), "{r}");
+        let (c, b) = http_req(addr, "GET", "/app.css", &pending, "").await;
+        assert_eq!(c, 200, "pending cookie 应能取 /app.css: {b}");
+        let (c, _) = http_req(addr, "GET", "/", &format!("Cookie: lyzbot_dash={tok}\r\n"), "").await;
+        assert_eq!(c, 401, "裸 token cookie 不应直接放行");
+        let (c, _) = http_req(addr, "GET", "/api/status", &format!("Cookie: lyzbot_dash={tok}\r\n"), "").await;
+        assert_eq!(c, 401, "裸 token cookie 不应能调 API");
+        // 3) 没有 pending cookie → 401；缺 CSRF → 403
+        let api = "/api/login/mfa";
+        let post = |hdr: String, body: String| {
+            format!(
+                "POST {api} HTTP/1.1\r\nHost: x\r\n{hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let j = "Content-Type: application/json\r\n";
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+        let r = raw(addr, &post(format!("{j}{csrf}"), r#"{"code":"123456"}"#.to_string())).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "无 pending cookie 应 401: {r}");
+        let r = raw(addr, &post(format!("{pending}{j}"), r#"{"code":"123456"}"#.to_string())).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "缺 CSRF 应 403: {r}");
+        // 4) 错码 → 403
+        let r = raw(addr, &post(format!("{pending}{j}{csrf}"), r#"{"code":"000000"}"#.to_string())).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "错码应 403: {r}");
+        crate::totp::mfa_ok();
+        // 5) 正确码 → 200 + 会话 cookie（token.mfa）+ 清 pending
+        let rawsec = crate::totp::base32_decode(&secret).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let code = crate::totp::hotp(&rawsec, now / 30, 6);
+        let body = format!(r#"{{"code":"{code}"}}"#);
+        let r = raw(addr, &post(format!("{pending}{j}{csrf}"), body.clone())).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "正确码应 200: {r}");
+        assert!(r.contains(&format!("lyzbot_dash={tok}.mfa; HttpOnly; SameSite=Strict")), "{r}");
+        assert!(r.contains("lyzbot_dash_pending=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"), "{r}");
+        // 6) 会话 cookie 放行页面和 API
+        let (c, b) = http_req(addr, "GET", "/", &session, "").await;
+        assert_eq!(c, 200, "{b}");
+        assert!(b.contains("lyzbot"), "{b}");
+        let (c, _) = http_req(addr, "GET", "/api/status", &session, "").await;
+        assert_eq!(c, 200);
+        // 7) /api/status?t= 仍可用（脚本）但不种 cookie（防绕过 MFA 拿会话）
+        let r = raw(addr, &format!("GET /api/status?t={tok} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(!r.to_lowercase().contains("set-cookie"), "?t= 不应种 cookie: {r}");
+        // 8) 同码重放（再来一次 pending）拒
+        let r = raw(addr, &post(format!("{pending}{j}{csrf}"), body)).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "同码重放应拒: {r}");
         crate::totp::mfa_ok();
         crate::totp::reset_replay_state();
         let _ = std::fs::remove_dir_all(&base);
