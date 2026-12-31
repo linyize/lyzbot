@@ -292,7 +292,12 @@ fn write_private(p: &std::path::Path, content: &str, mode: u32) -> std::io::Resu
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&t, std::fs::Permissions::from_mode(mode));
     }
-    std::fs::rename(&t, p)
+    // Windows 的 rename 不覆盖已存在目标：失败先删再改名
+    if std::fs::rename(&t, p).is_err() {
+        let _ = std::fs::remove_file(p);
+        std::fs::rename(&t, p)?;
+    }
+    Ok(())
 }
 
 /// AES-256-GCM 加密 secret → `enc:v1:<b64>`
@@ -416,7 +421,10 @@ pub fn arm_secret(dir: &std::path::Path, secret: &str) -> std::io::Result<String
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, &p)?;
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&p);
+        std::fs::rename(&tmp, &p)?;
+    }
     Ok(fp)
 }
 
