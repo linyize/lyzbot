@@ -1249,6 +1249,11 @@
   async function loadChat() {
     const sel = $("chat-node");
     if (!sel) return;
+    // 是否要求虚拟 MFA（开了才显示验证码输入框）
+    fetch(chatPath("/api/node/chat/mfa"), { credentials: "same-origin" })
+      .then((r) => r.json())
+      .then((m) => $("chat-totp-wrap").classList.toggle("hidden", !(m && m.required)))
+      .catch(() => {});
     const rr = await fetch(chatPath("/api/nodes"), { credentials: "same-origin" });
     const ns = await rr.json();
     const links = (ns.nodes || []).filter((n) => n.link);
@@ -1275,7 +1280,17 @@
     if (!node) return toast("没有可用的组网节点");
     chatCloseStream();
     $("chat-log").innerHTML = "";
-    const r = await chatPost("/api/node/chat/open", { node });
+    const totpEl = $("chat-totp");
+    const body = { node };
+    if (totpEl && totpEl.value.trim()) body.totp = totpEl.value.trim();
+    let r;
+    try {
+      r = await chatPost("/api/node/chat/open", body);
+    } catch (e) {
+      chatAdd("err", String(e));
+      throw e;
+    }
+    if (totpEl) totpEl.value = ""; // 一次性：开了就清掉（同一验证码不可重用）
     chatCid = r.cid;
     chatAdd("sys", `对话已打开：${esc(r.node || node)}`);
     const es = new EventSource(chatPath(`/api/node/chat/stream?cid=${encodeURIComponent(r.cid)}`));

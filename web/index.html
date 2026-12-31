@@ -95,6 +95,9 @@
       <label>节点（组网链路）
         <select id="chat-node"></select>
       </label>
+      <label id="chat-totp-wrap" class="hidden">虚拟MFA验证码
+        <input id="chat-totp" maxlength="6" inputmode="numeric" placeholder="6 位" style="width:80px" autocomplete="one-time-code" />
+      </label>
       <button id="chat-start">开始对话</button>
       <button id="chat-stop" class="mini">结束</button>
     </div>

@@ -21,8 +21,9 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -528,11 +529,42 @@ fn chat_conn_for_cid(ctx: &Ctx, cid: &str) -> Result<Arc<crate::link::LinkConn>,
     ctx.links.get(&node_id).ok_or_else(|| Resp::err(502, "节点链路已断开"))
 }
 
-/// POST /api/node/chat/open {node} → {cid}；随后 GET /api/node/chat/stream?cid= 收事件
-fn node_chat_open(bv: &Value, ctx: &Ctx) -> Resp {
+/// 开新远程对话是否要求虚拟 MFA（TOTP）：配置 `[link] chat_require_mfa = true` 强制；
+/// 或已跑过 `lyzbot totp init`（<data_dir>/dashboard_totp.secret 存在）
+fn chat_mfa_required(dir: &Path) -> bool {
+    let cfg_on = crate::config::Config::load()
+        .ok()
+        .and_then(|c| c.link)
+        .map(|l| l.chat_require_mfa)
+        .unwrap_or(false);
+    cfg_on || crate::totp::secret_path(dir).exists()
+}
+
+/// POST /api/node/chat/open {node, totp?} → {cid}；随后 GET /api/node/chat/stream?cid= 收事件
+/// 开启了虚拟 MFA（见 chat_mfa_required）时，新会话必须带 body `"totp": "<6 位验证码>"`；
+/// 同一 30s 验证码只能用一次（防重放）；连续错 5 次封 60s 起（防枚举）
+fn node_chat_open(bv: &Value, ctx: &Ctx, dir: &Path) -> Resp {
     let name = bv.get("node").and_then(|x| x.as_str()).unwrap_or("").trim();
     if name.is_empty() {
         return Resp::err(400, "body 需要 {\"node\": \"<节点名或 id>\"}");
+    }
+    if chat_mfa_required(dir) {
+        let now = unix_now();
+        if let Some(wait) = crate::totp::mfa_blocked(now) {
+            return Resp::err(429, &format!("MFA 失败次数过多，请 {wait}s 后再试"));
+        }
+        let Some(secret) = crate::totp::load_secret(dir) else {
+            return Resp::err(403, "开启了虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成");
+        };
+        let code = bv.get("totp").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if code.is_empty() {
+            return Resp::err(403, "需要虚拟 MFA 验证码：body 加 {\"totp\": \"<6 位验证码>\"}");
+        }
+        if crate::totp::verify_step(dir, &secret, code, now).is_none() {
+            crate::totp::mfa_fail(now);
+            return Resp::err(403, "MFA 验证码错误或已用过（同一个 30s 验证码只能用一次）");
+        }
+        crate::totp::mfa_ok();
     }
     let conn = match link_conn_for_node(ctx, name) {
         Ok(c) => c,
@@ -776,6 +808,77 @@ fn ct_eq(a: &str, b: &str) -> bool {
     d == 0
 }
 
+// ---------------- 登录失败限速（防 token 暴力尝试） ----------------
+
+/// 60s 窗口内失败这么多次 → 封
+const LOGIN_FAIL_MAX: u32 = 5;
+const LOGIN_WINDOW_SECS: u64 = 60;
+const LOGIN_BLOCK_BASE_SECS: u64 = 60;
+const LOGIN_BLOCK_MAX_SECS: u64 = 900;
+
+/// ip → (窗口内失败次数, 窗口起点 unix 秒, 封禁到 unix 秒)
+fn login_fails() -> &'static Mutex<HashMap<std::net::IpAddr, (u32, u64, u64)>> {
+    static M: OnceLock<Mutex<HashMap<std::net::IpAddr, (u32, u64, u64)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 客户端标识 IP：优先 X-Forwarded-For 第一项（nginx 反代场景；nginx 默认覆写客户端自带的 XFF），
+/// 否则 TCP peer。**本机回环 + 无 XFF = 本机操作员直连，不限速**（返回 None）
+fn client_ip_for_limit(peer: Option<std::net::IpAddr>, xff: &str) -> Option<std::net::IpAddr> {
+    if let Some(first) = xff.split(',').next().map(str::trim).filter(|x| !x.is_empty()) {
+        if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+            return Some(ip);
+        }
+    }
+    match peer {
+        Some(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+/// 是否封禁中：Err(还需等待秒数)
+fn login_blocked(ip: &std::net::IpAddr, now: u64) -> Result<(), u64> {
+    let m = login_fails().lock().unwrap();
+    match m.get(ip) {
+        Some((_, _, until)) if *until > now => Err(*until - now),
+        _ => Ok(()),
+    }
+}
+
+/// 记一次登录失败；达到阈值起封禁（60s × 2^(超阈次数)，封顶 15 分钟）
+fn login_fail(ip: &std::net::IpAddr, now: u64) {
+    let mut m = login_fails().lock().unwrap();
+    let e = m.entry(*ip).or_insert((0, now, 0));
+    if now.saturating_sub(e.1) > LOGIN_WINDOW_SECS {
+        // 新窗口：失败次数清零（封禁中不清）
+        e.0 = 0;
+        e.1 = now;
+        if e.2 <= now {
+            e.2 = 0;
+        }
+    }
+    e.0 = e.0.saturating_add(1);
+    if e.0 >= LOGIN_FAIL_MAX {
+        let over = e.0 - LOGIN_FAIL_MAX;
+        let secs = LOGIN_BLOCK_BASE_SECS
+            .saturating_mul(1u64 << over.min(4))
+            .min(LOGIN_BLOCK_MAX_SECS);
+        e.2 = now + secs;
+    }
+}
+
+/// 登录成功：清掉该 IP 的失败记录
+fn login_ok(ip: &std::net::IpAddr) {
+    login_fails().lock().unwrap().remove(ip);
+}
+
 /// 从 query / Cookie / Authorization 提取候选 token
 fn extract_tokens(q: &[(String, String)], cookies: &str, auth: &str) -> (Option<String>, bool) {
     // (候选 token, 是否带了 query token —— 用于决定是否种 cookie)
@@ -830,6 +933,7 @@ fn reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -839,7 +943,7 @@ fn reason(code: u16) -> &'static str {
 
 async fn write_resp(sock: &mut TcpStream, r: &Resp, head_only: bool) -> std::io::Result<()> {
     let mut h = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; frame-ancestors 'none'\r\n",
         r.code,
         reason(r.code),
         r.ctype,
@@ -895,6 +999,7 @@ async fn read_body(sock: &mut TcpStream, mut rest: Vec<u8>, content_length: usiz
 }
 
 async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
+    let peer_ip = sock.peer_addr().ok().map(|a| a.ip());
     let Some((head, rest)) = read_head(&mut sock).await else {
         let r = Resp::err(400, "bad request");
         let _ = write_resp(&mut sock, &r, false).await;
@@ -920,6 +1025,18 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
     let (path, q) = split_target(&target);
 
+    // 登录失败限速（防暴力猜 token）：封禁中的 IP 一律 429（本机回环直连不限）
+    let lim_ip = client_ip_for_limit(peer_ip, hget("x-forwarded-for"));
+    if let Some(ip) = &lim_ip {
+        let now = unix_now();
+        if let Err(wait) = login_blocked(ip, now) {
+            let r = Resp::text(429, "text/plain; charset=utf-8", format!("429 登录失败次数过多，请 {wait}s 后再试"))
+                .with_header("Retry-After", &wait.to_string());
+            let _ = write_resp(&mut sock, &r, head_only).await;
+            return;
+        }
+    }
+
     // 鉴权（所有方法）：本机 dashboard_token，或集群只读 token（cluster_token）
     let (tok, via_query) = extract_tokens(&q, hget("cookie"), hget("authorization"));
     let own_ok = tok.as_deref().map(|t| ct_eq(t, &ctx.token)).unwrap_or(false);
@@ -929,11 +1046,30 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         .map(|c| tok.as_deref().map(|t| ct_eq(t, c)).unwrap_or(false))
         .unwrap_or(false);
     if !own_ok && !cluster_ok {
+        if let Some(ip) = &lim_ip {
+            login_fail(ip, unix_now());
+        }
         let r = Resp::text(
             401,
             "text/plain; charset=utf-8",
             "401 需要 token：访问 /?t=<dashboard_token>（见 <data_dir>/dashboard_token），或带 Authorization: Bearer <token>",
         );
+        let _ = write_resp(&mut sock, &r, head_only).await;
+        return;
+    }
+    if let Some(ip) = &lim_ip {
+        login_ok(ip);
+    }
+    // 页面用 `/?t=<token>` 首次登录：换完 cookie 立刻 302 到不带 token 的 URL（token 不进浏览器历史/日志）。
+    // 只对 UI 角色且本机（非 ?node= 远端）生效；serve 角色无 UI（应 404）、远端节点页（应 400）走原路由
+    let remote_node_q = query_get(&q, "node").map(|n| !n.is_empty() && n != "local").unwrap_or(false);
+    if via_query && own_ok && ctx.ui && !remote_node_q && (path == "/" || path == "/index.html") {
+        let r = Resp::text(302, "text/plain; charset=utf-8", "已登录，跳转到 /")
+            .with_header("Location", "/")
+            .with_header(
+                "Set-Cookie",
+                &format!("lyzbot_dash={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", ctx.token),
+            );
         let _ = write_resp(&mut sock, &r, head_only).await;
         return;
     }
@@ -1028,6 +1164,13 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/approvals" => api_approvals(ctx, q),
         "/api/extensions" => api_extensions(ctx, q),
         "/api/doctor" => api_doctor(),
+        "/api/node/chat/mfa" => {
+            let prof = prof_param(ctx, q);
+            match prof_dir(ctx, &prof) {
+                Some(dir) => Resp::json(&json!({ "required": chat_mfa_required(&dir) })),
+                None => prof_reject(&prof),
+            }
+        }
         p if p.starts_with("/api/sessions/") && p.ends_with("/messages") => {
             let key = &p["/api/sessions/".len()..p.len() - "/messages".len()];
             api_messages(ctx, q, &url_decode(key))
@@ -2090,7 +2233,7 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
     let bv: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match path {
         // ---- 远程对话（组网链路 chat 帧；hub 端）----
-        "/api/node/chat/open" => node_chat_open(&bv, ctx),
+        "/api/node/chat/open" => node_chat_open(&bv, ctx, &dir),
         "/api/node/chat/send" => node_chat_send(&bv, ctx),
         "/api/node/chat/approve" => node_chat_approve(&bv, ctx),
         "/api/node/chat/close" => node_chat_close(&bv, ctx),
@@ -2919,8 +3062,12 @@ mod tests {
         let (code6, _) = http_req(addr, "GET", "/api/logs?unit=evil&t=tok-test-123456", "", "").await;
         assert_eq!(code6, 400);
 
-        let (code7, body7) = http_req(addr, "GET", "/?t=tok-test-123456", "", "").await;
-        assert_eq!(code7, 200);
+        // 页面 `/?t=`：换 cookie 后 302 到不带 token 的 /（token 不进浏览器历史）；带 cookie 再取页面 200
+        let (code7, _) = http_req(addr, "GET", "/?t=tok-test-123456", "", "").await;
+        assert_eq!(code7, 302);
+        let (code7b, body7) =
+            http_req(addr, "GET", "/", "Cookie: lyzbot_dash=tok-test-123456\r\n", "").await;
+        assert_eq!(code7b, 200);
         assert!(body7.contains("lyzbot"));
 
         // 只读模式下 POST → 403，且不产生 PAUSED
@@ -3531,8 +3678,9 @@ mod tests {
 
         // ?t= 换 cookie
         let txt = raw_req(addr, &format!("GET /?t={tok} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).await;
-        assert!(txt.starts_with("HTTP/1.1 200"), "{txt}");
+        assert!(txt.starts_with("HTTP/1.1 302"), "{txt}");
         let head = txt.split("\r\n\r\n").next().unwrap();
+        assert!(head.contains("Location: /\r\n"), "head={head}");
         assert!(
             head.contains(&format!("Set-Cookie: lyzbot_dash={tok}; HttpOnly; SameSite=Strict; Path=/")),
             "head={head}"
@@ -4158,7 +4306,10 @@ token_file = "tok.txt"
         let base2 = mk_base("serve-ui");
         let addr2 = start_server(mk_ctx(base2.clone(), "tok-serve2-123456", false, false)).await;
         let (c, _) = http_req(addr2, "GET", "/?t=tok-serve2-123456", "", "").await;
-        assert_eq!(c, 200);
+        assert_eq!(c, 302, "页面 ?t= 应 302 去 token");
+        let (c2, b2) = http_req(addr2, "GET", "/", "Cookie: lyzbot_dash=tok-serve2-123456\r\n", "").await;
+        assert_eq!(c2, 200);
+        assert!(b2.contains("lyzbot"));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
     }
@@ -4210,6 +4361,133 @@ token_file = "tok.txt"
         assert_eq!(proxy_timeout_secs("/api/env?refresh=1"), 30);
         assert_eq!(proxy_timeout_secs("/api/tools"), 5);
         assert_eq!(proxy_timeout_secs("/api/sessions"), 5);
+    }
+
+    /// 虚拟 MFA（TOTP）：开新远程对话要 6 位验证码；错码/缺码 403、重放拒、连错 5 次 429、成功后放行
+    #[tokio::test]
+    async fn node_chat_requires_totp_mfa() {
+        let base = mk_base("chat-mfa");
+        let secret = crate::totp::init_secret(&base).unwrap();
+        let ctx = mk_ctx(base.clone(), "tok-mfa-123456", true, false);
+        let links = ctx.links.clone();
+        let addr = start_server(ctx).await;
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-mfa-123456\r\n";
+        let (conn, mut rx) = crate::link::test_conn("cccccccc33333333", "mfanode", "9.9.9.9:2", "pc-m");
+        links.insert(conn);
+        // GET /api/node/chat/mfa → required: true
+        let (c, b) = http_req(addr, "GET", "/api/node/chat/mfa?t=tok-mfa-123456", "", "").await;
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["required"], true);
+        // 缺验证码 → 403，不发 chat 帧
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"mfanode"}"#).await;
+        assert_eq!(c, 403, "{b}");
+        assert!(b.contains("MFA"), "{b}");
+        assert!(rx.try_recv().is_err(), "MFA 未过不应发 chat 帧");
+        // 错码 → 403
+        let (c, b) = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"mfanode","totp":"000000"}"#).await;
+        assert_eq!(c, 403, "{b}");
+        crate::totp::mfa_ok();
+        // 正确码 → 200 且发 open 帧
+        let raw = crate::totp::base32_decode(&secret).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let code = crate::totp::hotp(&raw, now / crate::totp::TOTP_STEP_SECS, 6);
+        let (c, b) =
+            http_req(addr, "POST", "/api/node/chat/open", csrf, &format!(r#"{{"node":"mfanode","totp":"{code}"}}"#)).await;
+        assert_eq!(c, 200, "{b}");
+        let frame: Value = serde_json::from_str(rx.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(frame["op"], "open");
+        // 同一个验证码再用 → 403（防重放）
+        let (c, b) =
+            http_req(addr, "POST", "/api/node/chat/open", csrf, &format!(r#"{{"node":"mfanode","totp":"{code}"}}"#)).await;
+        assert_eq!(c, 403, "重放应拒: {b}");
+        // 连错 5 次 → 429（MFA 枚举限速）
+        for _ in 0..5 {
+            let _ = http_req(addr, "POST", "/api/node/chat/open", csrf, r#"{"node":"mfanode","totp":"000000"}"#).await;
+        }
+        let (c, b) =
+            http_req(addr, "POST", "/api/node/chat/open", csrf, &format!(r#"{{"node":"mfanode","totp":"{code}"}}"#)).await;
+        assert_eq!(c, 429, "{b}");
+        crate::totp::mfa_ok();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 安全头：CSP 带 frame-ancestors 'none' + X-Frame-Options: DENY；页面 ?t= 302 带 Location/Set-Cookie
+    #[tokio::test]
+    async fn dashboard_security_headers_and_login_redirect() {
+        let base = mk_base("sec-headers");
+        let ctx = mk_ctx(base.clone(), "tok-sec-123456", false, false);
+        let addr = start_server(ctx).await;
+        // 原始 HTTP 读取（http_req 只回 body，看不到头）
+        async fn raw(addr: std::net::SocketAddr, req: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), s.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        }
+        let r = raw(addr, "GET /api/status?t=tok-sec-123456 HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("X-Frame-Options: DENY"), "{r}");
+        assert!(r.contains("frame-ancestors 'none'"), "{r}");
+        assert!(r.contains("Referrer-Policy: no-referrer"), "{r}");
+        // 页面 ?t= → 302 + Location: / + Set-Cookie，body 不吐页面
+        let r = raw(addr, "GET /?t=tok-sec-123456 HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 302"), "{r}");
+        assert!(r.contains("Location: /\r\n"), "{r}");
+        assert!(r.contains("Set-Cookie: lyzbot_dash=tok-sec-123456; HttpOnly; SameSite=Strict"), "{r}");
+        assert!(!r.contains("<!doctype html>"), "302 不应带页面正文: {r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 登录失败限速：X-Forwarded-For 标识的 IP 连续 5 次 401 → 第 6 次 429（带 Retry-After）；
+    /// 换一个 IP 不受影响；正确 token 清计数。本机回环无 XFF 不限速。
+    #[tokio::test]
+    async fn dashboard_login_rate_limit() {
+        let base = mk_base("login-limit");
+        let ctx = mk_ctx(base.clone(), "tok-lim-123456", false, false);
+        let addr = start_server(ctx).await;
+        let xff = "X-Forwarded-For: 203.0.113.7\r\n";
+        for i in 0..5 {
+            let (c, _) = http_req(addr, "GET", "/api/status?t=wrong", xff, "").await;
+            assert_eq!(c, 401, "第 {} 次错 token 应 401", i + 1);
+        }
+        // 第 6 次：封禁生效 → 429（即使 token 对了也先被限速挡）
+        let (c, b) = http_req(addr, "GET", "/api/status?t=wrong", xff, "").await;
+        assert_eq!(c, 429, "{b}");
+        let (c2, _) = http_req(addr, "GET", "/api/status?t=tok-lim-123456", xff, "").await;
+        assert_eq!(c2, 429, "封禁期间正确 token 也 429");
+        // 换个 IP 不受影响；本机回环（不带 XFF）也不受影响
+        let (c3, _) =
+            http_req(addr, "GET", "/api/status?t=tok-lim-123456", "X-Forwarded-For: 198.51.100.9\r\n", "").await;
+        assert_eq!(c3, 200);
+        let (c4, _) = http_req(addr, "GET", "/api/status?t=tok-lim-123456", "", "").await;
+        assert_eq!(c4, 200, "回环无 XFF 不限速");
+        // 重置计数器（测试用独立 IP，避免污染其他测试：用限速表直接清掉 203.0.113.7）
+        login_fails().lock().unwrap().remove(&"203.0.113.7".parse().unwrap());
+        // 未超阈值前成功一次 → 计数清零
+        for _ in 0..4 {
+            let (c, _) = http_req(addr, "GET", "/api/status?t=wrong", "X-Forwarded-For: 203.0.113.8\r\n", "").await;
+            assert_eq!(c, 401);
+        }
+        let (c, _) =
+            http_req(addr, "GET", "/api/status?t=tok-lim-123456", "X-Forwarded-For: 203.0.113.8\r\n", "").await;
+        assert_eq!(c, 200);
+        for _ in 0..5 {
+            let (c, _) = http_req(addr, "GET", "/api/status?t=wrong", "X-Forwarded-For: 203.0.113.8\r\n", "").await;
+            assert_eq!(c, 401, "成功后计数清零，5 次内不应封");
+        }
+        let (c, _) = http_req(addr, "GET", "/api/status?t=wrong", "X-Forwarded-For: 203.0.113.8\r\n", "").await;
+        assert_eq!(c, 429);
+        login_fails().lock().unwrap().remove(&"203.0.113.8".parse().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 远程对话（hub 端）：open 发 chat 帧并登记订阅；send/approve/close 转发；SSE stream 转发节点 chat_ev

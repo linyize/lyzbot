@@ -152,6 +152,8 @@ hub 的 dashboard 新增「节点对话」标签：选一个**组网链路节点
 - **会话落在节点本地**：session = `link:<cid>`，hub 上 `?node=<节点>` 走只读代理即可看历史
 - **hub 端端点**（写操作：需 hub 开 `--allow-write` + 本机 dashboard_token + CSRF 头）：`POST /api/node/chat/open {node}` → `{cid}`；`GET /api/node/chat/stream?cid=`（SSE，只能连一次）；`POST /api/node/chat/send {cid,text}`；`POST /api/node/chat/approve {cid,decision}`；`POST /api/node/chat/close {cid}`
 - 仅 link 节点可用（`nodes.toml` 的 HTTP 只读节点没有长连接，不能对话）
+- **虚拟 MFA（TOTP，可选但推荐）**：`lyzbot totp init` → 把打印的 base32 密钥录进手机验证器（或 otpauth URI）；**密钥文件存在即生效**（也可 `[link] chat_require_mfa = true` 强制）。生效后开新会话必须带 6 位验证码（`POST /api/node/chat/open` body 加 `"totp"`；网页自动出现输入框）；同一 30s 码不可重用（落盘防重放，跨重启）；连错 5 次封 60s 起。删除 `<data_dir>/dashboard_totp.secret` 即关闭；`lyzbot totp verify <code>` 可测试
+- **dashboard 其他安全项**：登录失败按 IP 限速（X-Forwarded-For 优先，60s 内 5 次 401 → 429，指数封禁；本机回环直连不限）；`/?t=` 页面登录后 302 去掉 URL 里的 token；响应头含 `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'` / `Referrer-Policy: no-referrer`
 
 ## 工具协议（子进程 JSONL）
 

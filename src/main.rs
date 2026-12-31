@@ -16,6 +16,7 @@ mod dashboard;
 mod env;
 mod link;
 mod remote_chat;
+mod totp;
 mod exec;
 mod evidence;
 mod execpolicy;
@@ -187,6 +188,15 @@ enum ApproveCmd {
     RuleRm { key: String },
 }
 
+/// `lyzbot totp` 子命令
+#[derive(Debug, Clone, Subcommand)]
+enum TotpCmd {
+    /// 生成虚拟 MFA 密钥（覆盖旧的）：启用后 POST /api/node/chat/open 必须带验证码
+    Init,
+    /// 校验一次验证码（会记入已用，防重放）
+    Verify { code: String },
+}
+
 #[derive(Subcommand)]
 enum CronCmd {
     /// 列出定时任务
@@ -322,6 +332,11 @@ enum Cmd {
     Approve {
         #[command(subcommand)]
         sub: ApproveCmd,
+    },
+    /// 虚拟 MFA（TOTP）：init 生成密钥（启用后开远程对话新会话要 6 位验证码）；verify 测试验证码
+    Totp {
+        #[command(subcommand)]
+        sub: TotpCmd,
     },
     /// macOS LaunchAgent / Linux systemd --user 常驻服务管理（install / uninstall / status / logs）
     Service {
@@ -1396,6 +1411,35 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             } else {
                 for (label, _p, running, st) in agents {
                     println!("常驻服务: {} {label} ({st})", if running { "✅ running" } else { "⚠️ 未运行" });
+                }
+            }
+        }
+        Cmd::Totp { sub } => {
+            let dir = config::data_dir();
+            match sub {
+                TotpCmd::Init => {
+                    let secret = totp::init_secret(&dir)?;
+                    println!("✅ 已生成虚拟 MFA（TOTP）密钥: {}", totp::secret_path(&dir).display());
+                    println!("密钥（base32，手动录入验证器）: {secret}");
+                    println!("otpauth URI: {}", totp::otpauth_uri(&secret, &link::local_hostname()));
+                    println!("（验证器设置：基于时间 / 6 位 / 30 秒 / SHA1）");
+                    println!("启用后：dashboard 里「开始对话」开新远程会话必须带 6 位验证码；删除该 secret 文件即关闭 MFA。");
+                }
+                TotpCmd::Verify { code } => {
+                    let Some(secret) = totp::load_secret(&dir) else {
+                        anyhow::bail!("未配置虚拟 MFA（先跑 `lyzbot totp init`）");
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match totp::verify_step(&dir, &secret, &code, now) {
+                        Some(_) => println!("✅ 验证码正确（已记入已用，同一码 30s 内不可重复）"),
+                        None => {
+                            println!("❌ 验证码错误或已用过");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
         }

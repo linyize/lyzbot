@@ -19,6 +19,10 @@ pub struct SelfhealCfg {
 pub struct LinkCfg {
     #[serde(default)]
     pub allow_chat: bool,
+    /// hub 侧：开「节点对话」新会话前必须过虚拟 MFA（TOTP 6 位验证码）。
+    /// 不设也在 `lyzbot totp init` 生成密钥文件后自动生效
+    #[serde(default)]
+    pub chat_require_mfa: bool,
 }
 
 impl SelfhealCfg {
