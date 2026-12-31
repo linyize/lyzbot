@@ -1073,12 +1073,14 @@
       b.classList.add("hidden");
       return;
     }
-    $("remote-banner-text").textContent = `👀 正在查看远程节点「${nodeDisplay(CUR_NODE)}」——只读（不能暂停/改配置/改记忆）`;
+    $("remote-banner-text").textContent = `👀 正在查看远程节点「${nodeDisplay(CUR_NODE)}」——只读（不能暂停/改配置/改记忆）；「节点对话」会直接和该节点对话`;
     b.classList.remove("hidden");
   }
 
   function applyNode(val, opts) {
     CUR_NODE = val || "";
+    // 换节点 = 换对话对象：先在跑的对话关掉
+    if (chatCid) chatCloseStream();
     try {
       sessionStorage.setItem("lyzbot_node", CUR_NODE);
     } catch (e) {}
@@ -1277,35 +1279,42 @@
     if (inp) inp.disabled = on;
     if (btn) btn.disabled = on;
   }
+  // ---------- 「节点对话」：对话对象跟随顶部「节点」选择（单一节点切换组件）----------
+  // 顶部选本机 → 对话在本进程跑（不给本机 open 设 MFA）；顶部选远程节点 → 经链路和该节点对话
+  let chatTarget = "local";
+  let chatMfaReq = false;
+
+  function chatNodeEntry() {
+    if (!CUR_NODE) return null;
+    return nodeList.find((n) => !n.local && (n.chain || n.name) === CUR_NODE) || null;
+  }
+  function syncChatUi() {
+    const entry = chatNodeEntry();
+    const isLocal = chatTarget === "local";
+    const noLink = !isLocal && entry && !entry.link;
+    const label = isLocal
+      ? "对话对象：本机（此机器 · 同进程，不用验证码）"
+      : noLink
+        ? `对话对象：${nodeDisplay(CUR_NODE)}（只读节点，无链路，不能对话）`
+        : `对话对象：${nodeDisplay(CUR_NODE)}（经组网链路在对端跑）`;
+    const el = $("chat-target");
+    if (el) el.textContent = label;
+    $("chat-totp-wrap").classList.toggle("hidden", !(!isLocal && !noLink && chatMfaReq));
+    const start = $("chat-start");
+    if (start) start.disabled = !!noLink;
+  }
   async function loadChat() {
-    const sel = $("chat-node");
-    if (!sel) return;
-    // 是否要求虚拟 MFA：只有选「组网节点」才要；本机（同进程）直接开会话，不用验证码
-    let mfaReq = false;
-    const syncTotpVis = () => {
-      const isLocal = sel.value === "local";
-      $("chat-totp-wrap").classList.toggle("hidden", !mfaReq || isLocal);
-    };
+    if (!$("chat-target")) return;
+    const entry = chatNodeEntry();
+    chatTarget = !CUR_NODE ? "local" : entry ? entry.id || entry.name : "local";
+    syncChatUi();
     fetch(chatPath("/api/node/chat/mfa"), { credentials: "same-origin" })
       .then((r) => r.json())
       .then((m) => {
-        mfaReq = !!(m && m.required);
-        syncTotpVis();
+        chatMfaReq = !!(m && m.required);
+        syncChatUi();
       })
       .catch(() => {});
-    const rr = await fetch(chatPath("/api/nodes"), { credentials: "same-origin" });
-    const ns = await rr.json();
-    const links = (ns.nodes || []).filter((n) => n.link);
-    sel.innerHTML =
-      `<option value="local">本机（此机器 · 同进程）</option>` +
-      links
-        .map(
-          (n) =>
-            `<option value="${esc(n.id || n.name)}">${esc(n.name)}${n.host ? " · " + esc(n.host) : ""}</option>`
-        )
-        .join("");
-    sel.onchange = syncTotpVis;
-    syncTotpVis();
   }
   function chatCloseStream() {
     if (chatEs) {
@@ -1317,8 +1326,8 @@
     if (cid) chatPost("/api/node/chat/close", { cid }).catch(() => {});
   }
   async function chatStart() {
-    const node = $("chat-node").value;
-    if (!node) return toast("没有可用的组网节点");
+    const node = chatTarget;
+    if (!node) return toast("没有可用的对话对象");
     chatCloseStream();
     $("chat-log").innerHTML = "";
     const totpEl = $("chat-totp");

@@ -27,8 +27,8 @@
       <button id="btn-pause">⏸ 暂停</button>
     </div>
     <label id="node-wrap" class="ctl hidden">
-      <span class="ctl-k">查看节点</span>
-      <select id="node-sel" title="切换正在查看哪台机器的数据（远程只读；不影响对话在哪跑）"></select>
+      <span class="ctl-k">节点</span>
+      <select id="node-sel" title="切换节点：查看该节点数据（远程只读），「节点对话」也对它说话"></select>
     </label>
     <label id="profile-wrap" class="ctl hidden">
       <span class="ctl-k">配置档</span>
@@ -92,9 +92,7 @@
 
   <section id="tab-chat" class="tab">
     <div class="row">
-      <label>对话运行在
-        <select id="chat-node"></select>
-      </label>
+      <span id="chat-target" class="mono" style="font-size:13px">对话对象：本机（此机器 · 同进程）</span>
       <label id="chat-totp-wrap" class="hidden">虚拟MFA验证码
         <input id="chat-totp" maxlength="6" inputmode="numeric" placeholder="6 位" style="width:80px" autocomplete="one-time-code" />
       </label>
@@ -106,7 +104,7 @@
       <input id="chat-input" placeholder="输入消息（markdown 文本，Enter 发送）…" style="flex:1" />
       <button id="chat-send">发送</button>
     </div>
-    <div class="dim" style="font-size:12px">「对话运行在」= 这次对话在哪个机器跑 agent：选「本机」= dashboard 进程内直接跑（会话 web:&lt;cid&gt;，不用验证码）；选组网节点 = 经链路在对端跑（需节点 config.toml 设 <span class="mono">[link] allow_chat = true</span>）。<b>顶部的「查看节点」只决定你在看哪台机器的数据（只读），与对话在哪跑无关。</b>工具审批在网页确认、记审计。仅文本/markdown，不支持多媒体文件。</div>
+    <div class="dim" style="font-size:12px">对话对象跟随顶部「节点」选择（全页只有一个节点切换）：选本机 = dashboard 进程内直接跑（会话 web:&lt;cid&gt;，不用验证码）；选组网节点 = 经链路在对端跑 agent（需节点 config.toml 设 <span class="mono">[link] allow_chat = true</span>，开了虚拟 MFA 时要 6 位验证码；只读 HTTP 节点无链路不能对话）。工具审批在网页确认、记审计。仅文本/markdown，不支持多媒体文件。</div>
   </section>
 
   <section id="tab-logs" class="tab">
