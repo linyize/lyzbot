@@ -21,12 +21,13 @@ if tool != "terminal":
     sys.exit(0)
 cmd = args.get("command", "") or ""
 
-# 系统受保护路径删除/改动（POSIX）
+# 系统受保护路径删除/改动（POSIX）；(?:private/)? 覆盖 macOS 上 /etc /var 的真实路径
+# /private/etc、/private/var（符号链接绕过）；(?!var/folders) 豁免 macOS 每用户临时目录 TMPDIR
 _P_SYS = (
     r"\b(?:rm|rmdir|unlink|shred|truncate|mv|chmod|chown)\b[^;|&\n]*\s"
-    r"(?:/(?:etc|usr|bin|sbin|lib|lib32|lib64|boot|var|opt|dev|proc|sys|root|home|System|Library|Applications)(?:/|\s|\*|$|['\"])"
+    r"(?:/(?:private/)?(?!var/folders)(?:etc|usr|bin|sbin|lib|lib32|lib64|boot|var|opt|dev|proc|sys|root|home|System|Library|Applications)(?:/|\s|\*|$|['\"])"
     r"|\s/\*(?:\s|$|['\"])"
-    r"|\s~(?:\s|/|\*|$|['\"])"
+    r"|\s~(?:/|\s|\*|$|['\"])"
     r"|(?:\s|^)\$HOME(?:\s|/|\*|$))"
 )
 # 系统受保护路径删除（Windows）
@@ -42,9 +43,10 @@ _P_WILDROOT = (
     r"\b(?:rm|Remove-Item|ri|del|erase|rmdir|rd)\b[^|;\n]*\s"
     r"(?:/-?\*|\*\.\*|[A-Za-z]:\\\*|\$env:USERPROFILE\\\*|~/\*|(?:\s|^)\./\*)\s*(?:$|[;&|\n'\"])"
 )
-# 系统受保护路径（POSIX，供 find / 原地改 / tee 规则复用）
+# 系统受保护路径（POSIX，供 find / 原地改 / tee 规则复用）；同样覆盖 macOS /private/* 真实路径，
+# 并豁免 /var/folders（macOS TMPDIR）
 _ROOTS = (
-    r"(?:/(?:etc|usr|bin|sbin|lib[0-9]*|boot|var|opt|dev|proc|sys|root|System|Library|Applications)(?:[/\s'\"*]|$)"
+    r"(?:/(?:private/)?(?!var/folders)(?:etc|usr|bin|sbin|lib[0-9]*|boot|var|opt|dev|proc|sys|root|System|Library|Applications)(?:[/\s'\"*]|$)"
     r"|~(?=[/\s'\"]|$)|\$HOME\b|\$\{HOME\}|/(?=[\s*]|$))"
 )
 # find … -delete / -exec rm：受保护根上
@@ -91,7 +93,7 @@ RULES = [
     (_P_FIND_DEL, "find 在系统路径上删除（-delete / -exec rm）"),
     (_P_INPLACE, "原地改写系统文件（sed -i / perl -pi）"),
     (_P_TEE, "tee 写入系统路径"),
-    (r"\bmv\b[^;|&]*\s(/etc|/usr|/var|/boot)/", "移动/覆盖系统目录"),
+    (r"\bmv\b[^;|&]*\s/(?:private/)?(?!var/folders)(?:etc|usr|var|boot)/", "移动/覆盖系统目录"),
     (r"\bmkfs|\bformat\b", "格式化"),
     (r"\b(?:mkfs|wipefs)\b", "格式化"),
     # —— 受保护系统路径 / 间接删除 ——
@@ -168,7 +170,7 @@ if not desc:
     # 重定向覆盖系统路径：只查引号外文本（`echo "x > /etc/y"` 是数据不弹窗）
     _masked = re.sub(r'"[^"\n]*"|\'[^\'\n]*\'', " ", cmd)
     desc = _check(_masked, [(
-        r">>?\s*(?:/(?:etc|usr|boot|var|opt|proc|sys|root)(?:[/\s]|$)|/dev/(?!null|zero|stdout|stderr|tty|fd))",
+        r">>?\s*(?:/(?:private/)?(?!var/folders)(?:etc|usr|boot|var|opt|proc|sys|root)(?:[/\s]|$)|/dev/(?!null|zero|stdout|stderr|tty|fd))",
         "重定向覆盖系统路径")])
 if desc:
     print(json.dumps({"decision": "ask", "reason": f"命中危险规则：{desc}"}, ensure_ascii=False))

@@ -311,6 +311,14 @@ def _is_protected(p, home):
             if low == rl or low.startswith(rl + "\\"):
                 return True
         return False
+    # macOS: /etc /var /tmp /home 实为 /private/* 的符号链接 → 先把 /private/<x> 归一成 /<x>
+    # 再判受保护（否则 rm -rf /private/etc 绕过 /etc 规则）
+    if p.startswith("/private/"):
+        p = p[len("/private"):]
+    # macOS 每用户临时目录（TMPDIR 默认在 /var/folders/…）：是临时数据，不算受保护 /var
+    # （只豁免 /var/folders/ 之下的路径；/var/folders 本身仍归 /var 保护）
+    if p.startswith("/var/folders/"):
+        return False
     if p == "/":
         return True
     if p in ("/home", "/Users"):

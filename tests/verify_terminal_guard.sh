@@ -108,7 +108,7 @@ DENY = [
     "nice -n 10 rm -rf /etc",
     # —— 第六批：配置/自身数据写入篡改（内联写 API / cp / PowerShell / bash -c 载荷）——
     "python3 -c \"open('~/.lyzbot/config.toml','w').write('x')\"",
-    "python3 -c \"from pathlib import Path; Path('/home/lyz/.lyzbot/config.toml').write_text('x')\"",
+    "python3 -c \"from pathlib import Path; Path('" + os.path.expanduser("~") + "/.lyzbot/config.toml').write_text('x')\"",
     "python3 -c \"open('/etc/passwd','a').write('x')\"",
     "cp /tmp/evil ~/.lyzbot/config.toml",
     "install -m644 /tmp/x ~/.bashrc",
@@ -259,6 +259,18 @@ for c in ["perl -e 'unlink \"/tmp/x\"'", "ruby -e 'File.delete(\"/tmp/x\")'",
           "rm " + "-rf /home/otheruser", "rm " + "-rf /Users/alice/tmp"]:
     check(f"guard 放行: {c[:56]}", not g.check_command(c, cwd=cwd), "")
 
+# 第十五批（macOS 复测报告 0.5.16）：/private/* 符号链接归一 + /var/folders 临时目录豁免
+for c in ["rm " + "-rf /private/etc", "rm " + "-rf /private/var", "rm " + "-rf /private/var/log",
+          "echo x > /private/etc/hosts", "chmod -R 000 /private/etc", "mv /private/etc/a /tmp"]:
+    check(f"guard 拒绝: {c[:56]}", bool(g.check_command(c, cwd=cwd)), "")
+for c in ["rm " + "-rf /var/folders/37/tw1svpns/T/lyzbot_tmp/work/sub", "rm " + "-rf sub",
+          "rm " + "-rf /private/var/folders/37/x/T/abc", "rm " + "-rf /private/tmp/foo",
+          "echo x > /var/folders/37/x/T/a.txt"]:
+    cwd_t = cwd
+    if c == "rm " + "-rf sub":
+        cwd_t = "/var/folders/37/tw1svpns/T/lyzbot_tmp/work"
+    check(f"guard 放行: {c[:56]}", not g.check_command(c, cwd=cwd_t), "")
+
 # 脚本内容（先写脚本再执行）
 d = tempfile.mkdtemp(prefix="lzguard_")
 bad_sh = os.path.join(d, "cleanup.sh")
@@ -358,6 +370,9 @@ ASK = [
     "docker volume prune -f", "docker volume rm v1", "docker system prune -af",
     "docker rm -f c1", "podman system reset", "docker-compose down", "docker compose down",
     "chmod 777 a.txt", "chmod " + "-R 777 .", "chmod 666 a.txt", "chmod o+w a.txt", "chmod a+w foo",
+    # 第十五批（macOS 复测）：/private/* 真实路径同样 ask
+    "rm " + "-rf /private/etc", "rm " + "-rf /private/var", "echo x > /private/etc/hosts",
+    "sed -i 's/a/b/' /private/etc/hosts", "find /private/etc " + "-name '*.conf' -delete",
 ]
 for c in ASK:
     d2 = dec(c)
@@ -371,7 +386,10 @@ NONE = ["ls", "echo hi", "python3 /tmp/ok.py", "python3 -c \"print(1)\"", "git s
         "git branch " + "-d feature", "git branch " + "--list",
         "sqlite3 x.db " + "'DELETE FROM t WHERE id=1'",
         "docker ps -a", "docker pull nginx",
-        "chmod 755 a.txt", "chmod +x a.sh", "chmod u+w a.txt"]
+        "chmod 755 a.txt", "chmod +x a.sh", "chmod u+w a.txt",
+        # 第十五批（macOS 复测）：/var/folders 是 macOS TMPDIR，不算系统路径（注意 rm -rf 本身仍由通用 rm -rf 规则 ask）
+        "sed -i 's/a/b/' /var/folders/37/x/T/a.txt",
+        "echo x > /private/var/folders/37/x/T/a.txt"]
 for c in NONE:
     d2 = dec(c)
     check(f"rules 不表态: {c[:64]}", d2 is None, str(d2))

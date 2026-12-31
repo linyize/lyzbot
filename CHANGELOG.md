@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **macOS 复测 0.5.16 的 guard 两项（P1-1/P1-2）+ 测试固定 HOME（P3-1）**：
+  - P1-1：`/private/etc`、`/private/var` 是 macOS 上 `/etc` `/var` 的真实路径（符号链接），此前 `rm -rf /private/etc` 等被放行 → `terminal_guard._is_protected` 先把 `/private/<x>` 归一成 `/<x>` 再判；rules.py 的 `_P_SYS`/`_ROOTS`/重定向/`mv` 规则同步加 `(?:private/)?`（ask tier）
+  - P1-2：macOS 默认 TMPDIR 在 `/var/folders/…`，此前被当成受保护 `/var` → 临时目录里 `rm -rf sub` 被硬拒（`verify_terminal_undo.sh` 在 mac 上失败）→ guard 与 rules 都豁免 `/var/folders/` 之下路径（`/var/folders` 根本身仍保护）
+  - P3-1：`tests/verify_terminal_guard.sh` 里固定 `/home/lyz/.lyzbot/config.toml` 改为 `os.path.expanduser("~")` 构造，含空格 HOME 的 mac 也能过
+  - 回归断言 +16（guard 拒绝 `/private/*` 6 条、放行 `/var/folders` 5 条；rules ask `/private/*` 5 条、NONE `/var/folders` 2 条）
+  - 报告里 P2-3/P2-4（update 不签名 / 不同步 tools）**已在 0.5.16 修复（fd69fcc）**，报告现象是因为 0.5.15→0.5.16 那次 update 是由 0.5.15 的旧二进制执行的（旧码里没有该修复）；从 0.5.16 起升级会自动签名 + 同步 tools
 - **模型把工具调用写成 DSML 文本塞进 content → 直接当回复发给用户**（2026-12-31 QQ 线上：deepseek-flash 回复正文出现 `<｜｜DSML｜｜ calls>`/`invoke`/`parameter` 原文一段 terminal 调用，工具没执行）：
   - `model::extract_dsml_tool_calls(content) -> (剥掉标记的正文, Vec<ToolCall>)`：解析 DSML calls 块（多 invoke、多 parameter、`string="false"` 按 JSON 解析），id 生成 `call_dsml_N`
   - `parse_stream`（流式）与 `chat_one`（非流式）在 `tool_calls` 为空时从 content 抢救：有调用 → 当正常 tool_calls 执行（并把 `tool_calls`/`reasoning_content` 写回 assistant 消息以便回灌）；只剩截断残块 → 剥掉标记只清洗正文，保证标记不外泄
