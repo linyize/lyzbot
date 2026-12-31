@@ -268,6 +268,7 @@ fn spawn_role(base: &Path, exe: &Path, r: &mut RoleRt) {
             let d = backoff_delay(r.quick_failures);
             r.next_spawn_at = Some(Instant::now() + Duration::from_secs(d));
             append_event(base, &r.spec.name, "spawn-fail", None, None, &format!("{e}（{d}s 后重试）"));
+            crate::incidents::record(base, "spawn-fail", &r.spec.name, &format!("{e}"));
         }
     }
 }
@@ -400,6 +401,15 @@ async fn run_loop(base: &Path, roles: Vec<RoleSpec>) -> Result<()> {
                         let d = backoff_delay(r.quick_failures);
                         r.next_spawn_at = Some(Instant::now() + Duration::from_secs(d));
                         append_event(base, &r.spec.name, "exit", Some(pid), code, &format!("uptime={uptime}s 将于 {d}s 后重启"));
+                        if uptime < QUICK_RUN_SECS {
+                            // 快速退出 = 疑似 crash-loop，记 incident（聚合去重后不会刷屏）
+                            crate::incidents::record(
+                                base,
+                                "crash-loop",
+                                &r.spec.name,
+                                &format!("exit code={} uptime={uptime}s quick_failures={}", code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()), r.quick_failures),
+                            );
+                        }
                         changed = true;
                     }
                     Ok(None) => {}

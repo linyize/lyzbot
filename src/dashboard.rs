@@ -417,6 +417,7 @@ fn proxy_allowed(path: &str) -> bool {
             | "/api/skills"
             | "/api/tools"
             | "/api/env"
+            | "/api/incidents"
     ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"))
 }
 
@@ -1472,6 +1473,8 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         }
         handle_node_chat_sse(sock, cid.to_string()).await;
         return;
+    } else if path == "/api/incidents/export" {
+        api_incidents_export(&q, &ctx).await
     } else if let Some(n) = query_get(&q, "node").filter(|n| !n.is_empty() && *n != "local") {
         proxy_node(&path, &q, &ctx, n).await
     } else if path == "/api/nodes" {
@@ -1567,6 +1570,7 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
         "/api/env" => api_env(q),
+        "/api/incidents" => api_incidents(ctx, q),
         "/api/cron/run-result" => api_cron_run_result(ctx, q),
         "/api/model" => api_model(ctx, q),
         "/api/approvals" => api_approvals(ctx, q),
@@ -2624,6 +2628,89 @@ fn tool_availability(ctx: &Ctx, prof_dir: &Path, d: &crate::tools::ToolDef) -> (
 fn api_env(q: &[(String, String)]) -> Resp {
     let refresh = matches!(query_get(q, "refresh").as_deref(), Some("1") | Some("true"));
     Resp::json(&crate::env::snapshot(refresh))
+}
+
+/// 本机故障记录（panic/crash-loop/spawn-fail）按指纹聚合；`?days=7&limit=200`
+fn api_incidents(ctx: &Ctx, q: &[(String, String)]) -> Resp {
+    let prof = prof_param(ctx, q);
+    let Some(dir) = prof_dir(ctx, &prof) else {
+        return prof_reject(&prof);
+    };
+    let days = query_get(q, "days").and_then(|v| v.parse::<u64>().ok()).unwrap_or(7);
+    let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 500);
+    Resp::json(&crate::incidents::summary_json(&dir, days, limit))
+}
+
+/// 集群级故障导出：本机 + nodes.toml 直连节点 + 组网链路节点，各自拉 `/api/incidents`，
+/// 合并成 `{nodes:[{node,ok,groups|error}], merged:[跨节点按 fingerprint 合并的组]}`。
+/// 只读；不含对话正文（incident 里只有 kind/role/version/短摘要）。
+async fn api_incidents_export(q: &[(String, String)], ctx: &Ctx) -> Resp {
+    let days = query_get(q, "days").and_then(|v| v.parse::<u64>().ok()).unwrap_or(7);
+    let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(500).clamp(1, 500);
+    let mut merged: Vec<crate::incidents::Group> = Vec::new();
+    let mut nodes_out: Vec<serde_json::Value> = Vec::new();
+    // 本机（dashboard 的 base 目录；--all 时不跨 profile 扫）
+    let local_groups = crate::incidents::groups_of(&ctx.base, days);
+    merged.extend(local_groups.clone());
+    nodes_out.push(json!({
+        "node": "local", "ok": true, "host": crate::link::local_hostname(),
+        "groups": local_groups
+    }));
+    let parse_groups = |body: &str| -> Result<Vec<crate::incidents::Group>, String> {
+        let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("解析失败: {e}"))?;
+        let g = v.get("groups").cloned().unwrap_or(json!([]));
+        serde_json::from_value::<Vec<crate::incidents::Group>>(g).map_err(|e| format!("groups 格式错: {e}"))
+    };
+    for n in &ctx.nodes {
+        let Some((host, port, prefix)) = parse_http_url(&n.url) else {
+            nodes_out.push(json!({"node": n.name, "ok": false, "error": "url 非法"}));
+            continue;
+        };
+        let target = format!("{prefix}/api/incidents?days={days}&limit={limit}");
+        match node_get(&host, port, &target, &n.token, 5).await {
+            Ok((200, _, body)) => match parse_groups(&body) {
+                Ok(mut gs) => {
+                    // 节点自己报的 host 更真实
+                    let sv: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!(null));
+                    let hostname = sv.get("node").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    for x in &mut gs {
+                        if !hostname.is_empty() && !x.nodes.iter().any(|h| h == &hostname) && x.nodes.is_empty() {
+                            x.nodes.push(hostname.clone());
+                        }
+                    }
+                    merged.extend(gs.clone());
+                    nodes_out.push(json!({"node": n.name, "ok": true, "host": hostname, "groups": gs}));
+                }
+                Err(e) => nodes_out.push(json!({"node": n.name, "ok": false, "error": e})),
+            },
+            Ok((code, _, _)) => nodes_out.push(json!({"node": n.name, "ok": false, "error": format!("HTTP {code}")})),
+            Err(e) => nodes_out.push(json!({"node": n.name, "ok": false, "error": e})),
+        }
+    }
+    for c in ctx.links.all() {
+        let target = format!("/api/incidents?days={days}&limit={limit}");
+        match c.request(&target, Duration::from_secs(5)).await {
+            Ok(r) if r.code == 200 => match parse_groups(&r.body) {
+                Ok(gs) => {
+                    let sv: serde_json::Value = serde_json::from_str(&r.body).unwrap_or(json!(null));
+                    let hostname = sv.get("node").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    merged.extend(gs.clone());
+                    nodes_out.push(json!({"node": c.name, "ok": true, "host": hostname, "groups": gs}));
+                }
+                Err(e) => nodes_out.push(json!({"node": c.name, "ok": false, "error": e})),
+            },
+            Ok(r) => nodes_out.push(json!({"node": c.name, "ok": false, "error": format!("HTTP {}", r.code)})),
+            Err(e) => nodes_out.push(json!({"node": c.name, "ok": false, "error": e})),
+        }
+    }
+    let mg = crate::incidents::merge_groups(&merged);
+    Resp::json(&json!({
+        "ok": true,
+        "generated_at": crate::incidents::summary_json(&ctx.base, days, 1)["generated_at"],
+        "days": days,
+        "nodes": nodes_out,
+        "merged": mg,
+    }))
 }
 
 // ---------------- POST 写操作（仅 --allow-write；调用方已验 token + CSRF 头） ----------------

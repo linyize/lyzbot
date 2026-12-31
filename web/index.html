@@ -44,6 +44,7 @@
   <button data-tab="cron">定时任务</button>
   <button data-tab="memory">记忆</button>
   <button data-tab="subagents">子代理</button>
+  <button data-tab="incidents">踩坑</button>
   <button data-tab="chat">节点对话</button>
   <button data-tab="logs">日志</button>
   <button data-tab="settings">设置</button>
@@ -84,6 +85,25 @@
 
   <section id="tab-subagents" class="tab">
     <div id="sub-list" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-incidents" class="tab">
+    <div class="row">
+      <label>范围
+        <select id="inc-days">
+          <option value="1">1 天</option>
+          <option value="7" selected>7 天</option>
+          <option value="30">30 天</option>
+          <option value="0">全部</option>
+        </select>
+      </label>
+      <button id="inc-refresh">刷新</button>
+      <button id="inc-export">📦 导出整个集群（JSON）</button>
+    </div>
+    <div id="inc-summary" class="dim" style="font-size:12px"></div>
+    <div id="inc-list" class="table-scroll"></div>
+    <div class="dim" style="font-size:12px">列表显示顶部「节点」选中节点（远程只读）的故障记录：panic / crash-loop（快速退出反复重启）/ spawn-fail（拉起失败），按指纹聚合。
+      「导出整个集群」会把本机 + 所有已登记/链路节点的故障记录拉回来合并成一个 JSON 文件下载（不含对话正文）。</div>
   </section>
 
   <section id="tab-settings" class="tab">

@@ -1026,6 +1026,54 @@
     }</table>`;
   }
 
+  // ---------------- 踩坑（incidents） ----------------
+  async function loadIncidents() {
+    const days = $("inc-days").value;
+    const d = await api(`/api/incidents?days=${encodeURIComponent(days)}&limit=200`);
+    const gs = (d && d.groups) || [];
+    $("inc-summary").textContent = `${d && d.node ? d.node : ""} · 版本 ${(d && d.version) || "-"} · ${d.total || 0} 条 / ${d.uniq || 0} 个指纹（近 ${d.days == 0 ? "全部" : d.days + " 天"}）`;
+    if (!gs.length) {
+      $("inc-list").innerHTML = '<div class="empty">（没有故障记录）</div>';
+      return;
+    }
+    const rows = gs
+      .map(
+        (g) =>
+          `<tr><td>${esc(g.count)}</td><td>${esc(g.kind)}</td><td>${esc((g.roles || []).join(","))}</td><td class="mono">${esc(
+            g.fingerprint
+          )}</td><td class="dim">${fmtTime(g.last_ts)}</td><td style="white-space:normal;word-break:break-all">${esc(
+            (g.sample || "").slice(0, 200)
+          )}</td></tr>`
+      )
+      .join("");
+    $("inc-list").innerHTML = `<table><tr><th>次数</th><th>类型</th><th>角色</th><th>指纹</th><th>最近</th><th>样例</th></tr>${
+      rows || '<tr><td colspan="6" class="empty">（无）</td></tr>'
+    }</table>`;
+  }
+
+  async function exportIncidents() {
+    const days = $("inc-days").value;
+    const r = await fetch(`/api/incidents/export?days=${encodeURIComponent(days)}`, {
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "lyzbot-dashboard" },
+    });
+    const text = await r.text();
+    if (!r.ok) throw new Error(text);
+    const data = JSON.parse(text);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `lyzbot-incidents-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    const ns = data.nodes || [];
+    toast(`已导出：${(data.merged || []).length} 个指纹 / ${ns.length} 个节点（${ns.filter((x) => x.ok).length} 成功）`);
+  }
+
   // ---------------- 日志 ----------------
   async function loadLogs() {
     const unit = $("log-unit").value;
@@ -1208,6 +1256,7 @@
     cron: loadCron,
     memory: loadMemory,
     subagents: loadSubagents,
+    incidents: loadIncidents,
     logs: loadLogs,
     settings: loadSettings,
     chat: loadChat,
@@ -1519,6 +1568,9 @@
     applyNode("");
   });
   $("log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(String(e))));
+  $("inc-refresh").addEventListener("click", () => loadIncidents().catch((e) => toast(String(e))));
+  $("inc-days").addEventListener("change", () => loadIncidents().catch((e) => toast(String(e))));
+  $("inc-export").addEventListener("click", () => exportIncidents().catch((e) => toast(String(e))));
   $("log-unit").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
   $("log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(String(e))));
 

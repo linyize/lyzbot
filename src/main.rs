@@ -21,6 +21,7 @@ mod exec;
 mod evidence;
 mod execpolicy;
 mod gate;
+mod incidents;
 mod mcp;
 mod outbox;
 mod ctrlframe;
@@ -369,6 +370,15 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<SuperviseCmd>,
     },
+    /// 故障记录（panic / crash-loop / spawn-fail）：按指纹聚合；--json 输出原始 JSON
+    Incidents {
+        /// 只看最近 N 天（0 = 全部）
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        /// 输出 JSON（给脚本/导出用）
+        #[arg(long)]
+        json: bool,
+    },
     /// 紧急暂停：停止 cron dispatch 与新消息轮次（写 <data_dir>/PAUSED，不杀进程）
     Pause {
         /// 可选：记录暂停原因
@@ -569,6 +579,7 @@ async fn main() -> Result<()> {
         .init();
 
     install_shutdown_signal();
+    incidents::install_panic_hook();
     let cli = Cli::parse();
     if let Some(p) = &cli.profile {
         config::set_profile(p);
@@ -1532,6 +1543,14 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             SuperviseCmd::Restart => supervise::cli_restart().await?,
             SuperviseCmd::Status => supervise::cli_status()?,
         },
+        Cmd::Incidents { days, json } => {
+            let base = config::home_dir_default();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&incidents::summary_json(&base, days, 500))?);
+            } else {
+                print!("{}", incidents::report_text(&base, days));
+            }
+        }
         Cmd::Qq { sub } => {
             if let Some(QqCmd::Bind) = sub {
                 return qqbind::bind().await;
