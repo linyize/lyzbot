@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-31
+
 ### Added
 - **`lyzbot supervise` 多角色进程监督器**（跨平台，免管理员）：一个进程拉起并守护 serve/qq/wecom/weixin 等角色（`[supervise] roles = ["serve --bind ...", "wecom"]`，缺省按已配通道推导）；各角色 stdout/stderr 落 `<data>/logs/<role>.log`，异常退出按 1/5/15/30/60s 退避重启（稳定运行 ≥60s 重置），start/exit/restart/stop 事件写 `logs/supervise.events.jsonl`，状态写 `supervise.json`（带心跳）；子命令 `run`（默认）/`start`（分离启动，Windows DETACHED）/`stop`/`restart`/`status`
 - **Windows 自升级自动重启**：`trigger_restart_all()` 补上 Windows 分支——发现 `supervise` 在运行就写 `supervise.ctrl=restart` 让监督器用新 exe 重启全部子进程；Linux/macOS 没有 systemd/launchd 时也回退到 supervise。`install_binary` 在 Windows 改为“改名旧版→放入新版”（运行中的 exe 不能覆盖但可以改名），不再需要先杀进程
@@ -686,7 +688,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/linyize/lyzbot/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/linyize/lyzbot/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/linyize/lyzbot/compare/v0.5.24...v0.6.0
 [0.5.24]: https://github.com/linyize/lyzbot/compare/v0.5.23...v0.5.24
