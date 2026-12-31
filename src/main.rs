@@ -198,6 +198,8 @@ enum TotpCmd {
         #[arg(long)]
         force: bool,
     },
+    /// 把旧的明文 secret 文件原地加密（AES-256-GCM；幂等，已加密则无操作）
+    Encrypt,
     /// 校验一次验证码（会记入已用，防重放）
     Verify { code: String },
 }
@@ -1450,12 +1452,19 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     } else {
                         crate::audit::log_to(&dir, "dashboard", "dashboard", serde_json::json!({"op": "totp_init", "fp": fp}));
                     }
-                    println!("✅ 已生成虚拟 MFA（TOTP）密钥: {}", totp::secret_path(&dir).display());
+                    println!("✅ 已生成虚拟 MFA（TOTP）密钥: {}（AES-256-GCM 加密保存 0400，key: {} 0600）", totp::secret_path(&dir).display(), totp::key_path(&dir).display());
                     println!("密钥（base32，手动录入验证器）: {secret}");
                     println!("otpauth URI: {}", totp::otpauth_uri(&secret, &link::local_hostname()));
                     println!("（验证器设置：基于时间 / 6 位 / 30 秒 / SHA1）");
                     println!("启用后：进入 dashboard 页面、开新远程会话（写操作若开启）都要 6 位验证码。");
                     println!("密钥指纹（{fp}）已记入 dashboard_totp.armed：之后 secret 被删/被换会按 fail-closed 拒绝并审计（mfa_secret_missing / mfa_secret_mismatch），不会静默关闭 MFA。");
+                }
+                TotpCmd::Encrypt => {
+                    match totp::encrypt_secret_in_place(&dir) {
+                        Ok(true) => println!("✅ 已把明文 secret 加密保存（AES-256-GCM；key: {}）", totp::key_path(&dir).display()),
+                        Ok(false) => println!("无需加密：secret 不存在或已是加密格式（{}）", totp::secret_path(&dir).display()),
+                        Err(e) => anyhow::bail!("加密失败: {e}"),
+                    }
                 }
                 TotpCmd::Verify { code } => {
                     let Some(secret) = totp::load_secret(&dir) else {

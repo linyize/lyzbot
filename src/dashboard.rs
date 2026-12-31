@@ -610,11 +610,13 @@ fn load_mfa_secret(dir: &Path, endpoint: &str, ip: &str) -> Result<String, &'sta
             if let Ok(fp) = crate::totp::arm_secret(dir, &sec) {
                 dash_audit(dir, "mfa_armed", json!({"fp": fp, "endpoint": endpoint, "ip": ip}));
             }
+            // 旧明文 secret 顺手迁成加密存储（失败不影响验证）
+            let _ = crate::totp::encrypt_secret_in_place(dir);
             Ok(sec)
         }
         (None, Some(_)) => {
             dash_audit(dir, "mfa_secret_missing", json!({"endpoint": endpoint, "ip": ip}));
-            Err("先前已启用虚拟 MFA，但密钥文件缺失（疑似被删除）：按 fail-closed 拒绝；恢复密钥或跑 `lyzbot totp init --force` 重设")
+            Err("先前已启用虚拟 MFA，但密钥文件缺失或无法解密（疑似被删/被改/换 key）：按 fail-closed 拒绝；恢复密钥文件或跑 `lyzbot totp init --force` 重设")
         }
         (None, None) => Err("开启了虚拟 MFA 但还没有密钥：先跑 `lyzbot totp init` 生成"),
     }

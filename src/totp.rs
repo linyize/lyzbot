@@ -222,36 +222,156 @@ pub fn mfa_ok() {
     *mfa_fails().lock().unwrap() = (0, 0, 0);
 }
 
-/// 密钥文件路径：`<dir>/dashboard_totp.secret`（0600；存在 = 已启用 MFA）
-pub fn secret_path(dir: &std::path::Path) -> PathBuf {
-    dir.join("dashboard_totp.secret")
+/// 存放 secret/armed/key 的目录：`$LYZBOT_TOTP_DIR` 优先（可指向 root 所有目录，
+/// 防同用户进程改/删），否则默认 `<data_dir>`（profile 目录）
+pub fn store_dir(dir: &std::path::Path) -> std::path::PathBuf {
+    match std::env::var("LYZBOT_TOTP_DIR") {
+        Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v.trim()),
+        _ => dir.to_path_buf(),
+    }
 }
 
-/// 读密钥（去空白）；不存在/空 → None
+/// 密钥文件路径：`<store_dir>/dashboard_totp.secret`（0400；内容 = `enc:v1:...` AES-256-GCM 密文，
+/// 兼容读旧明文；存在 = 已启用 MFA）
+pub fn secret_path(dir: &std::path::Path) -> PathBuf {
+    store_dir(dir).join("dashboard_totp.secret")
+}
+
+/// 加密密钥文件（32 字节 hex，0600）
+pub fn key_path(dir: &std::path::Path) -> std::path::PathBuf {
+    store_dir(dir).join("dashboard_totp.key")
+}
+
+/// 加密后的 secret 前缀（格式 `enc:v1:<base64(nonce12||ciphertext||tag)>`；无前缀 = 旧明文，兼容读）
+pub const ENC_PREFIX: &str = "enc:v1:";
+
+fn hex_encode32(k: &[u8; 32]) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn load_key(dir: &std::path::Path) -> Option<[u8; 32]> {
+    let s = std::fs::read_to_string(key_path(dir)).ok()?;
+    hex_decode32(&s)
+}
+
+/// 读密钥；没有就生成一个写盘（0600）
+fn ensure_key(dir: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    if let Some(k) = load_key(dir) {
+        return Ok(k);
+    }
+    use rand::RngCore;
+    let mut k = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut k);
+    write_private(&key_path(dir), &format!("{}\n", hex_encode32(&k)), 0o600)?;
+    Ok(k)
+}
+
+/// 私密写：tmp（指定权限）→ rename 覆盖目标（原子；目标只读也能覆盖）
+fn write_private(p: &std::path::Path, content: &str, mode: u32) -> std::io::Result<()> {
+    if let Some(par) = p.parent() {
+        std::fs::create_dir_all(par)?;
+    }
+    let mut t = p.as_os_str().to_os_string();
+    t.push(format!(".tmp{}", std::process::id()));
+    let t = std::path::PathBuf::from(t);
+    std::fs::write(&t, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&t, std::fs::Permissions::from_mode(mode));
+    }
+    std::fs::rename(&t, p)
+}
+
+/// AES-256-GCM 加密 secret → `enc:v1:<b64>`
+fn encrypt_secret(key: &[u8; 32], plain: &str) -> Option<String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    use base64::Engine as _;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut nonce = [0u8; 12];
+    {
+        use rand::RngCore;
+        rand::thread_rng().fill_bytes(&mut nonce);
+    }
+    let ct = cipher.encrypt(Nonce::from_slice(&nonce), plain.as_bytes()).ok()?;
+    let mut blob = nonce.to_vec();
+    blob.extend_from_slice(&ct);
+    Some(format!("{ENC_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(&blob)))
+}
+
+/// 解密 `enc:v1:...`；格式不对/密钥不对 → None
+fn decrypt_secret(key: &[u8; 32], s: &str) -> Option<String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    use base64::Engine as _;
+    let b64 = s.strip_prefix(ENC_PREFIX)?;
+    let blob = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    if blob.len() < 12 + 16 {
+        return None;
+    }
+    let (nonce, ct) = blob.split_at(12);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let pt = cipher.decrypt(Nonce::from_slice(nonce), ct).ok()?;
+    String::from_utf8(pt).ok().map(|x| x.trim().to_string())
+}
+
+/// 读密钥（已解密；兼容旧明文文件：无 enc:v1: 前缀直接当明文）；不存在/空/解密失败 → None
 pub fn load_secret(dir: &std::path::Path) -> Option<String> {
     let s = std::fs::read_to_string(secret_path(dir)).ok()?;
     let s = s.trim().to_string();
     if s.is_empty() {
-        None
-    } else {
-        Some(s)
+        return None;
     }
+    if s.starts_with(ENC_PREFIX) {
+        let key = load_key(dir)?;
+        return decrypt_secret(&key, &s);
+    }
+    Some(s)
 }
 
-/// 生成并保存一个新密钥（返回 base32 明文）；旧文件被覆盖（CLI 侧用 dashboard_totp_armed 判重，见 main.rs totp init）
+/// 明文 secret 文件就地加密（旧部署迁移；已加密/没有 → Ok(false)）。armed 指纹基于明文，不变
+pub fn encrypt_secret_in_place(dir: &std::path::Path) -> std::io::Result<bool> {
+    let p = secret_path(dir);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    let s = raw.trim().to_string();
+    if s.is_empty() || s.starts_with(ENC_PREFIX) {
+        return Ok(false);
+    }
+    let key = ensure_key(dir)?;
+    let enc = encrypt_secret(&key, &s)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "加密失败"))?;
+    write_private(&p, &format!("{enc}\n"), 0o400)?;
+    Ok(true)
+}
+
+/// 生成并保存一个新密钥（返回 base32 明文；磁盘写加密文件 0400 + key 0600 + armed 指纹）。
+/// 覆盖保护在 CLI 层（`lyzbot totp init` 已有密钥拒绝覆盖，--force 才重设）
 pub fn init_secret(dir: &std::path::Path) -> std::io::Result<String> {
     use rand::RngCore;
     let mut raw = [0u8; 20];
     rand::thread_rng().fill_bytes(&mut raw);
     let b32 = base32_encode(&raw);
-    std::fs::create_dir_all(dir)?;
-    let p = secret_path(dir);
-    std::fs::write(&p, &b32)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-    }
+    std::fs::create_dir_all(store_dir(dir))?;
+    let key = ensure_key(dir)?;
+    let enc = encrypt_secret(&key, &b32)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "加密失败"))?;
+    write_private(&secret_path(dir), &format!("{enc}\n"), 0o400)?;
     // 同时落 armed 标记（记录指纹），用于之后的 fail-closed 防篡改校验
     let _ = arm_secret(dir, &b32);
     Ok(b32)
@@ -270,7 +390,7 @@ pub fn secret_fingerprint(secret: &str) -> String {
 /// 存在它 → MFA 视为已启用（fail-closed）：之后 secret 文件被删/被换，
 /// 不会静默关掉 MFA，而是校验失败 → 拒绝 + 审计（dash: mfa_secret_missing / mfa_secret_mismatch）
 pub fn armed_path(dir: &std::path::Path) -> std::path::PathBuf {
-    dir.join("dashboard_totp.armed")
+    store_dir(dir).join("dashboard_totp.armed")
 }
 
 /// 读 armed 指纹；无/空 → None
@@ -286,7 +406,7 @@ pub fn armed_fingerprint(dir: &std::path::Path) -> Option<String> {
 
 /// 写 armed 指纹（0600，tmp+rename），返回写入的指纹
 pub fn arm_secret(dir: &std::path::Path, secret: &str) -> std::io::Result<String> {
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(store_dir(dir))?;
     let fp = secret_fingerprint(secret);
     let p = armed_path(dir);
     let tmp = p.with_extension("armed.tmp");
@@ -401,11 +521,46 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let m = std::fs::metadata(secret_path(&dir)).unwrap().permissions().mode() & 0o777;
-            assert_eq!(m, 0o600);
+            assert_eq!(m, 0o400, "secret 文件只读");
+            let km = std::fs::metadata(key_path(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(km, 0o600, "key 文件 0600");
         }
+        // 磁盘上不是明文 secret，而是 enc:v1: 密文
+        let on_disk = std::fs::read_to_string(secret_path(&dir)).unwrap();
+        assert!(on_disk.starts_with(ENC_PREFIX), "{on_disk}");
+        assert!(!on_disk.contains(&s), "磁盘不应出现明文 secret");
         let uri = otpauth_uri(&s, "hub");
         assert!(uri.starts_with("otpauth://totp/lyzbot:hub?secret="), "{uri}");
         assert!(uri.contains("issuer=lyzbot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 加密存储：明文旧文件可读 + 原地加密后可读 + 指纹不变；key 缺失/错 key → 解密失败(None)
+    #[test]
+    fn secret_encrypted_at_rest_and_legacy_migration() {
+        let dir = std::env::temp_dir().join(format!("lyzbot-totp-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = base32_encode(b"0123456789abcdefghij");
+        // 1) 旧明文文件：可读、指纹稳定
+        std::fs::write(secret_path(&dir), &plain).unwrap();
+        assert_eq!(load_secret(&dir).as_deref(), Some(plain.as_str()));
+        let fp = secret_fingerprint(&plain);
+        arm_secret(&dir, &plain).unwrap();
+        // 2) 原地加密：返回 true，再调返回 false（幂等）；磁盘是密文；仍可读；指纹不变
+        assert!(encrypt_secret_in_place(&dir).unwrap());
+        assert!(!encrypt_secret_in_place(&dir).unwrap());
+        let on_disk = std::fs::read_to_string(secret_path(&dir)).unwrap();
+        assert!(on_disk.starts_with(ENC_PREFIX) && !on_disk.contains(&plain));
+        assert_eq!(load_secret(&dir).as_deref(), Some(plain.as_str()));
+        assert_eq!(secret_fingerprint(&load_secret(&dir).unwrap()), fp);
+        assert_eq!(armed_fingerprint(&dir), Some(fp));
+        // 3) key 丢失 → 读不出（fail-closed 由上层 403+审计）
+        std::fs::remove_file(key_path(&dir)).unwrap();
+        assert!(load_secret(&dir).is_none());
+        // 4) key 换成别的 → 解密失败
+        write_private(&key_path(&dir), &format!("{}\n", "ab".repeat(32)), 0o600).unwrap();
+        assert!(load_secret(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

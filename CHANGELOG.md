@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **MFA 密钥加密保存 + 文件保护**：secret 以 `enc:v1:<base64(nonce||ct)>`（AES-256-GCM）存盘、文件 0400 只读，密钥 `dashboard_totp.key` 0600；兼容读旧明文并自动/手动迁移（新命令 `lyzbot totp encrypt`）；新增 `LYZBOT_TOTP_DIR` 可把 secret/key/armed 放到 root 所有目录（服务可读、同用户不可改删）；`lyzbot totp init` 已有密钥拒绝覆盖（`--force` 重设）
 - **MFA 密钥防篡改（fail-closed）**：`lyzbot totp init` 写 `dashboard_totp.armed`（记录密钥指纹 sha1 前 8 字节）；之后 secret 被删/被换 → MFA 不会静默关闭，验码 403（`mfa_secret_missing` / `mfa_secret_mismatch`）并记审计；老部署（有 secret 无 armed）首次校验自动 armed（审计 `mfa_armed`）；`lyzbot totp init` 已有密钥时拒绝覆盖，确认重设加 `--force`（审计 `totp_reset`）；登录/对话/写操作三处 gate 统一走 `load_mfa_secret` 校验；关闭 MFA = 显式删 secret + armed
 - **dashboard 登录二次验证（虚拟 MFA / TOTP）**：进入 dashboard 页面默认多一道 6 位验证码——有 TOTP 密钥（`lyzbot totp init`）即自动生效（`[dashboard] login_mfa = true/false` 可强制开/关）。流程：`/?t=<token>` 校验后 302 `/mfa`（带 5 分钟 `lyzbot_dash_pending` cookie，不发正式 cookie）→ 输入验证码 POST `/api/login/mfa` → 才发会话 cookie（值 `token.mfa`，裸 token cookie 一律 401）并清 pending；`/api/*?t=` 仍可用但不种 cookie；验码复用 TOTP 限速/防重放/审计（`login_mfa_ok` / `login_mfa_pending`）。流程页 `/mfa` + `/mfa.js`（CSP 兼容，无内联脚本）
 - **dashboard 手机端：会话中对话区占满全屏**：点「开始对话」后 body 加 `chat-live`，窄屏（≤640px）`#tab-chat` 固定 100dvh 全屏覆盖顶栏/标签栏，消息区自适应撑满、输入框 16px 防 iOS 缩放、安全区留白；「结束」后恢复常规布局
