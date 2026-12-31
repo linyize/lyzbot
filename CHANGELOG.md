@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.23] - 2026-12-21
+
 ### Added
 - **dashboard 安全加固（3 项）**：
   - **登录失败限速**：按客户端 IP（`X-Forwarded-For` 第一项优先——nginx 反代场景；否则 TCP peer；**本机回环无 XFF 直连不限**）统计 401：60s 窗口内 ≥5 次 → 429（带 `Retry-After`），封禁 60s 起指数退避封顶 15 分钟，封禁期间正确 token 也先 429；成功登录清零
@@ -655,7 +657,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.22...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.23...HEAD
+[0.5.23]: https://github.com/linyize/lyzbot/compare/v0.5.22...v0.5.23
 [0.5.22]: https://github.com/linyize/lyzbot/compare/v0.5.21...v0.5.22
 [0.5.21]: https://github.com/linyize/lyzbot/compare/v0.5.20...v0.5.21
 [0.5.20]: https://github.com/linyize/lyzbot/compare/v0.5.19...v0.5.20
