@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.22] - 2026-12-31
+
 ### Added
 - **远程对话通道（节点对话）**：hub 网页经组网链路对节点 agent 开多轮对话（文本+markdown，不支持多媒体/文件）
   - 链路帧新增 `t:"chat"`（hub→节点：`open`/`send`/`approve`/`close`，带 `cid`）与 `t:"chat_ev"`（节点→hub：`opened`/`say`/`tool`/`approval`/`done`/`error`）；link 侧 `ChatHandler` 回调 + `LinkConn::send_value`，hub/client 两端接入（`src/link.rs`）
@@ -640,7 +642,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.21...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.5.22...HEAD
+[0.5.22]: https://github.com/linyize/lyzbot/compare/v0.5.21...v0.5.22
 [0.5.21]: https://github.com/linyize/lyzbot/compare/v0.5.20...v0.5.21
 [0.5.20]: https://github.com/linyize/lyzbot/compare/v0.5.19...v0.5.20
 [0.5.19]: https://github.com/linyize/lyzbot/compare/v0.5.18...v0.5.19
