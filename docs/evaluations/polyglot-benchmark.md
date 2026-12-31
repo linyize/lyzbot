@@ -13,6 +13,12 @@ The 7 exercises that needed the second attempt: `python/grep`, `go/counter`,
 `javascript/{affine-cipher,bowling,complex-numbers,rational-numbers,resistor-color-trio}`.
 Full per-exercise data: [`data/polyglot-2027-01-01.jsonl`](data/polyglot-2027-01-01.jsonl).
 
+Raw logs (5.2 MB): https://github.com/linyize/lyzbot/releases/download/eval-polyglot-2027-01-01/polyglot-2027-01-01-logs.tar.gz
+— per exercise the isolated lyzbot home (`lyzbot.db` with prompt/final answer/tool calls,
+`audit.jsonl`), the final source files with build artifacts stripped, `results.jsonl` with the
+full test-command output of every attempt, and the runner (`harness/run_lyzbot.py`,
+`harness/Dockerfile`).
+
 ## What was run
 
 Corpus: [Aider-AI/polyglot-benchmark](https://github.com/Aider-AI/polyglot-benchmark) — 225 Exercism
