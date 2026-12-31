@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- **模型把工具调用写成 DSML 文本塞进 content → 直接当回复发给用户**（2026-12-31 QQ 线上：deepseek-flash 回复正文出现 `<｜｜DSML｜｜ calls>`/`invoke`/`parameter` 原文一段 terminal 调用，工具没执行）：
+  - `model::extract_dsml_tool_calls(content) -> (剥掉标记的正文, Vec<ToolCall>)`：解析 DSML calls 块（多 invoke、多 parameter、`string="false"` 按 JSON 解析），id 生成 `call_dsml_N`
+  - `parse_stream`（流式）与 `chat_one`（非流式）在 `tool_calls` 为空时从 content 抢救：有调用 → 当正常 tool_calls 执行（并把 `tool_calls`/`reasoning_content` 写回 assistant 消息以便回灌）；只剩截断残块 → 剥掉标记只清洗正文，保证标记不外泄
+  - 单测 4 条（线上原样样本、多 invoke+参数类型、截断残块、普通文本不动）；对应 Hermes 侧 `tool-call-salvage` 插件的“标记不外泄”保证
+
 ## [0.5.17] - 2026-12-31
 
 ### Fixed

@@ -54,6 +54,98 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// 从 `content` 正文里「抢救」出模型写成文本的工具调用标记，并从正文剥掉。
+///
+/// 背景：deepseek-flash 等新模型在部分回合会把工具调用按 DSML 标记写进 assistant
+/// 正文（而不是标准 `tool_calls` 字段），原样发给用户就是一段没法执行的标记文本
+/// （2026-12-31 QQ 线上实测）。格式：
+/// ```text
+/// <｜｜DSML｜｜ calls>
+/// <｜｜DSML｜｜ invoke name="terminal">
+/// <｜｜DSML｜｜ parameter name="command" string="true">ls</｜｜DSML｜｜ parameter>
+/// </｜｜DSML｜｜ invoke>
+/// </｜｜DSML｜｜ calls>
+/// ```
+/// 行为：
+/// - 找到成对 calls 块且其中有 invoke → 返回 (剥掉标记后的正文, 各调用)；参数拼成 JSON 对象，
+///   `string="false"` 的参数尝试按 JSON 原样解析，其余按字符串。
+/// - calls 块开了头但没闭合（如回复被 length 截断）→ 剥掉残块、返回 0 个调用（保证标记
+///   不外泄；调用不完整也没法执行）。
+/// - 没有 DSML 标记 → 原样返回（不动正文）。
+pub fn extract_dsml_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
+    const CALLS_OPEN: &str = "<｜｜DSML｜｜ calls>";
+    const CALLS_CLOSE: &str = "</｜｜DSML｜｜ calls>";
+    const INVOKE_OPEN: &str = "<｜｜DSML｜｜ invoke name=\"";
+    const INVOKE_CLOSE: &str = "</｜｜DSML｜｜ invoke>";
+    const PARAM_OPEN: &str = "<｜｜DSML｜｜ parameter name=\"";
+    const PARAM_CLOSE: &str = "</｜｜DSML｜｜ parameter>";
+    if !content.contains(CALLS_OPEN) {
+        return (content.to_string(), Vec::new());
+    }
+    let mut out = String::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut rest = content;
+    while let Some(s) = rest.find(CALLS_OPEN) {
+        out.push_str(&rest[..s]);
+        let after = &rest[s + CALLS_OPEN.len()..];
+        let Some(e) = after.find(CALLS_CLOSE) else {
+            // 不闭合（截断）：残块丢弃，不再外泄
+            rest = "";
+            break;
+        };
+        let block = &after[..e];
+        let mut brest = block;
+        while let Some(i) = brest.find(INVOKE_OPEN) {
+            let nrest = &brest[i + INVOKE_OPEN.len()..];
+            let Some(q) = nrest.find('"') else { break };
+            let name = &nrest[..q];
+            let Some(gt) = nrest[q..].find('>') else { break };
+            let inner_rest = &nrest[q + gt + 1..];
+            let body_end = inner_rest.find(INVOKE_CLOSE).unwrap_or(inner_rest.len());
+            let inner = &inner_rest[..body_end];
+            let mut obj = serde_json::Map::new();
+            let mut prest = inner;
+            while let Some(p) = prest.find(PARAM_OPEN) {
+                let pn = &prest[p + PARAM_OPEN.len()..];
+                let Some(q2) = pn.find('"') else { break };
+                let pname = &pn[..q2];
+                let Some(gt2) = pn[q2..].find('>') else { break };
+                let attrs = &pn[q2..q2 + gt2];
+                let as_str = !attrs.contains("string=\"false\"");
+                let vrest = &pn[q2 + gt2 + 1..];
+                let v_end = vrest.find(PARAM_CLOSE).unwrap_or(vrest.len());
+                let val = &vrest[..v_end];
+                let jv = if as_str {
+                    json!(val)
+                } else {
+                    serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| json!(val))
+                };
+                obj.insert(pname.to_string(), jv);
+                if v_end + PARAM_CLOSE.len() <= vrest.len() {
+                    prest = &vrest[v_end + PARAM_CLOSE.len()..];
+                } else {
+                    break;
+                }
+            }
+            if !name.trim().is_empty() {
+                calls.push(ToolCall {
+                    id: format!("call_dsml_{}", calls.len()),
+                    name: name.trim().to_string(),
+                    arguments: Value::Object(obj).to_string(),
+                });
+            }
+            if body_end + INVOKE_CLOSE.len() <= inner_rest.len() {
+                brest = &inner_rest[body_end + INVOKE_CLOSE.len()..];
+            } else {
+                break;
+            }
+        }
+        rest = &after[e + CALLS_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    (out.trim().to_string(), calls)
+}
+
 pub struct Reply {
     pub message: Value,
     pub content: Option<String>,
@@ -523,8 +615,8 @@ async fn chat_one(
     let body = apply_before_model(cfg, body, "chat")?;
     let resp = post_with_retry(cfg, &body).await?;
     let v: Value = resp.json().await?;
-    let msg = v["choices"][0]["message"].clone();
-    let content = msg["content"].as_str().map(String::from);
+    let mut msg = v["choices"][0]["message"].clone();
+    let mut content = msg["content"].as_str().map(String::from);
     let mut tool_calls = Vec::new();
     if let Some(arr) = msg["tool_calls"].as_array() {
         for tc in arr {
@@ -533,6 +625,38 @@ async fn chat_one(
                 name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
                 arguments: tc["function"]["arguments"].as_str().unwrap_or("{}").to_string(),
             });
+        }
+    }
+    // 模型把工具调用写成 DSML 文本塞进 content（而非 tool_calls 字段）→ 抢救成真正的调用
+    if tool_calls.is_empty() {
+        if let Some(c) = content.as_deref() {
+            let (stripped, extra) = extract_dsml_tool_calls(c);
+            if stripped != c || !extra.is_empty() {
+                content = if stripped.is_empty() { None } else { Some(stripped) };
+                if !extra.is_empty() {
+                    tracing::warn!("模型把工具调用写进正文（DSML 标记），已解析为 {} 个 tool_call", extra.len());
+                    tool_calls = extra;
+                    let arr: Vec<Value> = tool_calls
+                        .iter()
+                        .map(|t| {
+                            json!({"id": t.id, "type": "function",
+                                   "function": {"name": t.name, "arguments": t.arguments}})
+                        })
+                        .collect();
+                    let mut m = json!({
+                        "role": "assistant",
+                        "content": content.clone().map(Value::String).unwrap_or(Value::Null),
+                        "tool_calls": arr
+                    });
+                    if let Some(r) = msg["reasoning_content"].as_str() {
+                        m["reasoning_content"] = json!(r);
+                    }
+                    msg = m;
+                } else {
+                    // 截断残块（没有可执行调用）：只清洗正文，标记不外泄
+                    msg["content"] = content.clone().map(Value::String).unwrap_or(Value::Null);
+                }
+            }
         }
     }
     Ok(Reply {
@@ -686,11 +810,24 @@ async fn parse_stream(resp: reqwest::Response) -> Result<Reply> {
         }
     }
 
-    let tool_calls: Vec<ToolCall> = tcs
+    let mut tool_calls: Vec<ToolCall> = tcs
         .into_iter()
         .filter(|t| !t.1.is_empty())
         .map(|(id, name, arguments)| ToolCall { id, name, arguments })
         .collect();
+
+    // 模型把工具调用写成 DSML 文本塞进 content（而非 tool_calls 字段）→ 抢救成真正的调用
+    if tool_calls.is_empty() {
+        let (stripped, extra) = extract_dsml_tool_calls(&content);
+        if stripped != content {
+            // 也包括截断残块（0 个可执行调用）：标记同样不再外泄
+            content = stripped;
+        }
+        if !extra.is_empty() {
+            tracing::warn!("模型把工具调用写进正文（DSML 标记），已解析为 {} 个 tool_call", extra.len());
+            tool_calls = extra;
+        }
+    }
 
     let msg = if tool_calls.is_empty() {
         json!({"role": "assistant", "content": content})
@@ -744,6 +881,56 @@ mod tests {
         // 普通消息不带该字段（skip_serializing_if）
         let v2 = serde_json::to_value(Message::text("user", "hi")).unwrap();
         assert!(v2.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn dsml_tool_calls_extracted_from_content() {
+        // 2026-12-31 QQ 线上原样样本：deepseek-flash 把 terminal 调用写进正文
+        let c = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"terminal\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">tail -20 /tmp/hprc_chrY/pipeline.log; ls -la /tmp/hprc_chrY/chrY.grch38.full.og</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let (stripped, calls) = extract_dsml_tool_calls(c);
+        assert_eq!(stripped, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "terminal");
+        assert_eq!(calls[0].id, "call_dsml_0");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "tail -20 /tmp/hprc_chrY/pipeline.log; ls -la /tmp/hprc_chrY/chrY.grch38.full.og");
+    }
+
+    #[test]
+    fn dsml_multi_invoke_and_param_types() {
+        let c = "先说明一句\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"read_file\">\n<｜｜DSML｜｜ parameter name=\"path\" string=\"true\">a.txt</｜｜DSML｜｜ parameter>\n<｜｜DSML｜｜ parameter name=\"limit\" string=\"false\">20</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n<｜｜DSML｜｜ invoke name=\"terminal\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">echo hi</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let (stripped, calls) = extract_dsml_tool_calls(c);
+        assert_eq!(stripped, "先说明一句");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        let a0: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a0["path"], "a.txt");
+        assert_eq!(a0["limit"], 20); // string="false" → 按 JSON 数字
+        assert_eq!(calls[1].name, "terminal");
+        assert_eq!(calls[1].id, "call_dsml_1");
+        let a1: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(a1["command"], "echo hi");
+    }
+
+    #[test]
+    fn dsml_unclosed_markup_stripped_no_calls() {
+        // 回复被 length 截断 → 残块剥掉、0 个可执行调用、标记不外泄
+        let c = "正文\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"terminal\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">ls";
+        let (stripped, calls) = extract_dsml_tool_calls(c);
+        assert_eq!(stripped, "正文");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn dsml_plain_text_untouched() {
+        let c = "这是普通回复，提到 DSML 和 <｜符号｜> 但没标记。";
+        let (stripped, calls) = extract_dsml_tool_calls(c);
+        assert_eq!(stripped, c);
+        assert!(calls.is_empty());
+        // 完整的非 calls 标签不影响
+        let c2 = "<｜｜DSML｜｜ invoke name=\"x\">（没有 calls 包裹）";
+        assert_eq!(extract_dsml_tool_calls(c2).0, c2);
+        assert!(extract_dsml_tool_calls(c2).1.is_empty());
     }
 
     #[test]
