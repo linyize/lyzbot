@@ -11,7 +11,7 @@
 //!   GET  /  /app.js /app.css
 //!   GET  /api/status /api/sessions /api/sessions/<key>/messages /api/usage /api/cron[?full=1]
 //!        /api/memory /api/logs /api/skills /api/tools /api/subagents /api/profiles /api/events(SSE)
-//!        /api/cron/run-result /api/model /api/approvals /api/extensions /api/doctor
+//!        /api/cron/run-result /api/model /api/approvals /api/extensions /api/doctor /api/env
 //!   POST /api/pause /api/resume /api/cron/<id>/toggle /api/memory/<id>   （需 --allow-write）
 //!        /api/cron/add /api/cron/<id>/edit|delete|run /api/sessions/delete
 //!        /api/model（复用 /model 覆盖文件） /api/approvals/allow|rule/rm /api/approvals/rules
@@ -351,6 +351,7 @@ fn proxy_allowed(path: &str) -> bool {
             | "/api/logs"
             | "/api/skills"
             | "/api/tools"
+            | "/api/env"
     ) || (path.starts_with("/api/sessions/") && path.ends_with("/messages"))
 }
 
@@ -879,6 +880,7 @@ fn route(path: &str, q: &[(String, String)], ctx: &Ctx) -> Resp {
         "/api/logs" => api_logs(ctx, q),
         "/api/skills" => api_skills(ctx, q),
         "/api/tools" => api_tools(ctx, q),
+        "/api/env" => api_env(q),
         "/api/cron/run-result" => api_cron_run_result(ctx, q),
         "/api/model" => api_model(ctx, q),
         "/api/approvals" => api_approvals(ctx, q),
@@ -1784,6 +1786,13 @@ fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
         }
         Err(e) => Resp::err(500, &format!("{e:#}")),
     }
+}
+
+/// 本机环境快照（硬件配置/OS/硬件状态）；按需采集 + 60s TTL 缓存（见 src/env.rs）；`?refresh=1` 强制重采。
+/// 只读元数据 → 不属敏感端点，集群 token 可读；经 `?node=` / link 链路代理即可看远程节点。
+fn api_env(q: &[(String, String)]) -> Resp {
+    let refresh = matches!(query_get(q, "refresh").as_deref(), Some("1") | Some("true"));
+    Resp::json(&crate::env::snapshot(refresh))
 }
 
 // ---------------- POST 写操作（仅 --allow-write；调用方已验 token + CSRF 头） ----------------
@@ -3826,6 +3835,30 @@ token_file = "tok.txt"
         let _ = std::fs::remove_dir_all(&base2);
     }
 
+    /// /api/env：本机环境快照（需 token；TTL 内带 cached_age_secs，refresh=1 强制重采）
+    #[tokio::test]
+    async fn api_env_snapshot_and_refresh() {
+        let base = mk_base("api-env");
+        let ctx = mk_ctx(base.clone(), "tok-env-123456", false, false);
+        let addr = start_server(ctx).await;
+        let (c, b) = http_req(addr, "GET", "/api/env?t=tok-env-123456", "", "").await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["platform"], std::env::consts::OS);
+        assert!(v["collected_at"].as_u64().is_some());
+        assert!(!v["host"]["hostname"].as_str().unwrap_or("").is_empty());
+        // refresh=1 立即重采（响应不带 cached_age_secs）
+        let (c, b3) = http_req(addr, "GET", "/api/env?refresh=1&t=tok-env-123456", "", "").await;
+        assert_eq!(c, 200, "{b3}");
+        let v3: Value = serde_json::from_str(&b3).unwrap();
+        assert!(v3.get("cached_age_secs").is_none());
+        assert!(v3["collected_at"].as_u64().unwrap() >= v["collected_at"].as_u64().unwrap());
+        // 未授权 401
+        let (c, _) = http_req(addr, "GET", "/api/env", "", "").await;
+        assert_eq!(c, 401);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 非回环绑定默认拒绝（需 --insecure-plain-http 显式放行）
     #[tokio::test]
     async fn non_loopback_bind_requires_insecure_flag() {
@@ -3854,7 +3887,7 @@ token_file = "tok.txt"
             assert!(b.contains("敏感端点"), "{p} body={b}");
         }
         // 元数据端点不受影响
-        for p in ["/api/status", "/api/sessions", "/api/usage", "/api/cron", "/api/skills", "/api/tools", "/api/nodes"] {
+        for p in ["/api/status", "/api/sessions", "/api/usage", "/api/cron", "/api/skills", "/api/tools", "/api/nodes", "/api/env"] {
             let (c, b) = http_req(addr, "GET", p, cl, "").await;
             assert_eq!(c, 200, "{p} body={b}");
         }

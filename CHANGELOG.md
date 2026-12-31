@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **本机环境采集 + dashboard 环境卡片（`/api/env`）**：`src/env.rs` 采集硬件配置/OS/硬件状态（hostname/OS/内核/运行时长、CPU 型号核数负载占用、内存、磁盘、温度、网卡、lyzbot 版本；GPU 暂 null）。**按需采集 + 60s TTL 缓存**（`ENV_TTL_SECS`，`?refresh=1` 强制重采）——没人看 dashboard 零开销。Linux 纯读 `/proc` `/sys` `statvfs` 零子进程；macOS（sysctl/vm_stat/df）与 Windows（PowerShell CIM）用一次性短子进程兜底，字段缺失=null 不报错。`/api/env` 加入只读代理白名单：`?node=` 与 link 链路即可看远程节点环境；概览页新增「环境信息」卡片区（主机/系统/运行时长/平台/CPU/负载/内存/磁盘/温度/版本）
 - **模型供应商 CRUD + 思考强度设置（设置页）**：`POST /api/model/provider` 新增/编辑 `[[model.providers]]`（toml_edit 保注释/格式；写前用 Config 反解析校验，防写坏；改前备份 `config.toml.bak`；编辑时 api_key 留空=保留旧值；支持 name/api_base/model/api_key/reasoning_effort/web_tools/tier，名 `[A-Za-z0-9._-]{1,32}` 且不能叫 reset）；`POST /api/model/provider/rm` 删除；`POST /api/model/effort` 设思考强度（default/none/low/high/max，写 model_override.json 的 reasoning_effort，无 override 时以当前生效端点+模型为基底创建；default=清掉 override 的 effort 回服务器默认）；`GET /api/model` 增 `reasoning_effort`（生效）/`config_reasoning_effort`，providers 带 reasoning_effort/web_tools/has_key（**不回传 api_key**）；新依赖 toml_edit 0.22；UI：设置页思考强度下拉 + 供应商表（切换/编辑/删除）+ 新增/编辑供应商表单；单测覆盖新增/编辑保留 key/非法输入/删除/effort 全流程
 - **dashboard 本机控制能力强化（设置页 + 定时任务页）**——列表里的 6 项本机控制全部落地（均走 `--allow-write` + CSRF + `<data_dir>/audit.jsonl` 审计）：
   1. **定时任务 CRUD + 立即执行**：`POST /api/cron/add`、`/api/cron/<id>/edit|delete`、`/api/cron/<id>/run`（后台跑 `lyzbot [--profile P] cron run <id>` 子进程，结果落 `<dir>/cron/.run-<id>.json`，`GET /api/cron/run-result?id=` 轮询，ANSI 颜色剥离）；`/api/cron?full=1` 返回完整 prompt 供编辑；输入校验与 `lyzbot cron add` 一致（5 字段、目标前缀、prompt/script 至少一个、script 相对名）

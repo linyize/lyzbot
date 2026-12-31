@@ -174,6 +174,94 @@
     if (d.db_error) html += `<div class="card bad"><div class="k">数据库</div><div class="v small">${esc(d.db_error)}</div></div>`;
     if (d.config_error) html += `<div class="card bad"><div class="k">配置</div><div class="v small">${esc(d.config_error)}</div></div>`;
     $("overview").innerHTML = html + svc;
+    loadEnv().catch(() => {});
+  }
+
+  // ---------------- 环境信息（硬件配置/OS/硬件状态；远程节点经 ?node= 代理） ----------------
+  function fmtUptime(s) {
+    if (s == null) return "不可用";
+    s = Number(s);
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d} 天 ${h} 小时`;
+    if (h > 0) return `${h} 小时 ${m} 分`;
+    return `${m} 分钟`;
+  }
+  function fmtGB(mb) {
+    if (mb == null) return "不可用";
+    if (Number(mb) < 1024) return `${Math.round(Number(mb))} MB`;
+    return (Number(mb) / 1024).toFixed(1) + " GB";
+  }
+  async function loadEnv() {
+    const el = $("env");
+    if (!el) return;
+    let d;
+    try {
+      d = await api("/api/env");
+    } catch (e) {
+      el.innerHTML = `<div class="card bad"><div class="k">环境</div><div class="v small">${esc((e && e.message) || e)}</div></div>`;
+      return;
+    }
+    const h = d.host || {};
+    const cpu = d.cpu || {};
+    const mem = d.mem || {};
+    const cards = [];
+    const add = (k, v, wide, small) =>
+      cards.push(`<div class="card${wide ? " wide" : ""}"><div class="k">${esc(k)}</div><div class="v${small ? " small" : ""}">${v}</div></div>`);
+    add("主机", esc(h.hostname || "—"));
+    add("操作系统", esc(h.os || "—") + (h.kernel ? ` <span class="dim">· 内核 ${esc(h.kernel)}</span>` : ""), true, true);
+    add("运行时长", esc(fmtUptime(h.uptime_secs)));
+    if (d.platform) add("平台", esc(d.platform) + " / " + esc(d.arch || ""));
+    if (cpu.model)
+      add("CPU", `${esc(cpu.model)}${cpu.cores ? ` <span class="dim">· ${cpu.cores} 核</span>` : ""}`, true, true);
+    else if (cpu.cores) add("CPU 核数", String(cpu.cores));
+    const loads = Array.isArray(cpu.load) && cpu.load.length ? cpu.load.map((x) => Number(x).toFixed(2)).join(" / ") : "";
+    if (loads || cpu.usage_pct != null) {
+      const parts = [];
+      if (loads) parts.push("负载 " + loads);
+      if (cpu.usage_pct != null) parts.push("占用 " + Number(cpu.usage_pct).toFixed(1) + "%");
+      add("CPU 负载", esc(parts.join(" · ")));
+    }
+    if (mem.total_mb != null) {
+      const pct = mem.total_mb > 0 ? ((mem.total_mb - (mem.avail_mb || 0)) * 100) / mem.total_mb : 0;
+      add(
+        "内存",
+        `${fmtGB(mem.avail_mb)} 可用 / ${fmtGB(mem.total_mb)}${mem.total_mb ? ` <span class="dim">· 已用 ${pct.toFixed(0)}%</span>` : ""}`,
+        false,
+        true
+      );
+    }
+    const disks = Array.isArray(d.disks) ? d.disks : [];
+    if (disks.length) {
+      const lines = disks
+        .map(
+          (x) =>
+            `<div>${esc(x.mount)} <span class="dim">${fmtGB(x.used_mb)} / ${fmtGB(x.total_mb)}</span> ${esc(
+              String(x.used_pct)
+            )}%</div>`
+        )
+        .join("");
+      add(`磁盘（${disks.length}）`, lines, true, true);
+    } else {
+      add("磁盘", "不可用");
+    }
+    const temps = Array.isArray(d.temps) ? d.temps : [];
+    if (temps.length) {
+      const mx = temps.reduce((a, b) => (Number(b.temp_c) > Number(a.temp_c) ? b : a));
+      add(
+        "温度",
+        `${esc(Number(mx.temp_c).toFixed(1))}°C <span class="dim">· ${esc(mx.name)}（${temps.length} 个传感器）</span>`,
+        false,
+        true
+      );
+    }
+    if (d.lyzbot_version)
+      add(
+        "lyzbot 版本",
+        esc(d.lyzbot_version) + (d.cached_age_secs != null ? ` <span class="dim">· 缓存 ${esc(String(d.cached_age_secs))}s</span>` : ""),
+        true,
+        true
+      );
+    el.innerHTML = cards.join("");
   }
 
   async function loadSkillsTools() {

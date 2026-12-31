@@ -13,6 +13,7 @@ mod config;
 mod cron;
 mod ctxplan;
 mod dashboard;
+mod env;
 mod link;
 mod exec;
 mod evidence;
