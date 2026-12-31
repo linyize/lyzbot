@@ -559,11 +559,12 @@
       root.innerHTML = '<div class="empty">正在查看远程节点：设置面板仅本机可用（远端只读）。</div>';
       return;
     }
-    const [m, ap, ex, st] = await Promise.all([
+    const [m, ap, ex, st, tl] = await Promise.all([
       api("/api/model"),
       api("/api/approvals"),
       api("/api/extensions"),
       api("/api/status"),
+      api("/api/tools"),
     ]);
     const wbtn = (cls, attrs, label) =>
       WRITE ? `<button class="mini ${cls}" ${attrs}>${label}</button>` : "";
@@ -714,7 +715,35 @@
           )}</td></tr>`
       )
       .join("");
+    // --- 工具（启停 + 环境可用性） ---
+    const SRC_ZH = { native: "内置", json: "JSON", mcp: "MCP" };
+    const tlRows = (tl.tools || [])
+      .map((t) => {
+        const av =
+          t.available === true
+            ? "✅ 可用"
+            : t.available === false
+            ? `⚠️ 不可用<span class="dim">：${esc(t.reason || "")}</span>`
+            : `<span class="dim">${esc(t.reason || "未知")}</span>`;
+        return `<tr><td class="mono${t.enabled ? "" : " dim"}">${esc(t.name)}</td><td class="dim">${esc(
+          SRC_ZH[t.source] || "—"
+        )}</td><td>${t.enabled ? "✅ 启用" : "⛔ 停用"}</td><td>${
+          t.enabled ? av : `<span class="dim">${esc(t.reason || "已停用")}</span>`
+        }</td><td class="dim">${esc(
+          (t.description || "").slice(0, 80)
+        )}</td><td>${wbtn(
+          "tool-toggle",
+          `data-name="${esc(t.name)}" data-en="${t.enabled ? "0" : "1"}"`,
+          t.enabled ? "停用" : "启用"
+        )}</td></tr>`;
+      })
+      .join("");
     const extHtml =
+      `<h2>工具（停用 = 写入 tools/.disabled，模型不再看到；下一轮对话生效）</h2>` +
+      `<div class="table-scroll"><table class="tool-tbl"><tr><th>工具</th><th>来源</th><th>状态</th><th>环境</th><th>描述</th><th></th></tr>${
+        tlRows || '<tr><td colspan="6" class="empty">（暂无工具）</td></tr>'
+      }</table></div>` +
+      (tl.disabled_file ? `<div class="mem-item dim mono">${esc(tl.disabled_file)}</div>` : "") +
       `<h2>技能（停用 = 重命名 .md → .md.disabled，模型索引不再收录）</h2>` +
       `<div class="table-scroll"><table><tr><th>技能</th><th>状态</th><th>描述</th><th></th></tr>${
         skRows || '<tr><td colspan="4" class="empty">（暂无技能）</td></tr>'
@@ -848,6 +877,15 @@
           toast("execpolicy.rules 已保存（即时生效）");
         })
       );
+    document.querySelectorAll(".tool-toggle").forEach((b) =>
+      b.addEventListener("click", () => {
+        const en = b.dataset.en === "1";
+        guard(async () => {
+          const r = await post("/api/tools/toggle", { name: b.dataset.name, enabled: en });
+          toast(`工具「${b.dataset.name}」已${en ? "启用" : "停用"}`);
+        });
+      })
+    );
     document.querySelectorAll(".ext-toggle").forEach((b) =>
       b.addEventListener("click", () => {
         const en = b.dataset.en === "1";

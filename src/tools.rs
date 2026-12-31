@@ -72,8 +72,51 @@ fn expand_tool_placeholders(v: &mut Value, tools_dir: &Path) {
     *arr = out;
 }
 
+/// 工具清单里的"禁用名单"文件名（放在 profile 的 tools 目录下，每行一个工具名）
+pub const TOOLS_DISABLED_FILE: &str = ".disabled";
+
+/// 读禁用名单（`<tool_dir>/.disabled`，每行一个名字；空行与 `#` 注释忽略）
+pub fn disabled_tool_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(dir.join(TOOLS_DISABLED_FILE)) {
+        for line in txt.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            if !out.iter().any(|x| x == l) {
+                out.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 写禁用名单（去重排序，原子 tmp+rename）
+pub fn write_disabled_tool_names(dir: &Path, names: &[String]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut v: Vec<String> = names.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    v.sort();
+    v.dedup();
+    let body = if v.is_empty() { String::new() } else { v.join("\n") + "\n" };
+    let tmp = dir.join(format!("{TOOLS_DISABLED_FILE}.tmp"));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, dir.join(TOOLS_DISABLED_FILE))
+}
+
 impl ToolRegistry {
+    /// 正常 discover：发现全部工具后应用禁用名单（<tool_dir>/.disabled）
     pub fn discover(dir: &Path) -> Result<Self> {
+        let mut reg = Self::discover_all(dir)?;
+        let disabled = disabled_tool_names(dir);
+        if !disabled.is_empty() {
+            reg.defs.retain(|d| !disabled.iter().any(|n| n == &d.name));
+        }
+        Ok(reg)
+    }
+
+    /// 与 discover 相同但**不**应用禁用名单（dashboard 展示"已停用"工具的来源/描述用）
+    pub fn discover_all(dir: &Path) -> Result<Self> {
         // 内置（native）工具优先注册；同名 JSON 模板被忽略（旧安装的 Python 残留可删）
         let mut defs = crate::native_tools::defs();
         let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
@@ -501,6 +544,37 @@ fn top_level_first_segment(cmd: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_list_skips_tools_in_discover() {
+        let dir = std::env::temp_dir().join(format!("lyz_tools_dis_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 一个 JSON 工具（假解释器也行：discover 不执行）
+        std::fs::write(
+            dir.join("mytool.json"),
+            r#"{"name":"mytool","description":"t","input_schema":{"type":"object"},"command":["python3","/bin/true"]}"#,
+        )
+        .unwrap();
+        // 注释 + 空行 + 一个真禁用名（native 工具 read_file）
+        std::fs::write(dir.join(TOOLS_DISABLED_FILE), "# 注释\n\nread_file\nmytool\n").unwrap();
+        let names = disabled_tool_names(&dir);
+        assert_eq!(names, vec!["read_file".to_string(), "mytool".to_string()], "{names:?}");
+        let reg = ToolRegistry::discover(&dir).unwrap();
+        assert!(!reg.defs.iter().any(|d| d.name == "read_file"), "read_file 应被过滤");
+        assert!(!reg.defs.iter().any(|d| d.name == "mytool"), "mytool 应被过滤");
+        assert!(reg.defs.iter().any(|d| d.name == "find_files"), "其它 native 保留");
+        // 去掉禁用 → 恢复
+        write_disabled_tool_names(&dir, &[]).unwrap();
+        assert!(disabled_tool_names(&dir).is_empty());
+        let reg2 = ToolRegistry::discover(&dir).unwrap();
+        assert!(reg2.defs.iter().any(|d| d.name == "read_file"));
+        assert!(reg2.defs.iter().any(|d| d.name == "mytool"));
+        // 去重排序
+        write_disabled_tool_names(&dir, &["b".into(), "a".into(), "a".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(TOOLS_DISABLED_FILE)).unwrap(), "a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sleep_guard_blocks_polling_but_not_legit() {

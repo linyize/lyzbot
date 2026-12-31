@@ -293,3 +293,11 @@ td.ops button.mini { margin-left: 4px; }
 #set-body .mem-item { margin: 6px 0 10px; }
 #set-body table { margin-top: 4px; }
 #set-body .table-scroll { margin-bottom: 8px; }
+/* 设置页工具表：窄屏横向滚动，状态/操作列不折行，长描述省略 */
+#set-body table.tool-tbl { min-width: 940px; }
+#set-body table.tool-tbl td:nth-child(1),
+#set-body table.tool-tbl td:nth-child(2),
+#set-body table.tool-tbl td:nth-child(3),
+#set-body table.tool-tbl td:nth-child(6) { white-space: nowrap; }
+#set-body table.tool-tbl td:nth-child(4) { max-width: 320px; overflow-wrap: anywhere; }
+#set-body table.tool-tbl td:nth-child(5) { max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

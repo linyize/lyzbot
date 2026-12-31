@@ -16,6 +16,7 @@
 //!        /api/cron/add /api/cron/<id>/edit|delete|run /api/sessions/delete
 //!        /api/model（复用 /model 覆盖文件） /api/approvals/allow|rule/rm /api/approvals/rules
 //!        /api/skills/toggle /api/plugins/toggle /api/service/restart （仅已安装 unit）
+//!        /api/tools/toggle（工具停用/启用，写 <profile>/tools/.disabled）
 //!   ?profile=<name> 对任意 api 生效（--all 时列出所有 profile）
 
 use anyhow::{Context, Result};
@@ -1770,22 +1771,160 @@ fn api_doctor() -> Resp {
 }
 
 fn api_tools(ctx: &Ctx, q: &[(String, String)]) -> Resp {
-    let Some(dir) = prof_dir(ctx, &prof_param(ctx, q)) else {
-        return prof_reject(&prof_param(ctx, q));
+    let prof = prof_param(ctx, q);
+    let Some(dir) = prof_dir(ctx, &prof) else {
+        return prof_reject(&prof);
     };
-    match crate::tools::ToolRegistry::discover(&dir.join("tools")) {
-        Ok(reg) => {
-            let rows: Vec<Value> = reg
-                .defs
-                .iter()
-                .map(|d| {
-                    json!({"name": d.name, "description": d.description, "deferred": d.deferred, "needs_approval": d.needs_approval})
-                })
-                .collect();
-            Resp::json(&json!({"tools": rows}))
+    let tdir = dir.join("tools");
+    let reg = match crate::tools::ToolRegistry::discover_all(&tdir) {
+        Ok(r) => r,
+        Err(e) => return Resp::err(500, &format!("{e:#}")),
+    };
+    let disabled = crate::tools::disabled_tool_names(&tdir);
+    let mut rows: Vec<Value> = reg
+        .defs
+        .iter()
+        .map(|d| {
+            let enabled = !disabled.iter().any(|n| n == &d.name);
+            let (av, reason) = if enabled {
+                tool_availability(ctx, &dir, d)
+            } else {
+                (None, "已停用".to_string())
+            };
+            let source = if d.native {
+                "native"
+            } else if d.mcp.is_some() {
+                "mcp"
+            } else {
+                "json"
+            };
+            json!({
+                "name": d.name,
+                "description": d.description,
+                "deferred": d.deferred,
+                "needs_approval": d.needs_approval,
+                "source": source,
+                "enabled": enabled,
+                "available": av,
+                "reason": reason,
+            })
+        })
+        .collect();
+    // 禁用名单里已不存在的名字（工具被删/换机器）也列出来，方便在 UI 里清理
+    for n in &disabled {
+        if !reg.defs.iter().any(|d| &d.name == n) {
+            rows.push(json!({
+                "name": n,
+                "description": "",
+                "deferred": false,
+                "needs_approval": false,
+                "source": "",
+                "enabled": false,
+                "available": null,
+                "reason": "已停用（该工具当前不存在，可点启用清理）",
+            }));
         }
-        Err(e) => Resp::err(500, &format!("{e:#}")),
     }
+    rows.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    Resp::json(&json!({
+        "tools": rows,
+        "disabled_file": tdir.join(crate::tools::TOOLS_DISABLED_FILE).display().to_string(),
+    }))
+}
+
+/// 在 PATH 里找可执行文件（Windows 额外试 PATHEXT 后缀；带路径分隔符则直接看该路径）
+fn which_prog(prog: &str) -> bool {
+    if prog.contains('/') || prog.contains('\\') {
+        return Path::new(prog).is_file();
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&paths) {
+            for ext in &exts {
+                if d.join(format!("{prog}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 工具在当前环境是否可用 → (Some(true/false), 原因)；None = 无法判定（MCP 依赖 server 可达）
+fn tool_availability(ctx: &Ctx, prof_dir: &Path, d: &crate::tools::ToolDef) -> (Option<bool>, String) {
+    if d.mcp.is_some() {
+        return (None, "MCP 工具（依赖 server 可达）".into());
+    }
+    if d.native {
+        match d.name.as_str() {
+            "ssh_exec" => {
+                let reg_path = ctx.base.join("machines.json");
+                let ok_reg = std::fs::read_to_string(&reg_path)
+                    .ok()
+                    .map(|t| match serde_json::from_str::<Value>(&t) {
+                        Ok(Value::Array(a)) => !a.is_empty(),
+                        Ok(Value::Object(o)) => o
+                            .get("machines")
+                            .and_then(|m| m.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !ok_reg {
+                    return (Some(false), format!("未登记远程机器（{} 不存在或为空）", reg_path.display()));
+                }
+                if !which_prog("ssh") {
+                    return (Some(false), "本机找不到 ssh 命令".into());
+                }
+                return (Some(true), String::new());
+            }
+            "web_search" => {
+                let key_env = std::env::var("DEEPSEEK_API_KEY").map(|s| !s.trim().is_empty()).unwrap_or(false);
+                let key_cfg = std::fs::read_to_string(prof_dir.join("config.toml"))
+                    .ok()
+                    .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
+                    .and_then(|v| {
+                        v.get("model")
+                            .and_then(|m| m.get("api_key"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(false);
+                if !key_env && !key_cfg {
+                    return (Some(false), "模型 api_key 为空（web_search 走模型接口 /v1/tools/search）".into());
+                }
+                return (Some(true), String::new());
+            }
+            _ => return (Some(true), String::new()),
+        }
+    }
+    // JSON 子进程工具：解释器存在 + 脚本存在
+    let prog = d.command.first().map(|s| s.as_str()).unwrap_or("");
+    if prog.is_empty() {
+        return (Some(false), "command 为空".into());
+    }
+    if !which_prog(prog) {
+        return (Some(false), format!("解释器不存在: {prog}"));
+    }
+    if let Some(script) = d.command.get(1) {
+        let s = script.trim();
+        let looks_like_path =
+            s.contains('/') || s.contains('\\') || s.ends_with(".py") || s.ends_with(".js") || s.ends_with(".sh");
+        if looks_like_path && !Path::new(s).is_file() {
+            return (Some(false), format!("脚本不存在: {s}"));
+        }
+    }
+    (Some(true), String::new())
 }
 
 /// 本机环境快照（硬件配置/OS/硬件状态）；按需采集 + 60s TTL 缓存（见 src/env.rs）；`?refresh=1` 强制重采。
@@ -2195,6 +2334,49 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx) -> Res
                     Resp::json(&json!({"ok": true, "path": rf.display().to_string()}))
                 }
                 Err(e) => Resp::err(500, &format!("写 rules 失败: {e}")),
+            }
+        }
+        "/api/tools/toggle" => {
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let enabled = bv.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            if name.is_empty()
+                || name.len() > 64
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Resp::err(400, "工具名非法");
+            }
+            let tdir = dir.join("tools");
+            let mut names = crate::tools::disabled_tool_names(&tdir);
+            if enabled {
+                if !names.iter().any(|n| n == &name) {
+                    return Resp::err(404, "该工具不在禁用名单");
+                }
+                names.retain(|n| n != &name);
+            } else {
+                let exists = names.iter().any(|n| n == &name)
+                    || crate::tools::ToolRegistry::discover(&tdir)
+                        .map(|r| r.defs.iter().any(|d| d.name == name))
+                        .unwrap_or(false);
+                if !exists {
+                    return Resp::err(404, "未找到该工具");
+                }
+                if !names.iter().any(|n| n == &name) {
+                    names.push(name.clone());
+                }
+            }
+            match crate::tools::write_disabled_tool_names(&tdir, &names) {
+                Ok(_) => {
+                    dash_audit(
+                        &dir,
+                        if enabled { "tool_enable" } else { "tool_disable" },
+                        json!({"name": name}),
+                    );
+                    Resp::json(&json!({
+                        "ok": true, "name": name, "enabled": enabled,
+                        "note": "下一轮对话生效（工具清单每次对话开始时重新发现）"
+                    }))
+                }
+                Err(e) => Resp::err(500, &format!("写禁用名单失败: {e}")),
             }
         }
         "/api/skills/toggle" => {
@@ -3833,6 +4015,46 @@ token_file = "tok.txt"
         assert_eq!(c, 200);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    /// /api/tools：带 enabled/available/source；/api/tools/toggle 停用/启用（写 tools/.disabled，discover 过滤）
+    #[tokio::test]
+    async fn api_tools_status_and_toggle() {
+        let base = mk_base("tools-toggle");
+        let ctx = mk_ctx(base.clone(), "tok-tools-123456", true, false);
+        let addr = start_server(ctx).await;
+        let auth = "Authorization: Bearer tok-tools-123456\r\n";
+        let (c, b) = http_req(addr, "GET", "/api/tools", auth, "").await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let tools = v["tools"].as_array().unwrap();
+        let t = tools.iter().find(|t| t["name"] == "read_file").expect("read_file 应在");
+        assert_eq!(t["enabled"], true);
+        assert_eq!(t["source"], "native");
+        assert_eq!(t["available"], true);
+        assert!(v["disabled_file"].as_str().unwrap().ends_with(".disabled"));
+        // 停用（POST 需 CSRF 头）
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-tools-123456\r\n";
+        let (c, b) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"read_file","enabled":false}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(std::fs::read_to_string(base.join("tools").join(".disabled")).unwrap().contains("read_file"));
+        let (_, b) = http_req(addr, "GET", "/api/tools", auth, "").await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let t = v["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read_file").unwrap().clone();
+        assert_eq!(t["enabled"], false, "{v}");
+        assert_eq!(t["reason"], "已停用");
+        // 启用恢复
+        let (c, b) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"read_file","enabled":true}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(!std::fs::read_to_string(base.join("tools").join(".disabled")).unwrap().contains("read_file"));
+        // 非法名 400、不存在的 404、启用不在名单的 404
+        let (c, _) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"../x","enabled":false}"#).await;
+        assert_eq!(c, 400);
+        let (c, _) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"nosuchtool","enabled":false}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", "/api/tools/toggle", csrf, r#"{"name":"read_file","enabled":true}"#).await;
+        assert_eq!(c, 404);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// /api/env：本机环境快照（需 token；TTL 内带 cached_age_secs，refresh=1 强制重采）
