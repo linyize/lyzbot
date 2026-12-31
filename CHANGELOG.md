@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added
+- **`lyzbot supervise` 多角色进程监督器**（跨平台，免管理员）：一个进程拉起并守护 serve/qq/wecom/weixin 等角色（`[supervise] roles = ["serve --bind ...", "wecom"]`，缺省按已配通道推导）；各角色 stdout/stderr 落 `<data>/logs/<role>.log`，异常退出按 1/5/15/30/60s 退避重启（稳定运行 ≥60s 重置），start/exit/restart/stop 事件写 `logs/supervise.events.jsonl`，状态写 `supervise.json`（带心跳）；子命令 `run`（默认）/`start`（分离启动，Windows DETACHED）/`stop`/`restart`/`status`
+- **Windows 自升级自动重启**：`trigger_restart_all()` 补上 Windows 分支——发现 `supervise` 在运行就写 `supervise.ctrl=restart` 让监督器用新 exe 重启全部子进程；Linux/macOS 没有 systemd/launchd 时也回退到 supervise。`install_binary` 在 Windows 改为“改名旧版→放入新版”（运行中的 exe 不能覆盖但可以改名），不再需要先杀进程
+- **升级回执**：`InstallState` 加 `acked_at`/`notified`；serve/qq/wecom/weixin 启动时 `mark_started()` 确认新版本已起来；`tick()` 每次都会检查“已装新版本但没有任何进程确认启动（超 10 分钟或版本仍不一致）”→ 主动通知 owner 一次（兜住“升级后通道没起来没人发现”）
+- `scripts/upgrade-windows.ps1` 加 `-Supervised` 开关（停/启走 `lyzbot supervise stop/start`）；INSTALL-windows.md 新增 5.0 supervise 用法，UPGRADE-windows.md 补充 supervise 升级流程
+
 ### Changed
 - **默认模型模板**：`lyzbot init` 示例配置与 README 的 DeepSeek 默认从 `deepseek-chat` 改为 `deepseek-flash`，并加 `reasoning_effort = "low"`（思考强度默认 low）
 ## [0.6.1] - 2026-12-31

@@ -277,6 +277,41 @@ pub struct InstallState {
     pub to: String,
     #[serde(default)]
     pub ts: u64,
+    /// 某个存活进程以新版本启动的时间（`mark_started` 写入）；None = 还没人确认启动
+    #[serde(default)]
+    pub acked_at: Option<u64>,
+    /// 是否已就“没确认启动”提醒过一次
+    #[serde(default)]
+    pub notified: bool,
+}
+
+pub fn load_install_state(base: &Path) -> InstallState {
+    std::fs::read_to_string(install_state_path(base))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_install_state(base: &Path, st: &InstallState) -> Result<()> {
+    std::fs::create_dir_all(base)?;
+    let tmp = base.join(format!(".update_state.json.tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(st)?)?;
+    std::fs::rename(&tmp, install_state_path(base))?;
+    Ok(())
+}
+
+/// 长驻进程（serve/qq/wecom/weixin）启动时调用：若刚装的新版本 == 当前运行版本，记一条“已确认启动”。
+pub fn mark_started(base: &Path) {
+    let mut st = load_install_state(base);
+    if st.to.is_empty() || st.acked_at.is_some() {
+        return;
+    }
+    if st.to != current_version() {
+        return;
+    }
+    st.acked_at = Some(now_unix());
+    let _ = save_install_state(base, &st);
+    tracing::info!("升级回执: v{} 已确认启动（{}）", st.to, base.display());
 }
 
 pub fn load_state(base: &Path) -> CheckState {
@@ -687,17 +722,34 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 pub fn install_binary(newbin: &Path, exe: &Path) -> Result<()> {
     let prev = sibling(exe, ".prev");
     let tmp = sibling(exe, ".new");
-    if exe.exists() {
-        std::fs::copy(exe, &prev).with_context(|| format!("备份 {} 失败", exe.display()))?;
-    }
-    std::fs::copy(newbin, &tmp).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
+        if exe.exists() {
+            std::fs::copy(exe, &prev).with_context(|| format!("备份 {} 失败", exe.display()))?;
+        }
+        std::fs::copy(newbin, &tmp).with_context(|| format!("写入 {} 失败", tmp.display()))?;
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        std::fs::rename(&tmp, exe).with_context(|| format!("替换 {} 失败", exe.display()))?;
+        Ok(())
     }
-    std::fs::rename(&tmp, exe).with_context(|| format!("替换 {} 失败", exe.display()))?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        // Windows：运行中的 exe 不能被覆盖，但可以改名挪走（正在跑的进程映像不受影响），
+        // 再把新 exe 放到原路径；旧版备份 = .prev（改名即备份，无需复制）。
+        std::fs::copy(newbin, &tmp).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+        if exe.exists() {
+            let _ = std::fs::remove_file(&prev);
+            std::fs::rename(exe, &prev)
+                .with_context(|| format!("备份旧版(改名 {} → {}) 失败", exe.display(), prev.display()))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, exe) {
+            // 尽量回滚
+            let _ = std::fs::rename(&prev, exe);
+            return Err(e).with_context(|| format!("替换 {} 失败", exe.display()));
+        }
+        Ok(())
+    }
 }
 
 /// 用 `<exe>.prev` 回滚
@@ -758,8 +810,9 @@ pub async fn apply_release(
         from: current_version().to_string(),
         to: rel.version.clone(),
         ts: now_unix(),
+        ..Default::default()
     };
-    let _ = std::fs::write(install_state_path(base), serde_json::to_string_pretty(&st)?);
+    let _ = save_install_state(base, &st);
     let _ = std::fs::remove_dir_all(&work);
     // 装完即视为已告知该版本
     let mut ck = load_state(base);
@@ -805,8 +858,14 @@ pub fn trigger_restart_all() -> Result<Vec<String>> {
             .map(|(name, _, _, _)| name.clone())
             .collect();
         if units.is_empty() {
-            // 没有在跑的 unit（比如本机是裸进程）→ 不自动重启，交给用户
-            bail!("没有正在运行的 lyzbot systemd 服务（裸进程请手动重启）");
+            // 没有在跑的 unit → 看看有没有 supervise 监督器
+            let base = crate::config::home_dir_default();
+            if crate::supervise::supervisor_alive(&base) {
+                crate::supervise::write_ctrl(&base, "restart")?;
+                return Ok(vec!["supervise".into()]);
+            }
+            // 都没有（比如本机是裸进程）→ 不自动重启，交给用户
+            bail!("没有正在运行的 lyzbot systemd 服务或 supervise 监督器（裸进程请手动重启）");
         }
         let script = format!("sleep 2; systemctl --user try-restart {}", units.join(" "));
         let ts = now_unix();
@@ -825,7 +884,12 @@ pub fn trigger_restart_all() -> Result<Vec<String>> {
         let agents = crate::service::installed_agents();
         let labels: Vec<String> = agents.into_iter().filter(|(_, _, running, _)| *running).map(|(l, _, _, _)| l).collect();
         if labels.is_empty() {
-            bail!("没有正在运行的 lyzbot LaunchAgent");
+            let base = crate::config::home_dir_default();
+            if crate::supervise::supervisor_alive(&base) {
+                crate::supervise::write_ctrl(&base, "restart")?;
+                return Ok(vec!["supervise".into()]);
+            }
+            bail!("没有正在运行的 lyzbot LaunchAgent 或 supervise 监督器");
         }
         let uid = unsafe { libc::getuid() };
         for l in &labels {
@@ -837,8 +901,13 @@ pub fn trigger_restart_all() -> Result<Vec<String>> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = crate::service::installed_agents();
-        bail!("Windows 请手动重启 lyzbot 服务（参考 scripts/upgrade-windows.ps1）");
+        // Windows 等：有 supervise 监督器 → 让它重启全部子进程（不动 supervisor 自身）
+        let base = crate::config::home_dir_default();
+        if crate::supervise::supervisor_alive(&base) {
+            crate::supervise::write_ctrl(&base, "restart")?;
+            return Ok(vec!["supervise".into()]);
+        }
+        bail!("未发现运行中的 `lyzbot supervise` 监督器：自升级无法自动重启。请用任务计划/启动文件夹常驻 `lyzbot supervise`，或手动重启（参考 scripts/upgrade-windows.ps1）");
     }
 }
 
@@ -856,6 +925,25 @@ pub enum TickAction {
 /// 进程内 ticker 调用：间隔到了才查；有新版且没通知过 → Notify（auto_apply 则直接装 + 重启）。
 /// 失败了静默（下次 tick 重试），不干扰正常对话。
 pub async fn tick(cfg: &crate::config::Config, base: &Path) -> TickAction {
+    // 升级回执检查（每次 tick 都查，不受检查间隔限制）：装完新版本但没有任何进程确认以新版本启动
+    // → 可能重启/拉起失败（老进程还在跑），提醒一次
+    {
+        let mut ist = load_install_state(base);
+        if !ist.to.is_empty() && ist.acked_at.is_none() && !ist.notified {
+            let now = now_unix();
+            let stale = now.saturating_sub(ist.ts) > 600 || current_version() != ist.to;
+            if stale {
+                ist.notified = true;
+                let _ = save_install_state(base, &ist);
+                return TickAction::Notify(format!(
+                    "⚠️ 已安装 lyzbot {}（{} 秒前），但没有进程确认以新版本启动（当前运行 {}）——可能重启/拉起失败。检查 `lyzbot supervise status` 或手动重启。",
+                    ist.to,
+                    now.saturating_sub(ist.ts),
+                    current_version()
+                ));
+            }
+        }
+    }
     let iv = check_interval_hours(cfg);
     if iv == 0 {
         return TickAction::None;
@@ -1014,6 +1102,7 @@ fn empty_cfg() -> crate::config::Config {
         qq: None,
         wecom: None,
         weixin: None,
+        supervise: None,
         db_path: None,
         tools_dir: None,
         skills_dir: None,
@@ -1222,6 +1311,77 @@ mod tests {
         let empty = d.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(sync_tools_from_extract(&empty, &dest).unwrap(), (0, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_state_ack_roundtrip() {
+        let d = tmpdir("ackstate");
+        // 模拟 apply_release 写下的状态：to=当前版本，未确认
+        let st = InstallState { from: "0.5.0".into(), to: current_version().into(), ts: now_unix(), ..Default::default() };
+        save_install_state(&d, &st).unwrap();
+        let got = load_install_state(&d);
+        assert_eq!((got.to.as_str(), got.acked_at, got.notified), (current_version(), None, false));
+        // mark_started → 记 ack
+        mark_started(&d);
+        let got = load_install_state(&d);
+        assert!(got.acked_at.is_some(), "应写入 acked_at");
+        // 再调用不覆盖
+        let first = got.acked_at;
+        mark_started(&d);
+        assert_eq!(load_install_state(&d).acked_at, first);
+        // 版本不匹配（rollback 场景）不 ack
+        let st2 = InstallState { from: "x".into(), to: "9.9.9".into(), ts: now_unix(), ..Default::default() };
+        save_install_state(&d, &st2).unwrap();
+        mark_started(&d);
+        assert!(load_install_state(&d).acked_at.is_none());
+        // 旧格式（无 acked_at/notified 字段）也能读
+        std::fs::write(install_state_path(&d), r#"{"from":"0.5.0","to":"0.6.0","ts":1}"#).unwrap();
+        let got = load_install_state(&d);
+        assert_eq!(got.to, "0.6.0");
+        assert!(got.acked_at.is_none());
+        assert!(!got.notified);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn tick_warns_once_when_upgrade_unacked_and_version_mismatch() {
+        std::env::set_var("LYZBOT_UPDATE_CHECK_HOURS", "0");
+        let d = tmpdir("tickack");
+        // install_state：装的是 9.9.9（≠ 当前运行版本）且未确认、刚装（<600s）→ 版本不匹配即视为 stale
+        let st = InstallState { from: current_version().into(), to: "9.9.9".into(), ts: now_unix(), ..Default::default() };
+        save_install_state(&d, &st).unwrap();
+        let cfg = empty_cfg();
+        let a = tick(&cfg, &d).await;
+        match a {
+            TickAction::Notify(t) => {
+                assert!(t.contains("9.9.9"), "{t}");
+                assert!(t.contains("没有进程确认"), "{t}");
+            }
+            _ => panic!("应返回 Notify"),
+        }
+        // 只提醒一次
+        match tick(&cfg, &d).await {
+            TickAction::None => {}
+            _ => panic!("第二次不该再提醒"),
+        }
+        std::env::remove_var("LYZBOT_UPDATE_CHECK_HOURS");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn tick_no_warn_when_acked_or_recent() {
+        std::env::set_var("LYZBOT_UPDATE_CHECK_HOURS", "0");
+        let d = tmpdir("tickack2");
+        let cfg = empty_cfg();
+        // 未确认但刚装（to=当前版本，<600s）→ 不提醒
+        let st = InstallState { from: "0.5.0".into(), to: current_version().into(), ts: now_unix(), ..Default::default() };
+        save_install_state(&d, &st).unwrap();
+        assert!(matches!(tick(&cfg, &d).await, TickAction::None));
+        // 已确认 → 不提醒
+        mark_started(&d);
+        assert!(load_install_state(&d).acked_at.is_some());
+        assert!(matches!(tick(&cfg, &d).await, TickAction::None));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

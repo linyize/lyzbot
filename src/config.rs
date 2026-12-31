@@ -62,6 +62,10 @@ pub struct Config {
     /// 个人微信 ClawBot 官方通道（腾讯 iLink Bot API）；登录凭据存 <data_dir>/weixin_session.json
     #[serde(default)]
     pub weixin: Option<WeixinCfg>,
+    /// 多角色监督器（`lyzbot supervise`）：roles 每条是 lyzbot 子命令（可带参数）；
+    /// 不设则按已配置的通道推导（qq/wecom/weixin）
+    #[serde(default)]
+    pub supervise: Option<SuperviseCfg>,
     #[serde(default)]
     pub db_path: Option<String>,
     #[serde(default)]
@@ -196,6 +200,14 @@ pub struct Config {
     /// defer 的最长等待秒数（默认 1800）：等太久即使不空闲也跑
     #[serde(default)]
     pub review_defer_max_age_secs: Option<u64>,
+}
+
+/// 多角色监督器配置（`lyzbot supervise`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SuperviseCfg {
+    /// 角色列表：每条是 lyzbot 子命令（可带参数），如 ["serve --bind 127.0.0.1:8820", "wecom"]
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
 }
 
 /// 技能 curator 配置（都可省；默认 enabled=true, auto=true, stale=30d, archive=90d, interval=168h）

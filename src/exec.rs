@@ -690,6 +690,7 @@ mod tests {
             qq: None,
             wecom: None,
             weixin: None,
+            supervise: None,
             db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
             tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
             skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),

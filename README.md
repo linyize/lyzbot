@@ -189,6 +189,10 @@ model    = "deepseek-flash"
 reasoning_effort = "low"   # 思考强度 none/low/high/max（默认 low）
 # 可选: web_tools / fallback / context_budget / max_steps
 
+# 多角色监督器（免管理员）：lyzbot supervise 拉起并守护这些角色，崩溃退避重启+落盘日志
+# [supervise]
+# roles = ["serve --bind 127.0.0.1:8820", "wecom"]   # 不写 roles 则按已配通道推导
+
 [qq]
 app_id = "..."
 client_secret = "..."

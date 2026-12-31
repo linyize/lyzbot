@@ -25,7 +25,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 
 
 # 没有注册服务（vbs 启动文件夹 / 任务计划 / 手动启动）：只装不启，装完按平时方式启动
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1
+
+# 用 `lyzbot supervise` 常驻（推荐）：停/启都走监督器
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\upgrade-windows.ps1 -Supervised
 ```
+
+> `lyzbot supervise` 常驻时也可以直接 `lyzbot update --yes`：新版装完后（Windows 上自动用
+> “改名旧版 → 放入新版”换 exe，不会被运行中的进程锁住）写 `supervise.ctrl=restart`，
+> 监督器把各角色用新 exe 重新拉起；升级后若没有任何进程以新版本确认启动，ticker 会主动提醒。
 
 脚本做的事：
 1. 备份 `%USERPROFILE%\.lyzbot` → `%USERPROFILE%\.lyzbot.backup-<时间戳>`；**并备份当前安装的旧 exe** → `lyzbot.exe.bak-<时间戳>`（回滚直接拷回，不用重编）

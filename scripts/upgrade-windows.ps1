@@ -14,7 +14,9 @@ param(
     [string]$Repo = "$env:USERPROFILE\lyzbot",
     [string]$InstallDir = "$env:USERPROFILE\.local\bin",
     [string[]]$Services = @(),
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    # 用 `lyzbot supervise` 常驻的机器加这个开关：停/启都走监督器（不用杀进程/管 vbs）
+    [switch]$Supervised
 )
 $ErrorActionPreference = "Stop"
 
@@ -35,15 +37,21 @@ if (Test-Path $cur) {
     Write-Host "[1/5] 已备份旧 exe → $(Join-Path $InstallDir $bakName)"
 }
 
-# 1) 停：先停 WinSW/Windows 服务，再杀掉残留 lyzbot.exe（否则覆盖 exe 会报“文件被占用”）
+# 1) 停：监督器模式 → `lyzbot supervise stop`（会停掉全部子进程）；否则停 WinSW/Windows 服务再杀残留 lyzbot.exe
+if ($Supervised) {
+    $curExe = Join-Path $InstallDir "lyzbot.exe"
+    if (Test-Path $curExe) { & $curExe supervise stop }
+}
 foreach ($svc in $Services) {
     $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
     if ($s) { Stop-Service -Name $svc -Force; Write-Host "[2/5] 已停服务 $svc" }
     else { Write-Warning "未找到服务 $svc（跳过）" }
 }
+if (-not $Supervised) {
 Get-Process lyzbot -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.Id -Force
     Write-Host "[2/5] 已结束进程 pid=$($_.Id)"
+}
 }
 Start-Sleep -Milliseconds 800
 
@@ -85,6 +93,9 @@ if ($Services.Count -gt 0) {
             Write-Host "[5/5] 已启动服务 $svc"
         }
     }
+} elseif ($Supervised) {
+    & (Join-Path $InstallDir "lyzbot.exe") supervise start
+    Write-Host "[5/5] 已通过 supervise 启动全部角色"
 } else {
-    Write-Host "[5/5] 未指定 -Services：请按你的常驻方式启动（WinSW 服务 / 任务计划 / 启动文件夹 vbs）。"
+    Write-Host "[5/5] 未指定 -Services：请按你的常驻方式启动（WinSW 服务 / 任务计划 / 启动文件夹 vbs / lyzbot supervise）。"
 }

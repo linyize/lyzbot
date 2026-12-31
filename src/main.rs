@@ -32,6 +32,7 @@ mod qqbind;
 mod review;
 mod sandbox;
 mod service;
+mod supervise;
 mod skills;
 mod snapshot;
 mod goals;
@@ -362,6 +363,12 @@ enum Cmd {
         #[command(subcommand)]
         sub: ServiceCmd,
     },
+    /// 多角色进程监督器（跨平台，无需管理员）：拉起并守护 serve/qq/wecom/weixin，
+    /// 异常退出自动重启+日志+事件；子命令 run(默认)/start/stop/restart/status
+    Supervise {
+        #[command(subcommand)]
+        sub: Option<SuperviseCmd>,
+    },
     /// 紧急暂停：停止 cron dispatch 与新消息轮次（写 <data_dir>/PAUSED，不杀进程）
     Pause {
         /// 可选：记录暂停原因
@@ -498,6 +505,21 @@ enum ServiceCmd {
         #[arg(long, default_value_t = 60)]
         lines: usize,
     },
+}
+
+/// `lyzbot supervise` 子命令
+#[derive(Subcommand)]
+enum SuperviseCmd {
+    /// 前台运行监督器（默认；任务计划/常驻直接用它）
+    Run,
+    /// 分离启动监督器（后台无窗口；升级脚本/开机项用）
+    Start,
+    /// 让监督器停掉全部子进程并退出
+    Stop,
+    /// 让监督器重启全部子进程（升级换 exe 后生效，不动 supervisor 自身）
+    Restart,
+    /// 查看监督器与各角色状态 + 最近事件
+    Status,
 }
 
 /// `init` 写的默认 soul.md 模板：只放稳定人设（身份/称呼/语气/边界）。
@@ -1280,6 +1302,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             .await?;
         }
         Cmd::Serve { bind, all, nodes, insecure_plain_http, cluster_share_content, link_listen, link_to, link_name, link_token, link_pin } => {
+            update::mark_started(&config::home_dir_default());
             dashboard::run(
                 &bind,
                 false,
@@ -1502,10 +1525,18 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             ServiceCmd::Status { name } => service::status(name.as_deref())?,
             ServiceCmd::Logs { name, lines } => service::logs(&name, lines)?,
         },
+        Cmd::Supervise { sub } => match sub.unwrap_or(SuperviseCmd::Run) {
+            SuperviseCmd::Run => supervise::cli_run().await?,
+            SuperviseCmd::Start => supervise::cli_start().await?,
+            SuperviseCmd::Stop => supervise::cli_stop().await?,
+            SuperviseCmd::Restart => supervise::cli_restart().await?,
+            SuperviseCmd::Status => supervise::cli_status()?,
+        },
         Cmd::Qq { sub } => {
             if let Some(QqCmd::Bind) = sub {
                 return qqbind::bind().await;
             }
+            update::mark_started(&config::home_dir_default());
             let cfg = Arc::new(config::Config::load()?);
             let qq_cfg = cfg
                 .qq
@@ -1971,6 +2002,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             client.run(tx).await?;
         }
         Cmd::Wecom => {
+            update::mark_started(&config::home_dir_default());
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg
                 .wecom
@@ -2429,6 +2461,7 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             client.run(tx).await?;
         }
         Cmd::Weixin { sub } => {
+            update::mark_started(&config::home_dir_default());
             let cfg = Arc::new(config::Config::load()?);
             let wcfg = cfg.weixin.clone().unwrap_or_default();
             let client = Arc::new(channel::weixin::WeixinClient::new(wcfg));
@@ -4422,6 +4455,7 @@ mod tests {
             qq: None,
             wecom: None,
             weixin: None,
+            supervise: None,
             db_path: Some(dir.join("t.db").to_string_lossy().to_string()),
             tools_dir: Some(dir.join("tools").to_string_lossy().to_string()),
             skills_dir: Some(dir.join("skills").to_string_lossy().to_string()),

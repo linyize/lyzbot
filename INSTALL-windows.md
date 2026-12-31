@@ -176,8 +176,37 @@ web_tools = true
 
 ## 5. 常驻运行与开机自启
 
+> **推荐：`lyzbot supervise` 多角色监督器**（跨平台、免管理员、自升级可自动重启）：
+> 一个 supervisor 进程包办全部角色（serve/qq/wecom/weixin），子进程 stdout/stderr 落
+> `<data>\logs\<role>.log`，异常退出按 1/5/15/30/60 秒退避重启，事件写
+> `<data>\logs\supervise.events.jsonl`，状态写 `<data>\supervise.json`；`lyzbot update`
+> 装完新版会通过 `supervise.ctrl` 让监督器重启全部子进程（见 5.0）。vbs/任务计划/WinSW 方案仍可用（见下）。
+
+### 5.0 lyzbot supervise（推荐）
+
+```toml
+# %USERPROFILE%\.lyzbot\config.toml
+[supervise]
+roles = ["serve --bind 127.0.0.1:8820", "wecom"]   # 每条 = lyzbot 子命令（可带参数）
+# 不写 roles 则自动按已配置的通道（[qq]/[wecom]/[weixin]）推导
+```
+
+```powershell
+lyzbot supervise            # 前台跑（下面任务计划/启动文件夹就用这个）
+lyzbot supervise start      # 分离启动（后台无窗口，装完就退）
+lyzbot supervise status     # 看 supervisor pid / 各角色 pid / 重启次数 / 最近事件
+lyzbot supervise restart    # 重启全部子进程（升级换 exe 后生效，不动 supervisor）
+lyzbot supervise stop       # 停全部子进程并退出
+```
+
+开机自启只需拉起 **supervisor 一个进程**（启动文件夹放一个快捷方式跑 `lyzbot.exe supervise`，
+或任务计划 `schtasks /create /tn lyzbot-supervise /tr "\"C:\Users\<USER>\.local\bin\lyzbot.exe\" supervise" /sc onlogon /f`）。
+自升级（`lyzbot update` / auto_apply）时：Windows 上 exe 以“改名旧版 → 放入新版”方式替换，
+随后写 `supervise.ctrl=restart`，监督器把各角色用新 exe 重新拉起——不再依赖 vbs→powershell→cmd 多层链。
+
 | 方式 | 登录后起 | 开机未登录也起 | 崩溃自动重启 | 日志 | 要管理员 |
 |---|---|---|---|---|---|
+| `lyzbot supervise` | ✅（一个入口管全部角色） | ✅（任务计划 `/sc onstart` 也行） | ✅（退避重启 + 状态/事件） | 内置落盘 `<data>\logs\*.log` | 不用 |
 | 启动文件夹 vbs | ✅ | ❌ | ❌ | 靠重定向 | 不用 |
 | 任务计划程序 | ✅ | ✅（`/ru SYSTEM` + `/sc onstart`） | 勾「失败时重启」 | 靠重定向 | **要** |
 | WinSW 服务 | ✅ | ✅ | ✅ | 自带滚动 | **要** |
