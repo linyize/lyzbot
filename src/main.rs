@@ -1470,6 +1470,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     let Some(secret) = totp::load_secret(&dir) else {
                         anyhow::bail!("未配置虚拟 MFA（先跑 `lyzbot totp init`）");
                     };
+                    // 旧明文 secret 顺手迁成加密存储（幂等）
+                    let _ = totp::encrypt_secret_in_place(&dir);
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())

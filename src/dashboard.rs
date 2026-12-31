@@ -201,6 +201,20 @@ pub async fn run(
         );
     }
     let data_dir = crate::config::data_dir();
+    // 启动时迁移：旧明文 TOTP secret 顺手加密（本 profile + --all 下各 profile 目录；幂等，已加密无操作）
+    {
+        let mut dirs = vec![data_dir.clone()];
+        if let Ok(rd) = std::fs::read_dir(data_dir.join("profiles")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    dirs.push(e.path());
+                }
+            }
+        }
+        for d in dirs {
+            let _ = crate::totp::encrypt_secret_in_place(&d);
+        }
+    }
     let token = load_or_create_token(&data_dir)?;
     let base = crate::config::home_dir_default();
     let cfg = match nodes_path.filter(|p| !p.is_empty()) {
@@ -604,6 +618,8 @@ fn load_mfa_secret(dir: &Path, endpoint: &str, ip: &str) -> Result<String, &'sta
                 dash_audit(dir, "mfa_secret_mismatch", json!({"endpoint": endpoint, "ip": ip, "fp_armed": fp, "fp_now": crate::totp::secret_fingerprint(&sec)}));
                 return Err("虚拟 MFA 密钥与启用时指纹不一致（疑似被替换/重置）：按 fail-closed 拒绝；确认是本人操作后跑 `lyzbot totp init --force` 重设并重新录入验证器");
             }
+            // 上一版（已 armed 但 secret 还是明文）在这条路径也要自动迁成加密存储
+            let _ = crate::totp::encrypt_secret_in_place(dir);
             Ok(sec)
         }
         (Some(sec), None) => {
@@ -4993,6 +5009,19 @@ token_file = "tok.txt"
         assert!(crate::totp::armed_fingerprint(&base).is_some(), "首次校验应自动 armed");
         let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
         assert!(audit.contains("mfa_armed"), "{audit}");
+        // 首次校验顺手把明文 secret 迁成加密存储
+        let on_disk = std::fs::read_to_string(crate::totp::secret_path(&base)).unwrap();
+        assert!(on_disk.starts_with(crate::totp::ENC_PREFIX), "首次校验应自动加密迁移: {on_disk}");
+        // 已 armed 但仍是明文（上一版升级上来的）：同样自动迁移
+        let base2 = mk_base("mfa-lazy2");
+        let plain2 = "JBSWY3DPEHPK3PXP";
+        std::fs::write(crate::totp::secret_path(&base2), plain2).unwrap();
+        crate::totp::arm_secret(&base2, plain2).unwrap();
+        assert!(load_mfa_secret(&base2, "/test", "local").is_ok());
+        let on_disk2 = std::fs::read_to_string(crate::totp::secret_path(&base2)).unwrap();
+        assert!(on_disk2.starts_with(crate::totp::ENC_PREFIX), "armed+明文 升级路径也应自动加密: {on_disk2}");
+        assert_eq!(crate::totp::load_secret(&base2).as_deref(), Some(plain2));
+        let _ = std::fs::remove_dir_all(&base2);
         let _ = std::fs::remove_dir_all(&base);
     }
 
