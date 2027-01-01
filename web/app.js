@@ -1152,6 +1152,7 @@
   // ---------------- 节点切换（联机只读） ----------------
   let nodesInit = false;
   let nodeList = [];
+  let refreshNodesQuiet = null;
 
   // 选项标签：多跳（经 a→b）、主机名、同名别名附 id 前 6 位
   function nodeLabel(n, nameCount) {
@@ -1159,6 +1160,11 @@
     if (n.host) label += ` · ${n.host}`;
     if (n.id && nameCount[n.name] > 1) label += ` · ${String(n.id).slice(0, 6)}`;
     return label;
+  }
+
+  // 本机标签：「本机 · 别名 · 主机名」去重（别名常等于主机名）
+  function localNodeLabel(n) {
+    return Array.from(new Set(["本机", n.alias, n.host].filter(Boolean))).join(" · ");
   }
 
   function renderNodeOptions(sel, list, value) {
@@ -1169,12 +1175,57 @@
     sel.innerHTML = list
       .map((n) =>
         n.local
-          ? `<option value="">${esc(["本机", n.alias, n.host].filter(Boolean).join(" · "))}</option>`
+          ? `<option value="">${esc(localNodeLabel(n))}</option>`
           : `<option value="${esc(n.chain || n.name)}">${esc(nodeLabel(n, nameCount))}</option>`
       )
       .join("");
     sel.value = value || "";
+    renderNodeSheet(list, sel.value);
     return sel.value === (value || "");
+  }
+
+  // 节点选择弹层：手机原生 <select> 难操作 → 底部大按钮列表（隐藏 select 只存状态）
+  function renderNodeSheet(list, cur) {
+    const nameCount = {};
+    list.forEach((n) => {
+      if (!n.local) nameCount[n.name] = (nameCount[n.name] || 0) + 1;
+    });
+    const labelFor = (n) => (n.local ? localNodeLabel(n) : nodeLabel(n, nameCount));
+    const box = $("node-sheet-list");
+    if (box) {
+      box.innerHTML = list
+        .map((n) => {
+          const val = n.local ? "" : n.chain || n.name;
+          const sub = n.local
+            ? "dashboard 所在节点（同进程，可写）"
+            : (n.link ? "组网链路 · 远程只读" : "HTTP 只读") + (n.peer ? ` · ${n.peer}` : "");
+          return `<button type="button" class="sheet-row${val === cur ? " sel" : ""}" data-node-val="${esc(val)}">` +
+            `<span class="sr-main"><span class="sr-name">${esc(labelFor(n))}</span>` +
+            `<span class="sr-sub">${esc(sub)}</span></span>` +
+            `<span class="sr-check">${val === cur ? "✓" : ""}</span></button>`;
+        })
+        .join("");
+    }
+    const btnLabel = $("node-btn-label");
+    if (btnLabel) {
+      const curN = list.find((n) => (n.local ? "" : n.chain || n.name) === cur);
+      btnLabel.textContent = curN ? labelFor(curN) : "本机";
+    }
+  }
+
+  function openNodeSheet() {
+    if (nodeList.length <= 1) return;
+    renderNodeSheet(nodeList, CUR_NODE);
+    $("node-sheet").classList.remove("hidden");
+    const btn = $("node-btn");
+    if (btn) btn.setAttribute("aria-expanded", "true");
+    if (refreshNodesQuiet) refreshNodesQuiet();
+  }
+
+  function closeNodeSheet() {
+    $("node-sheet").classList.add("hidden");
+    const btn = $("node-btn");
+    if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
   function nodeDisplay(val) {
@@ -1206,6 +1257,9 @@
     $("sess-view").classList.add("hidden");
     $("sess-list").classList.remove("hidden");
     updateRemoteBanner();
+    const selSync = $("node-sel");
+    if (selSync && selSync.value !== CUR_NODE) selSync.value = CUR_NODE;
+    if (nodeList.length > 1) renderNodeSheet(nodeList, CUR_NODE);
     if (!opts || !opts.silent) {
       toast(CUR_NODE ? `已切换到远程节点「${nodeDisplay(CUR_NODE)}」（只读）` : "已切回本机");
     }
@@ -1244,32 +1298,40 @@
     renderNodeOptions(sel, nodeList, want);
     $("node-wrap").classList.remove("hidden");
     sel.addEventListener("change", () => applyNode(sel.value));
-    // 展开下拉前刷新一次节点列表：新上线节点能立即出现；当前远程节点下线就自动退回本机。
-    // 注意：列表没变就不重绘 options（手机原生选择器在重绘 options 时会被重开——「切完节点又弹出下拉框」的根因）；
-    // 正在展开（select 处于 focus/activeElement）时也不动 DOM，等 blur 后再重绘
-    let nodesDirty = false;
-    const refreshNodesQuiet = async () => {
+    // 每次打开节点弹层时静默刷新一次列表：新上线节点立即出现；当前远程节点下线自动退回本机。
+    // 弹层是自绘 DOM，重绘不会像原生 <select> 那样把选择器重开（旧「切完节点又弹下拉框」问题不复存在）。
+    refreshNodesQuiet = async () => {
       try {
         const d = await api("/api/nodes?tree=1");
         if (!d.nodes || d.nodes.length <= 1) return;
         const cur = CUR_NODE;
         const changed = JSON.stringify(d.nodes) !== JSON.stringify(nodeList);
         nodeList = d.nodes;
-        if (changed) {
-          if (document.activeElement === sel) nodesDirty = true;
-          else renderNodeOptions(sel, nodeList, cur);
-        }
+        if (changed) renderNodeOptions(sel, nodeList, cur);
+        else renderNodeSheet(nodeList, cur);
         if (cur && !nodeList.some((n) => !n.local && (n.chain || n.name) === cur)) {
           applyNode("");
         }
       } catch (e) {}
     };
-    sel.addEventListener("focus", () => { refreshNodesQuiet(); });
-    sel.addEventListener("blur", () => {
-      if (nodesDirty) {
-        nodesDirty = false;
-        renderNodeOptions(sel, nodeList, CUR_NODE);
+    $("node-btn").addEventListener("click", openNodeSheet);
+    $("node-sheet-close").addEventListener("click", closeNodeSheet);
+    $("node-sheet").addEventListener("click", (e) => {
+      if (e.target === $("node-sheet")) {
+        closeNodeSheet();
+        return;
       }
+      const row = e.target.closest(".sheet-row");
+      if (!row) return;
+      const val = row.getAttribute("data-node-val") || "";
+      closeNodeSheet();
+      if (val !== CUR_NODE) {
+        sel.value = val;
+        applyNode(val);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("node-sheet").classList.contains("hidden")) closeNodeSheet();
     });
     if (want) {
       CUR_NODE = want;

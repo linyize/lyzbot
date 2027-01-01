@@ -259,6 +259,59 @@ pre {
   box-shadow: 0 6px 24px rgba(0, 0, 0, .45);
 }
 
+/* ---------- 节点选择器（触屏友好的底部弹出列表，替代原生 select） ---------- */
+.picker-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: min(260px, 46vw); min-height: 34px;
+}
+.picker-btn .picker-label {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.picker-btn .picker-caret { color: var(--dim); font-size: 11px; flex: none; }
+.sheet-backdrop {
+  position: fixed; inset: 0; z-index: 20;
+  background: rgba(0, 0, 0, .55);
+  display: flex; align-items: flex-end; justify-content: center;
+  animation: sheet-fade .12s ease-out;
+}
+.sheet-backdrop.hidden { display: none; }
+.sheet {
+  width: 100%; max-width: 520px;
+  background: var(--panel);
+  border: 1px solid var(--border-hi); border-bottom: none;
+  border-radius: 16px 16px 0 0;
+  padding: 10px 0 calc(12px + env(safe-area-inset-bottom, 0px));
+  max-height: 75vh; overflow: hidden;
+  display: flex; flex-direction: column;
+  animation: sheet-rise .16s ease-out;
+}
+.sheet-title { padding: 6px 18px 10px; font-size: 13px; color: var(--dim); flex: none; }
+.sheet-list { display: flex; flex-direction: column; overflow: auto; flex: 1; min-height: 0; }
+.sheet-row {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; text-align: left;
+  background: none; border: none; border-radius: 0;
+  padding: 13px 18px; font-size: 15px; color: var(--fg);
+  min-height: 54px;
+}
+.sheet-row:active { transform: none; background: var(--panel-2); }
+.sheet-row .sr-main { flex: 1; min-width: 0; }
+.sheet-row .sr-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-row .sr-sub { display: block; font-size: 12px; color: var(--dim); margin-top: 1px; }
+.sheet-row .sr-check { color: var(--accent-2); font-size: 16px; flex: none; }
+.sheet-row.sel { background: rgba(77, 159, 255, .12); }
+.sheet-row.sel .sr-name { color: var(--accent-2); }
+.sheet-close {
+  display: block; width: calc(100% - 36px); margin: 8px 18px 0;
+  min-height: 46px; font-size: 14px;
+}
+@keyframes sheet-rise { from { transform: translateY(24px); opacity: .6; } to { transform: none; opacity: 1; } }
+@keyframes sheet-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (min-width: 641px) {
+  .sheet-backdrop { align-items: center; }
+  .sheet { border-radius: 14px; border-bottom: 1px solid var(--border-hi); padding-bottom: 12px; }
+}
+
 /* ---------- 小屏 ---------- */
 @media (max-width: 640px) {
   .topbar { padding: 8px 12px; gap: 8px; }

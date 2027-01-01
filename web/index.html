@@ -26,10 +26,14 @@
     <div id="write-actions" class="hidden">
       <button id="btn-pause">⏸ 暂停</button>
     </div>
-    <label id="node-wrap" class="ctl hidden">
+    <div id="node-wrap" class="ctl hidden">
       <span class="ctl-k">节点</span>
-      <select id="node-sel" title="切换节点：查看该节点数据（远程只读），「节点对话」也对它说话"></select>
-    </label>
+      <select id="node-sel" class="hidden" tabindex="-1" aria-hidden="true"></select>
+      <button type="button" id="node-btn" class="picker-btn" title="切换节点：查看该节点数据（远程只读），「节点对话」也对它说话" aria-haspopup="dialog" aria-expanded="false">
+        <span id="node-btn-label" class="picker-label">本机</span>
+        <span class="picker-caret">▾</span>
+      </button>
+    </div>
     <label id="profile-wrap" class="ctl hidden">
       <span class="ctl-k">配置档</span>
       <select id="profile-sel" title="切换配置档"></select>
@@ -154,6 +158,14 @@
     <pre id="log-out"></pre>
   </section>
 </main>
+
+<div id="node-sheet" class="sheet-backdrop hidden" aria-hidden="true">
+  <div class="sheet" role="dialog" aria-modal="true" aria-label="选择节点">
+    <div class="sheet-title">选择节点</div>
+    <div id="node-sheet-list" class="sheet-list"></div>
+    <button type="button" id="node-sheet-close" class="sheet-close">取消</button>
+  </div>
+</div>
 
 <div id="toast" class="hidden"></div>
 <script src="/app.js"></script>
