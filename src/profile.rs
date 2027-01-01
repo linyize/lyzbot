@@ -24,7 +24,29 @@ const RESERVED: &[&str] = &[
 /// 顶部要剥离的「通道凭据」段：克隆/空白新建都不继承
 const CHANNEL_SECTIONS: &[&str] = &["qq", "wecom", "weixin", "owners"];
 
-/// 校验「新建」profile 名（合法字符 + 非 default + 非保留子命令——保留表只在创建时挡）
+/// 规范化用户输入的名字（学 Hermes normalize_profile_name + 建议名）：
+/// trim → 小写 → 非法字符折成 '-' → 去首尾 -/_ → 截 64。`My Work` → `my-work`；
+/// 大小写不敏感匹配 default → `default`。
+pub fn normalize_name(raw: &str) -> String {
+    let s = raw.trim().to_lowercase();
+    if s == "default" {
+        return "default".to_string();
+    }
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_dash = ch == '-';
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').chars().take(64).collect()
+}
+
+/// 校验「新建」profile 名（先规范化 + 非 default + 非保留子命令——保留表只在创建时挡）
 pub fn check_new_name(name: &str) -> Result<String> {
     let p = check_existing_name(name)?;
     if RESERVED.contains(&p.as_str()) {
@@ -33,12 +55,14 @@ pub fn check_new_name(name: &str) -> Result<String> {
     Ok(p)
 }
 
-/// 校验已存在的 profile 名（合法字符 + 非 default；历史 profile 可能叫 wecom/weixin，不拦）
+/// 校验已存在的 profile 名（先规范化；非 default；历史 profile 可能叫 wecom/weixin，不拦）
 pub fn check_existing_name(name: &str) -> Result<String> {
-    match crate::config::valid_profile_name(name.trim()) {
+    let norm = normalize_name(name);
+    match crate::config::valid_profile_name(&norm) {
         Some(p) => Ok(p),
         None => bail!(
-            "profile 名非法：仅 [A-Za-z0-9_-]{{1,64}}，且不能叫 default（default = 基础目录 ~/.lyzbot 本身）"
+            "profile 名非法：「{}」规范后为空/过长，或就是 default（default = 基础目录 ~/.lyzbot 本身）",
+            name.trim()
         ),
     }
 }
@@ -51,6 +75,67 @@ pub fn dir_in(base: &Path, name: &str) -> PathBuf {
 /// 该目录是否算一个 profile（身份文件：config.toml）
 fn is_profile_dir(dir: &Path) -> bool {
     dir.join("config.toml").is_file()
+}
+
+/// profile 元数据文件（学 Hermes profile.yaml，lyzbot 用 TOML）：description / display_name / previous_names
+const META_FILE: &str = "profile.toml";
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct Meta {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_names: Vec<String>,
+}
+
+fn read_meta(dir: &Path) -> Meta {
+    std::fs::read_to_string(dir.join(META_FILE))
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_meta(dir: &Path, m: &Meta) -> Result<()> {
+    let p = dir.join(META_FILE);
+    if m.description.is_empty() && m.display_name.is_empty() && m.previous_names.is_empty() {
+        let _ = std::fs::remove_file(&p);
+        return Ok(());
+    }
+    let s = toml::to_string(m).context("profile.toml 序列化失败")?;
+    std::fs::write(&p, s)?;
+    Ok(())
+}
+
+/// 列表展示名：`display_name (name)` 或裸名
+fn label(name: &str, m: &Meta) -> String {
+    if m.display_name.is_empty() || m.display_name == name {
+        name.to_string()
+    } else {
+        format!("{} ({name})", m.display_name)
+    }
+}
+
+/// `profile describe <name> [text...]`：读/设 profile 描述（给编排器按角色路由用，学 Hermes）
+pub fn describe(base: &Path, name: &str, text: &[String]) -> Result<Vec<String>> {
+    let n = if normalize_name(name) == "default" { "default".to_string() } else { check_existing_name(name)? };
+    let dir = dir_in(base, &n);
+    if !is_profile_dir(&dir) {
+        bail!("profile「{n}」不存在（{}）", dir.display());
+    }
+    let mut m = read_meta(&dir);
+    if text.is_empty() {
+        let d = if m.description.is_empty() { "（无描述）" } else { m.description.as_str() };
+        return Ok(vec![format!("profile: {n}"), format!("描述: {d}")]);
+    }
+    m.description = text.join(" ").trim().to_string();
+    write_meta(&dir, &m)?;
+    if m.description.is_empty() {
+        Ok(vec![format!("✅ 已清除 profile「{n}」的描述")])
+    } else {
+        Ok(vec![format!("✅ profile「{n}」描述 → {}", m.description)])
+    }
 }
 
 /// 列出现有 profile 名（"default" 恒在首；跳过无 config.toml 的杂目录）
@@ -292,7 +377,7 @@ fn count_files(p: &Path) -> (u64, u64) {
 /// `profile export <name> [-o out.tar.gz]`：把 profile 的可携带数据打成 tar.gz。
 /// 凭据清空（config.toml 机密键 → 空串）；会话/记忆/cron/登录态/浏览器缓存一律不进包。
 pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>> {
-    let n = if name.trim() == "default" { "default".to_string() } else { check_existing_name(name)? };
+    let n = if normalize_name(name) == "default" { "default".to_string() } else { check_existing_name(name)? };
     let dir = dir_in(base, &n);
     if !is_profile_dir(&dir) {
         bail!("profile「{n}」不存在或没有 config.toml（{}）", dir.display());
@@ -469,10 +554,9 @@ pub fn import_profile(
     lines.push("   通道需重新配置（一个 bot 只能属于一个 profile）；再装服务：`lyzbot service install --channel <qq|wecom|weixin> --profile <名>`".to_string());
     #[cfg(unix)]
     if let Some(lb) = local_bin {
-        let exe = wrapper_exe();
-        match write_wrapper(lb, &n, &exe) {
+        match write_profile_wrapper(base, lb, &n, &n) {
             Ok(p) => lines.push(format!("   已生成命令别名：{}（`{n} ...` = `lyzbot --profile {n} ...`）", p.display())),
-            Err(e) => lines.push(format!("   ⚠️ 命令别名写入失败：{e}")),
+            Err(e) => lines.push(format!("   ⚠️ 命令别名未生成：{e}")),
         }
     }
     let _ = &local_bin;
@@ -508,12 +592,12 @@ pub fn local_bin_dir() -> PathBuf {
     crate::config::home().join(".local").join("bin")
 }
 
-/// 写 `~/.local/bin/<name>` 包装脚本：`exec <exe> --profile <name> "$@"`
-pub fn write_wrapper(local_bin: &Path, name: &str, exe: &Path) -> Result<PathBuf> {
+/// 写 `~/.local/bin/<alias>` 包装脚本：`exec <exe> --profile <profile> "$@"`（alias == profile 即默认别名）
+pub fn write_wrapper(local_bin: &Path, alias: &str, profile: &str, exe: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(local_bin)?;
-    let p = local_bin.join(name);
+    let p = local_bin.join(alias);
     let body = format!(
-        "#!/bin/sh\n# lyzbot profile wrapper (managed by `lyzbot profile`): `{name} <args>` = `lyzbot --profile {name} <args>`\nexec \"{}\" --profile {name} \"$@\"\n",
+        "#!/bin/sh\n# lyzbot profile wrapper (managed by `lyzbot profile`): `{alias} <args>` = `lyzbot --profile {profile} <args>`\nexec \"{}\" --profile {profile} \"$@\"\n",
         exe.display()
     );
     std::fs::write(&p, body)?;
@@ -535,6 +619,178 @@ fn is_our_wrapper(p: &Path, name: &str) -> bool {
     }
 }
 
+/// 是否是本工具生成的任意 wrapper（不管指向哪个 profile）
+fn is_any_our_wrapper(p: &Path) -> bool {
+    match std::fs::read_to_string(p) {
+        Ok(s) => s.contains("managed by `lyzbot profile`") && s.contains("--profile "),
+        Err(_) => false,
+    }
+}
+
+/// 从 wrapper 内容解析它指向的 profile 名
+fn wrapper_target(p: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(p).ok()?;
+    if !s.contains("managed by `lyzbot profile`") {
+        return None;
+    }
+    let idx = s.find("--profile ")?;
+    let rest = &s[idx + "--profile ".len()..];
+    let tok = rest.split(|c: char| c.is_whitespace() || c == '"').next()?;
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+/// 扫 alias 冲突：保留名/子命令/PATH 上有别的同名命令（我们自己的 wrapper 不算）
+fn alias_collision(local_bin: &Path, alias: &str) -> Option<String> {
+    if RESERVED.contains(&alias) {
+        return Some(format!("「{alias}」与 lyzbot 子命令/保留名冲突"));
+    }
+    let target = local_bin.join(alias);
+    if target.exists() && !is_any_our_wrapper(&target) {
+        return Some(format!("{} 已存在且不是 lyzbot 生成的别名（拒绝覆盖）", target.display()));
+    }
+    // PATH 上其它目录若有同名可执行 → 冲突（Hermes 的 which 检查）
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir == local_bin {
+                continue;
+            }
+            let cand = dir.join(alias);
+            if cand.is_file() {
+                return Some(format!("PATH 上已有同名命令：{}", cand.display()));
+            }
+        }
+    }
+    None
+}
+
+/// 写给 profile 的别名 wrapper（带冲突检查）；alias 与 profile 可不同（自定义别名）
+fn write_profile_wrapper(base: &Path, local_bin: &Path, alias: &str, profile: &str) -> Result<PathBuf> {
+    if let Some(c) = alias_collision(local_bin, alias) {
+        bail!("无法创建别名「{alias}」：{c}");
+    }
+    let _ = base;
+    write_wrapper(local_bin, alias, profile, &wrapper_exe())
+}
+
+/// 扫出指向某 profile 的全部别名（别名文件名列表，含默认别名本身）
+fn aliases_for(local_bin: &Path, profile: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(local_bin) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if wrapper_target(&p).as_deref() == Some(profile) {
+                out.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `profile alias list`：列出本工具生成的全部别名 → profile
+pub fn alias_list(local_bin: &Path) -> Vec<String> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(local_bin) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(t) = wrapper_target(&p) {
+                rows.push((e.file_name().to_string_lossy().to_string(), t));
+            }
+        }
+    }
+    rows.sort();
+    if rows.is_empty() {
+        return vec![format!("（{} 里没有 lyzbot 别名）", local_bin.display())];
+    }
+    let mut lines = vec![format!("{:<16} {}", "ALIAS", "PROFILE")];
+    for (a, p) in rows {
+        lines.push(format!("{:<16} {}", a, p));
+    }
+    lines
+}
+
+/// `profile alias add <alias> <profile>`
+pub fn alias_add(base: &Path, local_bin: &Path, alias: &str, profile: &str) -> Result<Vec<String>> {
+    let a = normalize_name(alias);
+    if a == "default" || crate::config::valid_profile_name(&a).is_none() {
+        bail!("别名非法：「{}」", alias.trim());
+    }
+    let p = if normalize_name(profile) == "default" { "default".to_string() } else { check_existing_name(profile)? };
+    let dir = dir_in(base, &p);
+    if !is_profile_dir(&dir) {
+        bail!("profile「{p}」不存在（{}）", dir.display());
+    }
+    let w = write_profile_wrapper(base, local_bin, &a, &p)?;
+    Ok(vec![format!("✅ 别名：{} → profile {p}（`{a} ...` = `lyzbot --profile {p} ...`）", w.display())])
+}
+
+/// `profile alias remove <alias>`
+pub fn alias_remove(local_bin: &Path, alias: &str) -> Result<Vec<String>> {
+    let a = normalize_name(alias);
+    let p = local_bin.join(&a);
+    if wrapper_target(&p).is_none() {
+        bail!("{} 不是 lyzbot 生成的别名（拒绝删除）", p.display());
+    }
+    std::fs::remove_file(&p).with_context(|| format!("删除 {} 失败", p.display()))?;
+    Ok(vec![format!("✅ 已删除别名 {}", p.display())])
+}
+
+/// 该 profile 是否有常驻服务在跑（引用它的 unit 用 systemctl is-active 判定；非 linux 恒 false）
+fn service_running(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        for u in referencing_units(name) {
+            let svc = match u.strip_suffix(".service") {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            if let Ok(out) = std::process::Command::new("systemctl")
+                .args(["--user", "is-active", &svc])
+                .output()
+            {
+                if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// 数 skills 目录下的技能（lyzbot 布局：skills/<分类>/<名>.md；兼容旧式 skills/<名>/SKILL.md）
+fn skill_count(dir: &Path) -> usize {
+    fn walk(d: &Path) -> usize {
+        let mut n = 0;
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => n += walk(&p),
+                    Ok(t) if t.is_file() && p.extension().map(|x| x == "md").unwrap_or(false) => n += 1,
+                    _ => {}
+                }
+            }
+        }
+        n
+    }
+    walk(&dir.join("skills"))
+}
+
 /// 当前可执行文件位置（wrapper 里指向它）；优先 ~/.local/bin/lyzbot（若存在且就是标准安装）
 fn wrapper_exe() -> PathBuf {
     let std_path = local_bin_dir().join("lyzbot");
@@ -544,28 +800,61 @@ fn wrapper_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| std_path)
 }
 
-/// `profile create`：空白 / --clone（额外 soul.md + skills/ + plugins/）
+/// `profile create` 选项（学 Hermes：--clone/--clone-all/--clone-channels/--no-credentials/--no-alias/--description）
+#[derive(Debug, Default, Clone)]
+pub struct CreateOpts {
+    /// 复制人设与知识：soul.md + skills/ + plugins/
+    pub clone: bool,
+    /// 全量复制（排除会话/登录态/浏览器缓存/备份等运行态；通道凭据仍剥离，除非 clone_channels）
+    pub clone_all: bool,
+    /// 克隆来源（隐含克隆；空 = 当前生效 profile）
+    pub clone_from: String,
+    /// 克隆时保留源 profile 的通道凭据段（默认剥离；两个进程抢同一 bot token 会互相踢）
+    pub clone_channels: bool,
+    /// 不继承任何凭据（api_key 等清空；不可与克隆同用）
+    pub no_credentials: bool,
+    /// 不生成命令别名 wrapper
+    pub no_alias: bool,
+    /// profile 描述（写 profile.toml，给编排器按角色路由）
+    pub description: String,
+}
+
+/// --clone-all 不复制的东西：历史/运行态/登录态（学 Hermes _CLONE_ALL_HISTORY_EXCLUDE_ROOT）
+const CLONE_ALL_SKIP: &[&str] = &[
+    "lyzbot.db", // 会话/记忆/cron（lyzbot.db-wal/-shm 由前缀匹配）
+    "weixin_session.json", "dashboard_token", "link_node_id", "machines.json",
+    "browser_profile", "media", "snapshots", "checkpoints", "tool_outputs",
+    "backups", "memory_backups", "context", "terminal_state.json",
+    "audit.jsonl", "model_probe.json", "ctx_auto.json", "auto_dream.json",
+    "skill_review.json", "shell_env.json", "PAUSED",
+];
+
+fn clone_all_skipped(name: &str) -> bool {
+    CLONE_ALL_SKIP.iter().any(|p| name.starts_with(p)) || name.contains(".bak")
+}
+
+/// `profile create`：空白 / --clone（soul+skills+plugins）/ --clone-all（全量除历史）
 /// 返回要给用户看的输出行。
-pub fn create(
-    base: &Path,
-    name: &str,
-    clone: bool,
-    clone_from: &str,
-    local_bin: Option<&Path>,
-) -> Result<Vec<String>> {
+pub fn create(base: &Path, name: &str, o: &CreateOpts, local_bin: Option<&Path>) -> Result<Vec<String>> {
     let name = check_new_name(name)?;
     let dest = base.join("profiles").join(&name);
     if dest.exists() {
         bail!("profile「{name}」已存在：{}", dest.display());
     }
-    let want_clone = clone || !clone_from.trim().is_empty();
+    let want_clone = o.clone || o.clone_all || !o.clone_from.trim().is_empty();
+    if o.no_credentials && want_clone {
+        bail!("--no-credentials 不能与 --clone/--clone-all/--clone-from 同用（克隆复制的是源凭据）");
+    }
+    if o.clone_channels && !want_clone {
+        bail!("--clone-channels 只能配合 --clone/--clone-all/--clone-from");
+    }
     // 源目录：--clone-from 指定 > 当前生效 profile
-    let src_name = if clone_from.trim().is_empty() {
+    let src_name = if o.clone_from.trim().is_empty() {
         let cur = crate::config::profile();
         if cur.is_empty() { "default".to_string() } else { cur }
     } else {
-        let cf = clone_from.trim();
-        if cf == "default" { cf.to_string() } else { check_existing_name(cf)? }
+        let cf = o.clone_from.trim();
+        if normalize_name(cf) == "default" { "default".to_string() } else { check_existing_name(cf)? }
     };
     let src_dir = dir_in(base, &src_name);
     if !src_dir.is_dir() || !src_dir.join("config.toml").is_file() {
@@ -575,10 +864,20 @@ pub fn create(
         );
     }
     let src_cfg = std::fs::read_to_string(src_dir.join("config.toml"))?;
-    let (stripped, removed) = strip_channel_creds(&src_cfg)?;
-    // 校验剥离后的配置仍可解析（model 段必须完整）
-    toml::from_str::<crate::config::Config>(&stripped)
-        .context("剥离通道凭据后的 config.toml 解析失败（源配置不完整？）")?;
+    let (mut cfg_txt, removed) = if o.clone_channels {
+        (src_cfg.clone(), Vec::new())
+    } else {
+        strip_channel_creds(&src_cfg)?
+    };
+    let mut scrubbed: Vec<String> = Vec::new();
+    if o.no_credentials {
+        let (c, keys) = scrub_secrets(&cfg_txt)?;
+        cfg_txt = c;
+        scrubbed = keys;
+    }
+    // 校验处理后的配置仍可解析（model 段必须完整）
+    toml::from_str::<crate::config::Config>(&cfg_txt)
+        .context("处理后的 config.toml 解析失败（源配置不完整？）")?;
 
     // staging → rename 原子发布（running 进程/列表不会看到半成品）
     let staging = base
@@ -589,9 +888,30 @@ pub fn create(
     }
     std::fs::create_dir_all(&staging)?;
     let result = (|| -> Result<Vec<String>> {
-        std::fs::write(staging.join("config.toml"), &stripped)?;
+        std::fs::write(staging.join("config.toml"), &cfg_txt)?;
         let mut copied: Vec<String> = Vec::new();
-        if want_clone {
+        if o.clone_all {
+            for e in std::fs::read_dir(&src_dir).with_context(|| format!("读目录 {}", src_dir.display()))? {
+                let e = e?;
+                let fname = e.file_name().to_string_lossy().to_string();
+                if fname == "config.toml" || fname == "profiles" || clone_all_skipped(&fname) {
+                    continue;
+                }
+                let sp = e.path();
+                let dp = staging.join(&fname);
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        copy_tree(&sp, &dp)?;
+                        copied.push(format!("{fname}/"));
+                    }
+                    Ok(t) if t.is_file() => {
+                        std::fs::copy(&sp, &dp)?;
+                        copied.push(fname);
+                    }
+                    _ => {}
+                }
+            }
+        } else if want_clone {
             let soul = src_dir.join("soul.md");
             if soul.is_file() {
                 std::fs::copy(&soul, staging.join("soul.md"))?;
@@ -604,6 +924,11 @@ pub fn create(
                     copied.push(if d == "skills" { "skills/".to_string() } else { "plugins/".to_string() });
                 }
             }
+        }
+        if !o.description.trim().is_empty() {
+            let mut m = read_meta(&staging);
+            m.description = o.description.trim().to_string();
+            write_meta(&staging, &m)?;
         }
         std::fs::create_dir_all(base.join("profiles"))?;
         std::fs::rename(&staging, &dest)?;
@@ -621,9 +946,16 @@ pub fn create(
     lines.push(format!(
         "✅ 已创建 profile「{name}」{}（源: {src_name}，{}）",
         dest.display(),
-        if want_clone { "克隆" } else { "空白" }
+        if o.clone_all { "全量克隆" } else if want_clone { "克隆" } else { "空白" }
     ));
-    if removed.is_empty() {
+    if removed.is_empty() && o.clone_channels {
+        lines.push(format!(
+            "   config.toml：⚠️ 保留了源通道凭据段{}（--clone-channels；同一 bot 两个 profile 会互相踢）",
+            if referencing_units(&src_name).is_empty() { "" } else { "——注意源 profile 仍有常驻服务在引用" }
+        ));
+    } else if o.clone_channels {
+        lines.push("   config.toml：原样复制".to_string());
+    } else if removed.is_empty() {
         lines.push("   config.toml：源里没有通道段，直接继承模型与 API key".to_string());
     } else {
         lines.push(format!(
@@ -631,19 +963,33 @@ pub fn create(
             removed.join("]、[")
         ));
     }
+    if !scrubbed.is_empty() {
+        lines.push(format!(
+            "   config.toml：已清空凭据 {}（--no-credentials）",
+            scrubbed.join("、")
+        ));
+    }
     if !copied.is_empty() {
-        lines.push(format!("   已复制：{}", copied.join("、")));
+        let preview = if copied.len() > 10 {
+            format!("{} 等 {} 项", copied[..8].join("、"), copied.len())
+        } else {
+            copied.join("、")
+        };
+        lines.push(format!("   已复制：{preview}"));
     } else if want_clone {
         lines.push("   源里没有 soul.md / skills / plugins，未复制".to_string());
     }
-    lines.push("   未复制：lyzbot.db（会话/记忆/cron）、lessons/ —— 新 profile 从零开始".to_string());
+    lines.push("   未复制：lyzbot.db（会话/记忆/cron）、登录态等运行时状态 —— 新 profile 从零开始".to_string());
 
     #[cfg(unix)]
     if let Some(lb) = local_bin {
-        let exe = wrapper_exe();
-        match write_wrapper(lb, &name, &exe) {
-            Ok(p) => lines.push(format!("   已生成命令别名：{}（`{name} ...` = `lyzbot --profile {name} ...`）", p.display())),
-            Err(e) => lines.push(format!("   ⚠️ 命令别名写入失败：{e}")),
+        if o.no_alias {
+            lines.push("   未生成命令别名（--no-alias）".to_string());
+        } else {
+            match write_profile_wrapper(base, lb, &name, &name) {
+                Ok(p) => lines.push(format!("   已生成命令别名：{}（`{name} ...` = `lyzbot --profile {name} ...`）", p.display())),
+                Err(e) => lines.push(format!("   ⚠️ 命令别名未生成：{e}")),
+            }
         }
     }
     let _ = &local_bin; // 非 unix / None 时已忽略
@@ -666,10 +1012,14 @@ pub fn list_lines(base: &Path) -> Vec<String> {
     let sticky = crate::config::sticky_profile(base);
     let names = list_names(base);
     let mut lines = Vec::new();
-    lines.push(format!("{:<12} {:<7} {:<7} {:<22} {:<18} {}", "NAME", "当前", "粘性", "MODEL", "通道", "目录"));
+    lines.push(format!(
+        "{:<14} {:<4} {:<4} {:<4} {:<5} {:<20} {:<14} {}",
+        "NAME", "当前", "粘性", "运行", "技能", "MODEL", "通道", "目录"
+    ));
     for n in &names {
         let dir = dir_in(base, n);
         let l = read_light(&dir);
+        let meta = read_meta(&dir);
         let model = l.as_ref().and_then(|x| x.model.clone()).unwrap_or_else(|| "-".into());
         let chans = l
             .as_ref()
@@ -686,10 +1036,12 @@ pub fn list_lines(base: &Path) -> Vec<String> {
             "-".to_string()
         };
         lines.push(format!(
-            "{:<12} {:<7} {:<7} {:<22} {:<18} {}  {}",
-            n,
+            "{:<14} {:<4} {:<4} {:<4} {:<5} {:<20} {:<14} {}  {}",
+            label(n, &meta),
             if n == &cur { "→" } else { "" },
             if sticky.as_deref() == Some(n.as_str()) { "✓" } else { "" },
+            if service_running(n) { "▶" } else { "-" },
+            skill_count(&dir),
             model,
             chans,
             dir.display(),
@@ -709,12 +1061,22 @@ pub fn list_lines(base: &Path) -> Vec<String> {
 
 /// `profile show <name>`
 pub fn show_lines(base: &Path, name: &str) -> Result<Vec<String>> {
-    let n = if name.trim() == "default" { "default".to_string() } else { check_existing_name(name)? };
+    let n = if normalize_name(name) == "default" { "default".to_string() } else { check_existing_name(name)? };
     let dir = dir_in(base, &n);
     let mut lines = vec![format!("profile: {n}"), format!("目录: {}", dir.display())];
     if !is_profile_dir(&dir) {
         lines.push("❌ 没有 config.toml（不是一个有效 profile）".to_string());
         return Ok(lines);
+    }
+    let meta = read_meta(&dir);
+    if !meta.display_name.is_empty() {
+        lines.push(format!("显示名: {}", meta.display_name));
+    }
+    if !meta.description.is_empty() {
+        lines.push(format!("描述: {}", meta.description));
+    }
+    if !meta.previous_names.is_empty() {
+        lines.push(format!("曾用名: {}", meta.previous_names.join("、")));
     }
     let l = read_light(&dir);
     lines.push(format!(
@@ -750,6 +1112,8 @@ pub fn show_lines(base: &Path, name: &str) -> Result<Vec<String>> {
             if dir.join("PAUSED").exists() { "（⏸ 已暂停）" } else { "" }
         ));
     }
+    lines.push(format!("技能: {} 个", skill_count(&dir)));
+    lines.push(format!("运行: {}", if service_running(&n) { "▶ 有常驻服务在跑" } else { "无" }));
     let wrapper = local_bin_dir().join(&n);
     if n != "default" {
         lines.push(format!(
@@ -764,7 +1128,7 @@ pub fn show_lines(base: &Path, name: &str) -> Result<Vec<String>> {
 /// `profile use <name>`：写/清粘性默认
 pub fn use_profile(base: &Path, name: &str) -> Result<Vec<String>> {
     let t = name.trim();
-    if t == "default" {
+    if normalize_name(t) == "default" {
         crate::config::clear_sticky_profile(base)?;
         return Ok(vec!["✅ 已取消粘性默认（不带 --profile 的命令回到 default）".to_string()]);
     }
@@ -782,8 +1146,20 @@ pub fn use_profile(base: &Path, name: &str) -> Result<Vec<String>> {
 
 /// `profile rename <old> <new>`
 pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Result<Vec<String>> {
-    if old.trim() == "default" {
-        bail!("default 是基础目录本身，不能改名");
+    if normalize_name(old) == "default" {
+        // 学 Hermes：default 的 home 就是安装根，不能改 id——rename 变成设置展示名 display_name
+        let dn = new.trim();
+        if dn.is_empty() {
+            bail!("展示名不能为空");
+        }
+        if dn.chars().count() > 64 {
+            bail!("展示名过长（{} 字符，上限 64）", dn.chars().count());
+        }
+        let d = base.to_path_buf();
+        let mut m = read_meta(&d);
+        m.display_name = dn.to_string();
+        write_meta(&d, &m)?;
+        return Ok(vec![format!("✅ 展示名已设置：{dn}（canonical id 仍是 default）")]);
     }
     let old = check_existing_name(old)?;
     let new = check_new_name(new)?;
@@ -814,10 +1190,15 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
         let oldw = lb.join(&old);
         if is_our_wrapper(&oldw, &old) {
             std::fs::remove_file(&oldw).ok();
-            let exe = wrapper_exe();
-            match write_wrapper(lb, &new, &exe) {
+            match write_profile_wrapper(base, lb, &new, &new) {
                 Ok(p) => lines.push(format!("别名：{} → {}", oldw.display(), p.display())),
-                Err(e) => lines.push(format!("⚠️ 新别名写入失败：{e}")),
+                Err(e) => lines.push(format!("⚠️ 新别名未生成：{e}")),
+            }
+        }
+        // 指向旧名的其它别名（自定义别名）留提示，不擅动
+        for a in aliases_for(lb, &old) {
+            if a != old {
+                lines.push(format!("⚠️ 自定义别名「{a}」仍指向旧名，改指向请：lyzbot profile alias add {a} {new}"));
             }
         }
     }
@@ -829,13 +1210,21 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
         crate::config::set_sticky_profile(base, &new)?;
         lines.push(format!("粘性默认同步改为 {new}"));
     }
+    // 记录改名历史（previous_names，学 Hermes profile.yaml）
+    {
+        let mut m = read_meta(&new_dir);
+        if !m.previous_names.contains(&old) {
+            m.previous_names.push(old.clone());
+        }
+        write_meta(&new_dir, &m)?;
+    }
     lines.push("提示：dashboard/nodes 等其它引用旧名之处需手动检查".to_string());
     Ok(lines)
 }
 
 /// `profile delete <name> [--yes]`：删数据目录 + wrapper；被常驻服务引用时拒绝
 pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> Result<Vec<String>> {
-    if name.trim() == "default" {
+    if normalize_name(name) == "default" {
         bail!("default 是基础目录本身，不能删除（要清空整个 lyzbot 用卸载流程）");
     }
     let n = check_existing_name(name)?;
@@ -867,6 +1256,11 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
         if is_our_wrapper(&w, &n) {
             std::fs::remove_file(&w).ok();
             lines.push(format!("已删除命令别名 {}", w.display()));
+        }
+        for a in aliases_for(lb, &n) {
+            if a != n {
+                lines.push(format!("⚠️ 自定义别名「{a}」仍指向已删的 profile，清理：lyzbot profile alias remove {a}"));
+            }
         }
     }
     let _ = &local_bin;
@@ -968,13 +1362,145 @@ secret = "sec-wc-1"
         assert!(check_new_name("work").is_ok());
         assert!(check_new_name("dev-2_x").is_ok());
         assert!(check_new_name("default").is_err());
-        assert!(check_new_name("../etc").is_err());
         assert!(check_new_name("profile").is_err()); // 保留子命令
         assert!(check_new_name("wecom").is_err());
         assert!(check_new_name("").is_err());
         // 历史 profile 可能就叫 wecom/weixin：操作已有 profile 不能被保留表拦
         assert_eq!(check_existing_name("wecom").unwrap(), "wecom");
         assert!(check_existing_name("default").is_err());
+        // 名称规范化（学 Hermes）：大小写/空格/符号先规范再校验
+        assert_eq!(normalize_name("My Work"), "my-work");
+        assert_eq!(normalize_name("  Agent_1  "), "agent_1");
+        assert_eq!(normalize_name("Default"), "default");
+        assert_eq!(normalize_name("a!!!b"), "a-b");
+        assert_eq!(normalize_name("--x--"), "x");
+        assert_eq!(normalize_name("../etc"), "etc"); // 路径符号被折掉，无穿越
+        assert_eq!(check_new_name("My Work").unwrap(), "my-work");
+        assert!(check_new_name("!!!").is_err()); // 规范后为空
+        // --clone-channels / --no-credentials 参数规则
+        let base = tmpdir("opts");
+        seed_default(&base);
+        let e = create(&base, "c1", &CreateOpts { clone_channels: true, ..Default::default() }, None).unwrap_err();
+        assert!(e.to_string().contains("--clone-channels"), "{e}");
+        let e = create(&base, "c2", &CreateOpts { no_credentials: true, clone: true, ..Default::default() }, None).unwrap_err();
+        assert!(e.to_string().contains("--no-credentials"), "{e}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn create_clone_all_and_clone_channels_and_no_credentials() {
+        let base = tmpdir("cloneall");
+        seed_default(&base);
+        // 运行态/登录态/历史文件，clone-all 不得带走
+        std::fs::write(base.join("lyzbot.db"), b"db").unwrap();
+        std::fs::write(base.join("lyzbot.db-wal"), b"wal").unwrap();
+        std::fs::write(base.join("weixin_session.json"), b"{}").unwrap();
+        std::fs::write(base.join("dashboard_token"), b"t").unwrap();
+        std::fs::write(base.join("config.toml.bak_x"), b"old").unwrap();
+        std::fs::create_dir_all(base.join("browser_profile")).unwrap();
+        std::fs::write(base.join("browser_profile/Cookies"), b"c").unwrap();
+        std::fs::create_dir_all(base.join("hooks")).unwrap();
+        std::fs::write(base.join("hooks/pre.sh"), b"echo").unwrap();
+        std::fs::create_dir_all(base.join("lessons")).unwrap();
+        std::fs::write(base.join("lessons/l1.md"), b"L").unwrap();
+
+        // 全量克隆：带回 hooks/lessons/skills/soul，剥掉通道与运行态
+        let _ = create(&base, "all1", &CreateOpts { clone_all: true, ..Default::default() }, None).unwrap();
+        let d = base.join("profiles/all1");
+        assert!(d.join("hooks/pre.sh").is_file());
+        assert!(d.join("lessons/l1.md").is_file());
+        assert!(d.join("skills/my-skill/SKILL.md").is_file());
+        assert!(d.join("soul.md").is_file());
+        assert!(!d.join("lyzbot.db").exists() && !d.join("lyzbot.db-wal").exists());
+        assert!(!d.join("weixin_session.json").exists() && !d.join("dashboard_token").exists());
+        assert!(!d.join("browser_profile").exists() && !d.join("config.toml.bak_x").exists());
+        let c = std::fs::read_to_string(d.join("config.toml")).unwrap();
+        assert!(!c.contains("sec-qq-1") && !c.contains("owners"), "{c}");
+        let v: toml::Value = toml::from_str(&c).unwrap();
+        assert!(!v["model"]["api_key"].as_str().unwrap().is_empty(), "api_key 保留: {c}");
+
+        // --clone-channels：保留通道段
+        let _ = create(
+            &base,
+            "ch1",
+            &CreateOpts { clone: true, clone_channels: true, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let c = std::fs::read_to_string(base.join("profiles/ch1/config.toml")).unwrap();
+        assert!(c.contains("sec-qq-1") && c.contains("sec-wc-1"), "{c}");
+
+        // --no-credentials：api_key 清空，通道仍剥离
+        let _ = create(&base, "nocred", &CreateOpts { no_credentials: true, ..Default::default() }, None).unwrap();
+        let c = std::fs::read_to_string(base.join("profiles/nocred/config.toml")).unwrap();
+        assert!(!c.contains("sec-qq-1"), "{c}");
+        let v: toml::Value = toml::from_str(&c).unwrap();
+        assert!(v["model"]["api_key"].as_str().unwrap().is_empty(), "api_key 应清空: {c}");
+        toml::from_str::<crate::config::Config>(&c).unwrap();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn meta_describe_display_and_previous_names() {
+        let base = tmpdir("meta");
+        seed_default(&base);
+        // --description
+        let _ = create(
+            &base,
+            "alpha",
+            &CreateOpts { description: "负责 theytree 上传".to_string(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let lines = describe(&base, "alpha", &[]).unwrap();
+        assert!(lines.join("\n").contains("负责 theytree 上传"), "{lines:?}");
+        // 改描述
+        let _ = describe(&base, "alpha", &["新的".to_string(), "描述".to_string()]).unwrap();
+        assert_eq!(read_meta(&dir_in(&base, "alpha")).description, "新的 描述");
+        // list 里显示名标签
+        let _ = rename(&base, "default", "主机器人", None).unwrap();
+        assert_eq!(read_meta(&base).display_name, "主机器人");
+        let ll = list_lines(&base).join("\n");
+        assert!(ll.contains("主机器人 (default)"), "{ll}");
+        // rename 记录 previous_names
+        let _ = rename(&base, "alpha", "beta", None).unwrap();
+        assert_eq!(read_meta(&dir_in(&base, "beta")).previous_names, vec!["alpha".to_string()]);
+        let sl = show_lines(&base, "beta").unwrap().join("\n");
+        assert!(sl.contains("曾用名: alpha"), "{sl}");
+        // 展示名上限 64
+        assert!(rename(&base, "default", &"x".repeat(65), None).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_add_list_remove_and_collisions() {
+        let base = tmpdir("alias");
+        seed_default(&base);
+        let lb = base.join("localbin");
+        let _ = create(&base, "solo", &CreateOpts { no_alias: true, ..Default::default() }, Some(&lb)).unwrap();
+        assert!(!lb.join("solo").exists(), "--no-alias 不应写 wrapper");
+        let _ = alias_add(&base, &lb, "s", "solo").unwrap();
+        assert!(lb.join("s").is_file());
+        assert_eq!(wrapper_target(&lb.join("s")).as_deref(), Some("solo"));
+        let l = alias_list(&lb).join("\n");
+        assert!(l.contains("s") && l.contains("solo"), "{l}");
+        // 保留名/子命令冲突
+        assert!(alias_add(&base, &lb, "cron", "solo").is_err());
+        // 非本工具文件不覆盖
+        std::fs::write(lb.join("user-tool"), "#!/bin/sh\necho hi\n").unwrap();
+        assert!(alias_add(&base, &lb, "user-tool", "solo").is_err());
+        // 不存在的 profile
+        assert!(alias_add(&base, &lb, "s2", "ghost").is_err());
+        // remove 只删自己生成的
+        assert!(alias_remove(&lb, "user-tool").is_err());
+        let _ = alias_remove(&lb, "s").unwrap();
+        assert!(!lb.join("s").exists());
+        // delete 提示残留自定义别名
+        let _ = alias_add(&base, &lb, "s3", "solo").unwrap();
+        let lines = delete(&base, "solo", true, Some(&lb)).unwrap();
+        assert!(lines.join("\n").contains("s3"), "{lines:?}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
@@ -995,21 +1521,21 @@ secret = "sec-wc-1"
         let base = tmpdir("create");
         seed_default(&base);
         // 空白
-        let _ = create(&base, "blank1", false, "", None).unwrap();
+        let _ = create(&base, "blank1", &CreateOpts::default(), None).unwrap();
         let c = std::fs::read_to_string(base.join("profiles/blank1/config.toml")).unwrap();
         assert!(c.contains("sk-test-key-123"));
         assert!(!c.contains("sec-qq-1"));
         assert!(!base.join("profiles/blank1/soul.md").exists());
         assert!(!base.join("profiles/blank1/skills").exists());
         // 克隆
-        let _ = create(&base, "clone1", true, "", None).unwrap();
+        let _ = create(&base, "clone1", &CreateOpts { clone: true, ..Default::default() }, None).unwrap();
         let dir = base.join("profiles/clone1");
         assert!(dir.join("config.toml").is_file());
         assert!(dir.join("soul.md").is_file());
         assert!(dir.join("skills/my-skill/SKILL.md").is_file());
         assert!(!dir.join("lyzbot.db").exists());
         // 已存在拒绝
-        assert!(create(&base, "clone1", false, "", None).is_err());
+        assert!(create(&base, "clone1", &CreateOpts::default(), None).is_err());
         // 无 staging 残留
         let leftovers: Vec<_> = std::fs::read_dir(base.join("profiles"))
             .unwrap()
@@ -1041,14 +1567,14 @@ secret = "sec-wc-1"
     fn rename_moves_dir_and_sticky() {
         let base = tmpdir("rename");
         seed_default(&base);
-        let _ = create(&base, "old1", false, "", None).unwrap();
+        let _ = create(&base, "old1", &CreateOpts::default(), None).unwrap();
         crate::config::set_sticky_profile(&base, "old1").unwrap();
         let _ = rename(&base, "old1", "new1", None).unwrap();
         assert!(!base.join("profiles/old1").exists());
         assert!(base.join("profiles/new1/config.toml").is_file());
         assert_eq!(crate::config::sticky_profile(&base).as_deref(), Some("new1"));
         // 目标已存在 → 拒绝
-        let _ = create(&base, "other", false, "", None).unwrap();
+        let _ = create(&base, "other", &CreateOpts::default(), None).unwrap();
         assert!(rename(&base, "new1", "other", None).is_err());
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1059,7 +1585,7 @@ secret = "sec-wc-1"
         let base = tmpdir("wrap");
         seed_default(&base);
         let lb = base.join("localbin");
-        let _ = create(&base, "bota", false, "", Some(&lb)).unwrap();
+        let _ = create(&base, "bota", &CreateOpts::default(), Some(&lb)).unwrap();
         let w = lb.join("bota");
         let txt = std::fs::read_to_string(&w).unwrap();
         assert!(txt.contains("--profile bota \"$@\""), "{txt}");
@@ -1081,7 +1607,8 @@ secret = "sec-wc-1"
         assert!(keys.contains(&"model.api_key".to_string()), "{keys:?}");
         assert!(keys.contains(&"qq.client_secret".to_string()), "{keys:?}");
         assert!(keys.contains(&"wecom.secret".to_string()), "{keys:?}");
-        assert!(!out.contains("«redacted"), "{out}");
+        let v: toml::Value = toml::from_str(&out).unwrap();
+        assert!(v["model"]["api_key"].as_str().unwrap().is_empty(), "{out}");
         assert!(!out.contains("sec-qq-1") && !out.contains("sec-wc-1"), "{out}");
         assert!(out.contains("deepseek-flash") && out.contains("app-1") && out.contains("bot-1"), "非机密保留：{out}");
         // 结构还在、凭据是空串
@@ -1231,7 +1758,7 @@ secret = "sec-wc-1"
     fn delete_requires_yes_and_clears_sticky() {
         let base = tmpdir("delete");
         seed_default(&base);
-        let _ = create(&base, "gone1", false, "", None).unwrap();
+        let _ = create(&base, "gone1", &CreateOpts::default(), None).unwrap();
         crate::config::set_sticky_profile(&base, "gone1").unwrap();
         assert!(delete(&base, "gone1", false, None).is_err(), "无 --yes 应拒绝");
         assert!(base.join("profiles/gone1").is_dir());

@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added — `profile` 对照 Hermes 补齐（第 2 批）
+
+- **名称规范化**：`create/use/show/rename/delete/show/describe` 先规范化（trim、小写、非法字符折成 `-`、去首尾 `-/_`、截 64）——`My Work` → `my-work`，`Default` → `default`；`../etc` 折成 `etc` 无穿越
+- **create 选项面**：`--clone-all`（全量复制，排除 lyzbot.db*/weixin_session.json/dashboard_token/browser_profile*/media/snapshots/checkpoints/backups/tool_outputs/*.bak* 等运行态）、`--clone-channels`（保留源通道凭据段，默认剥离；仅配克隆用）、`--no-credentials`（api_key 等清空、通道仍剥离；不可与克隆同用）、`--no-alias`、`--description <文>`
+- **profile 元数据 `profile.toml`**：`description` / `display_name` / `previous_names`；`profile describe <名> [描述...]` 读/设描述；`profile rename default "展示名"` = 设 default 的展示名（canonical id 不变，学 Hermes）；rename 把旧名记入 previous_names；list 显示 `展示名 (id)`、show 显示 显示名/描述/曾用名
+- **别名管理** `profile alias list|add <别名> <profile>|remove <别名>`：自定义别名（别名可≠profile）；冲突检查（保留子命令、`~/.local/bin` 非本工具文件、PATH 上同名命令，如 `/usr/bin/w`）；remove 仅删本工具生成的；profile rename/delete 对仍指向它的自定义别名打提示
+- **list/show 信息面**：list 加「运行」（引用该 profile 的 systemd unit 是否 active）与「技能」列（数 skills/ 下 *.md）；show 加 技能数/运行状态
+
+
 ### Added
 - **`lyzbot profile export/import`**：档案 tar.gz 迁移。export 只打白名单（config.toml/soul.md/skills/plugins/hooks/scripts/tools/lessons），不含 lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、browser_profile*、media、备份等运行态/登录态；config.toml 里机密键（api_key/client_secret/secret/token/*_secret/*_password/*_token 等）值清空、键与结构保留，输出报告列出被清空的键。import 要求顶层恰一个目录（名=profile 名，可 `--name` 覆盖；拒导入成 default），拒绝越界路径/符号链接/硬链接/特殊文件/多顶层目录/非 tar.gz，缺 config.toml 拒收；落地前 staging、config.toml chmod 0600；导入后提示需重填的凭据并生成 `~/.local/bin/<名>` 别名。默认导出到 `<base>/profile-exports/<名>-<UTC时间戳>.tar.gz`
 - **`profile rename` 被常驻服务引用时拒绝**：改为拒绝并列出引用旧名的 unit 文件（对齐 delete；改名会让 unit 里的 `--profile 旧名`/`LYZBOT_PROFILE=旧名` 失联）

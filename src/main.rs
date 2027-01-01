@@ -515,15 +515,42 @@ enum ProfileCmd {
     List,
     /// 查看一个 profile 的详情
     Show { name: String },
-    /// 新建 profile：默认空白（继承当前 profile 的模型与 API key，剥离通道凭据）；--clone 再复制 soul.md/skills/plugins
+    /// 新建 profile：默认空白（继承当前 profile 的模型与 API key，剥离通道凭据）；
+    /// --clone 复制 soul.md/skills/plugins；--clone-all 全量复制（不含会话/登录态/浏览器缓存）
     Create {
         name: String,
-        /// 额外复制源 profile 的 soul.md、skills/、plugins/（配置与 API key 总是继承）
+        /// 复制源 profile 的 soul.md、skills/、plugins/
         #[arg(long)]
         clone: bool,
+        /// 全量复制（排除 lyzbot.db 会话/登录态/浏览器缓存/备份等运行态）
+        #[arg(long)]
+        clone_all: bool,
         /// 指定克隆来源 profile（隐含 --clone；默认取当前生效 profile）
         #[arg(long, default_value = "")]
         clone_from: String,
+        /// 克隆时保留源 profile 的通道凭据段（默认剥离；同一 bot 两个 profile 会互相踢）
+        #[arg(long)]
+        clone_channels: bool,
+        /// 不继承任何凭据（api_key 等清空；不可与克隆同用）
+        #[arg(long)]
+        no_credentials: bool,
+        /// 不生成命令别名
+        #[arg(long)]
+        no_alias: bool,
+        /// profile 描述（写 profile.toml，供编排器按角色路由）
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// 读/设 profile 描述（给编排器按角色路由；空 text = 查看）
+    Describe {
+        name: String,
+        /// 描述文字（多词可空格分隔；传空字符串清除）
+        text: Vec<String>,
+    },
+    /// 命令别名管理：list / add <别名> <profile> / remove <别名>
+    Alias {
+        #[command(subcommand)]
+        sub: AliasCmd,
     },
     /// 设为粘性默认（等同 kubectl use-context：之后不带 --profile 的命令都作用于它；`profile use default` 取消）
     Use { name: String },
@@ -550,6 +577,16 @@ enum ProfileCmd {
         #[arg(long)]
         name: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AliasCmd {
+    /// 列出别名 → profile 映射
+    List,
+    /// 创建/覆盖别名：<别名> 执行时进入 <profile>
+    Add { alias: String, profile: String },
+    /// 删除一个别名 wrapper（仅 lyzbot 生成的可删）
+    Remove { alias: String },
 }
 
 #[derive(Subcommand)]
@@ -951,9 +988,33 @@ client_secret = "你的 QQ 机器人 ClientSecret"
             let lines = match sub {
                 ProfileCmd::List => profile::list_lines(&base),
                 ProfileCmd::Show { name } => profile::show_lines(&base, &name)?,
-                ProfileCmd::Create { name, clone, clone_from } => {
-                    profile::create(&base, &name, clone, &clone_from, Some(&lb))?
+                ProfileCmd::Create {
+                    name,
+                    clone,
+                    clone_all,
+                    clone_from,
+                    clone_channels,
+                    no_credentials,
+                    no_alias,
+                    description,
+                } => {
+                    let opts = profile::CreateOpts {
+                        clone,
+                        clone_all,
+                        clone_from,
+                        clone_channels,
+                        no_credentials,
+                        no_alias,
+                        description,
+                    };
+                    profile::create(&base, &name, &opts, Some(&lb))?
                 }
+                ProfileCmd::Describe { name, text } => profile::describe(&base, &name, &text)?,
+                ProfileCmd::Alias { sub } => match sub {
+                    AliasCmd::List => profile::alias_list(&lb),
+                    AliasCmd::Add { alias, profile } => profile::alias_add(&base, &lb, &alias, &profile)?,
+                    AliasCmd::Remove { alias } => profile::alias_remove(&lb, &alias)?,
+                },
                 ProfileCmd::Use { name } => profile::use_profile(&base, &name)?,
                 ProfileCmd::Rename { old, new } => profile::rename(&base, &old, &new, Some(&lb))?,
                 ProfileCmd::Delete { name, yes } => profile::delete(&base, &name, yes, Some(&lb))?,
