@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **`lyzbot profile export/import`**：档案 tar.gz 迁移。export 只打白名单（config.toml/soul.md/skills/plugins/hooks/scripts/tools/lessons），不含 lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、browser_profile*、media、备份等运行态/登录态；config.toml 里机密键（api_key/client_secret/secret/token/*_secret/*_password/*_token 等）值清空、键与结构保留，输出报告列出被清空的键。import 要求顶层恰一个目录（名=profile 名，可 `--name` 覆盖；拒导入成 default），拒绝越界路径/符号链接/硬链接/特殊文件/多顶层目录/非 tar.gz，缺 config.toml 拒收；落地前 staging、config.toml chmod 0600；导入后提示需重填的凭据并生成 `~/.local/bin/<名>` 别名。默认导出到 `<base>/profile-exports/<名>-<UTC时间戳>.tar.gz`
+- **`profile rename` 被常驻服务引用时拒绝**：改为拒绝并列出引用旧名的 unit 文件（对齐 delete；改名会让 unit 里的 `--profile 旧名`/`LYZBOT_PROFILE=旧名` 失联）
+
+### Added
 - **`lyzbot profile` 多 profile 管理（学 Hermes multi-profile）**：`list` / `show <名>` / `create <名> [--clone] [--clone-from <源>]` / `use <名>` / `rename <旧> <新>` / `delete <名> --yes`。profile = 独立数据目录 `~/.lyzbot/profiles/<名>`，目录里有 `config.toml` 才算（杂目录自动忽略）；`create` 默认空白——继承当前 profile 的模型与 API key，**剥离通道凭据段**（`[qq]`/`[wecom]`/`[weixin]`/`owners`，一个 bot 只能属于一个 profile），`--clone` 另复制 `soul.md`、`skills/`、`plugins/`（会话/记忆/cron 在 lyzbot.db，不复制）；隐藏 staging 目录完成后一次 rename 原子发布；`create`/`rename` 生成并维护 `~/.local/bin/<名>` 包装脚本（`<名> ...` = `lyzbot --profile <名> ...`）；`use` 写粘性默认 `<base>/active_profile`（解析优先级：`--profile` > `LYZBOT_PROFILE` > 粘性 > default；粘性指向已删 profile 自动忽略）；`delete` 需 `--yes`，被常驻服务（systemd unit/plist 引用该 profile）时拒绝；`list`/`create` 检测多个 profile 共用同一通道凭据并警告（不打印密钥值）；新名禁与子命令冲突（历史 profile 叫 wecom/weixin 不受影响）
 
 ## [0.6.4] - 2027-01-01

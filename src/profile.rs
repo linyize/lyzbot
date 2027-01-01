@@ -160,10 +160,336 @@ pub fn strip_channel_creds(txt: &str) -> Result<(String, Vec<String>)> {
     Ok((doc.to_string(), removed))
 }
 
+/// export 白名单：profile 的「可携带数据」（配置/人设/技能/插件/钩子/脚本/工具/教训）。
+/// 不在名单 = 不导出：lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、
+/// browser_profile*、media、snapshots、checkpoints、*_backups、*.bak*、terminal_state.json*、
+/// machines.json 等运行时状态与登录态
+const EXPORT_ITEMS: &[&str] = &["config.toml", "soul.md", "skills", "plugins", "hooks", "scripts", "tools", "lessons"];
+
+/// config.toml 里按字段名 scrub 的机密键（导出时清空值，保留键与结构）
+const SECRET_KEYS: &[&str] = &[
+    "api_key", "api_keys", "client_secret", "secret", "secrets", "token", "tokens",
+    "app_secret", "access_token", "refresh_token", "secret_key", "api_secret",
+    "bot_token", "webhook_secret", "password", "passwd",
+];
+
+fn is_secret_key(k: &str) -> bool {
+    let kl = k.to_ascii_lowercase();
+    SECRET_KEYS.contains(&kl.as_str())
+        || kl.ends_with("_secret")
+        || kl.ends_with("_password")
+        || kl.ends_with("_token")
+}
+
+fn scrub_table(tbl: &mut toml_edit::Table, prefix: &str, scrubbed: &mut Vec<String>) {
+    let keys: Vec<String> = tbl.iter().map(|(k, _)| k.to_string()).collect();
+    for k in keys {
+        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        if is_secret_key(&k) {
+            tbl.insert(&k, toml_edit::value(""));
+            scrubbed.push(path);
+            continue;
+        }
+        let Some(item) = tbl.get_mut(&k) else { continue };
+        if let Some(t) = item.as_table_mut() {
+            scrub_table(t, &path, scrubbed);
+        } else if let Some(aot) = item.as_array_of_tables_mut() {
+            for (i, t) in aot.iter_mut().enumerate() {
+                scrub_table(t, &format!("{path}[{i}]"), scrubbed);
+            }
+        } else if let Some(inline) = item.as_inline_table_mut() {
+            let ks: Vec<String> = inline.iter().map(|(ik, _)| ik.to_string()).collect();
+            for ik in ks {
+                if is_secret_key(&ik) {
+                    inline.insert(&ik, toml_edit::Value::from(""));
+                    scrubbed.push(format!("{path}.{ik}"));
+                }
+            }
+        }
+    }
+}
+
+/// 导出用：把 config.toml 里所有机密键的值清空（保留键与结构）。返回 (新文本, 被清空的键路径列表)
+pub fn scrub_secrets(txt: &str) -> Result<(String, Vec<String>)> {
+    let mut doc: toml_edit::DocumentMut = txt.parse().context("config.toml 解析失败")?;
+    let mut scrubbed = Vec::new();
+    scrub_table(doc.as_table_mut(), "", &mut scrubbed);
+    Ok((doc.to_string(), scrubbed))
+}
+
+/// 扫出 config.toml 里值为空的机密键（导入时提示需重新填写哪些）
+pub fn empty_secret_keys(txt: &str) -> Vec<String> {
+    fn walk(tbl: &toml_edit::Table, prefix: &str, out: &mut Vec<String>) {
+        for (k, item) in tbl.iter() {
+            let path = if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
+            if is_secret_key(k) {
+                let empty = item.as_str().map(|s| s.is_empty()).unwrap_or(false);
+                if empty {
+                    out.push(path);
+                }
+                continue;
+            }
+            if let Some(t) = item.as_table() {
+                walk(t, &path, out);
+            } else if let Some(aot) = item.as_array_of_tables() {
+                for (i, t) in aot.iter().enumerate() {
+                    walk(t, &format!("{path}[{i}]"), out);
+                }
+            }
+        }
+    }
+    let Ok(doc) = txt.parse::<toml_edit::DocumentMut>() else { return Vec::new() };
+    let mut out = Vec::new();
+    walk(doc.as_table(), "", &mut out);
+    out
+}
+
+/// UTC 时间戳 `YYYYmmdd-HHMMSS`（export 默认文件名用）
+fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // civil_from_days（Howard Hinnant 算法）
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+fn count_files(p: &Path) -> (u64, u64) {
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let ep = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    let (cn, cb) = count_files(&ep);
+                    n += cn;
+                    bytes += cb;
+                }
+                Ok(t) if t.is_file() => {
+                    n += 1;
+                    bytes += std::fs::metadata(&ep).map(|m| m.len()).unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+    }
+    (n, bytes)
+}
+
+/// `profile export <name> [-o out.tar.gz]`：把 profile 的可携带数据打成 tar.gz。
+/// 凭据清空（config.toml 机密键 → 空串）；会话/记忆/cron/登录态/浏览器缓存一律不进包。
+pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>> {
+    let n = if name.trim() == "default" { "default".to_string() } else { check_existing_name(name)? };
+    let dir = dir_in(base, &n);
+    if !is_profile_dir(&dir) {
+        bail!("profile「{n}」不存在或没有 config.toml（{}）", dir.display());
+    }
+    let out_path: PathBuf = match out {
+        Some(o) if !o.trim().is_empty() => PathBuf::from(o),
+        _ => base.join("profile-exports").join(format!("{n}-{}.tar.gz", utc_stamp())),
+    };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // staging：把白名单条目拷进 <export 目录>/.staging-*/<n>/（config.toml 现场 scrub）
+    let staging_root = out_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".staging-export-{}-{}", n, std::process::id()));
+    if staging_root.exists() {
+        std::fs::remove_dir_all(&staging_root).ok();
+    }
+    let staged = staging_root.join(&n);
+    std::fs::create_dir_all(&staged)?;
+    let result = (|| -> Result<(Vec<String>, Vec<String>)> {
+        let mut items: Vec<String> = Vec::new();
+        let mut scrubbed: Vec<String> = Vec::new();
+        for it in EXPORT_ITEMS {
+            let src = dir.join(it);
+            if *it == "config.toml" {
+                if src.is_file() {
+                    let txt = std::fs::read_to_string(&src)?;
+                    let (clean, keys) = scrub_secrets(&txt)?;
+                    scrubbed = keys;
+                    std::fs::write(staged.join(it), clean)?;
+                    items.push(it.to_string());
+                }
+            } else if src.is_dir() {
+                copy_tree(&src, &staged.join(it))?;
+                items.push(format!("{it}/"));
+            } else if src.is_file() {
+                std::fs::copy(&src, staged.join(it))?;
+                items.push(it.to_string());
+            }
+        }
+        if !staged.join("config.toml").is_file() {
+            bail!("{} 没有 config.toml，不是有效 profile", dir.display());
+        }
+        let f = std::fs::File::create(&out_path)?;
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+        let mut b = tar::Builder::new(enc);
+        b.append_dir_all(&n, &staged)?;
+        let enc = b.into_inner()?;
+        enc.finish()?;
+        Ok((items, scrubbed))
+    })();
+    std::fs::remove_dir_all(&staging_root).ok();
+    let (items, scrubbed) = result?;
+
+    let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let mut lines = vec![
+        format!("✅ 已导出 profile「{n}」→ {}（{:.1} KB）", out_path.display(), size as f64 / 1024.0),
+        format!("   打包内容：{}", items.join("、")),
+        "   未打包：lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、browser_profile*、media、snapshots、backups 等运行时状态/登录态".to_string(),
+    ];
+    if scrubbed.is_empty() {
+        lines.push("   config.toml：未发现机密键".to_string());
+    } else {
+        lines.push(format!(
+            "   config.toml：已清空机密键 {}（导入后需重新填写）",
+            scrubbed.join("、")
+        ));
+    }
+    lines.push(format!("   导入：lyzbot profile import {} --name <新名>", out_path.display()));
+    Ok(lines)
+}
+
+/// `profile import <archive> [--name N]`：从 tar.gz 导入为一个新 profile。
+/// 顶层必须恰好一个目录（名字=profile 名，除非 --name 覆盖）；拒绝越界路径/符号链接/导入成 default。
+pub fn import_profile(
+    base: &Path,
+    archive: &str,
+    name: Option<&str>,
+    local_bin: Option<&Path>,
+) -> Result<Vec<String>> {
+    let apath = PathBuf::from(archive);
+    if !apath.is_file() {
+        bail!("档案不存在：{}", apath.display());
+    }
+    // 先扫一遍：顶层目录名 + 条目类型校验（路径穿越/链接直接拒绝）
+    let mut top: Option<String> = None;
+    {
+        let f = std::fs::File::open(&apath)?;
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        for e in ar.entries().context("不是有效的 tar.gz 档案")? {
+            let e = e.context("读取档案条目失败")?;
+            let p = e.path().context("档案条目路径非法")?;
+            let comps: Vec<_> = p.components().collect();
+            if comps.is_empty() {
+                continue;
+            }
+            let first = match comps[0] {
+                std::path::Component::Normal(c) => c.to_string_lossy().to_string(),
+                _ => bail!("档案含非法路径：{}", p.display()),
+            };
+            if comps.iter().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+                bail!("档案含越界路径（拒绝导入）：{}", p.display());
+            }
+            let et = e.header().entry_type();
+            if et.is_symlink() || et.is_hard_link() {
+                bail!("档案含符号链接/硬链接（拒绝导入）：{}", p.display());
+            }
+            if !(et.is_dir() || et.is_file()) {
+                bail!("档案含特殊文件（拒绝导入）：{}", p.display());
+            }
+            match &top {
+                None => top = Some(first),
+                Some(t) if t != &first => bail!("档案顶层必须只有一个目录（发现「{t}」和「{first}」）"),
+                _ => {}
+            }
+        }
+    }
+    let top = top.context("档案为空")?;
+    let want = match name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => top.clone(),
+    };
+    if want == top && want == "default" {
+        bail!("不能导入成 default（~/.lyzbot 本身）；用 --name 指定另一个名字");
+    }
+    let n = check_new_name(&want)?;
+    let dest = base.join("profiles").join(&n);
+    if dest.exists() {
+        bail!("profile「{n}」已存在：{}", dest.display());
+    }
+    std::fs::create_dir_all(base.join("profiles"))?;
+    let staging_root = base
+        .join("profiles")
+        .join(format!(".staging-import-{n}-{}", std::process::id()));
+    if staging_root.exists() {
+        std::fs::remove_dir_all(&staging_root).ok();
+    }
+    std::fs::create_dir_all(&staging_root)?;
+    let result = (|| -> Result<PathBuf> {
+        let f = std::fs::File::open(&apath)?;
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        for e in ar.entries()? {
+            let mut e = e?;
+            if !e.unpack_in(&staging_root)? {
+                bail!("档案条目逃逸出解包目录（拒绝导入）");
+            }
+        }
+        let extracted = staging_root.join(&top);
+        if !extracted.is_dir() || !extracted.join("config.toml").is_file() {
+            bail!("档案不是 lyzbot profile（顶层目录「{top}」里没有 config.toml）");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg = extracted.join("config.toml");
+            let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&extracted, &dest)?;
+        Ok(dest.clone())
+    })();
+    let _ = std::fs::remove_dir_all(&staging_root);
+    let dest = result?;
+
+    let mut lines = vec![format!("✅ 已导入 profile「{n}」→ {}", dest.display())];
+    let cfg_txt = std::fs::read_to_string(dest.join("config.toml")).unwrap_or_default();
+    let empties = empty_secret_keys(&cfg_txt);
+    if !empties.is_empty() {
+        lines.push(format!("   ⚠️ 以下凭据导出时已脱敏，请填回 {}：{}", dest.join("config.toml").display(), empties.join("、")));
+    }
+    lines.push("   通道需重新配置（一个 bot 只能属于一个 profile）；再装服务：`lyzbot service install --channel <qq|wecom|weixin> --profile <名>`".to_string());
+    #[cfg(unix)]
+    if let Some(lb) = local_bin {
+        let exe = wrapper_exe();
+        match write_wrapper(lb, &n, &exe) {
+            Ok(p) => lines.push(format!("   已生成命令别名：{}（`{n} ...` = `lyzbot --profile {n} ...`）", p.display())),
+            Err(e) => lines.push(format!("   ⚠️ 命令别名写入失败：{e}")),
+        }
+    }
+    let _ = &local_bin;
+    Ok(lines)
+}
+
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from).with_context(|| format!("读目录 {}", from.display()))? {
         let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        // 跳字节码/临时/套接字等不可移植条目（对齐 Hermes _non_exportable_entries）
+        if name == "__pycache__" || name.ends_with(".pyc") || name.ends_with(".pyo")
+            || name.ends_with(".sock") || name.ends_with(".tmp")
+        {
+            continue;
+        }
         let p = e.path();
         let q = to.join(e.file_name());
         let ty = e.file_type()?;
@@ -472,6 +798,13 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
     if new_dir.exists() {
         bail!("目标已存在：{}", new_dir.display());
     }
+    let units = referencing_units(&old);
+    if !units.is_empty() {
+        bail!(
+            "profile「{old}」被常驻服务引用：{} —— 先 `lyzbot service uninstall --name <服务名>`（或改成引用新名）再改名",
+            units.join("、")
+        );
+    }
     std::fs::rename(&old_dir, &new_dir).with_context(|| {
         format!("改名失败（有进程占用？先在用它的服务停下）：{} → {}", old_dir.display(), new_dir.display())
     })?;
@@ -496,7 +829,7 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
         crate::config::set_sticky_profile(base, &new)?;
         lines.push(format!("粘性默认同步改为 {new}"));
     }
-    lines.push("提示：若有常驻服务引用旧名（systemd unit/Environment=LYZBOT_PROFILE 或 --profile），需手动更新".to_string());
+    lines.push("提示：dashboard/nodes 等其它引用旧名之处需手动检查".to_string());
     Ok(lines)
 }
 
@@ -739,6 +1072,158 @@ secret = "sec-wc-1"
         // 非本工具生成的同名文件不会当 wrapper 删
         std::fs::write(lb.join("userfile"), "#!/bin/sh\necho hi\n").unwrap();
         assert!(!is_our_wrapper(&lb.join("userfile"), "userfile"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn scrub_secrets_blanks_values_keeps_structure() {
+        let (out, keys) = scrub_secrets(CFG).unwrap();
+        assert!(keys.contains(&"model.api_key".to_string()), "{keys:?}");
+        assert!(keys.contains(&"qq.client_secret".to_string()), "{keys:?}");
+        assert!(keys.contains(&"wecom.secret".to_string()), "{keys:?}");
+        assert!(!out.contains("«redacted"), "{out}");
+        assert!(!out.contains("sec-qq-1") && !out.contains("sec-wc-1"), "{out}");
+        assert!(out.contains("deepseek-flash") && out.contains("app-1") && out.contains("bot-1"), "非机密保留：{out}");
+        // 结构还在、凭据是空串
+        let c: crate::config::Config = toml::from_str(&out).unwrap();
+        assert!(c.model.api_key.is_empty());
+        assert_eq!(c.qq.unwrap().client_secret, "");
+        // empty_secret_keys 能找出待填的键
+        let empties = empty_secret_keys(&out);
+        assert!(empties.contains(&"model.api_key".to_string()), "{empties:?}");
+        assert!(empties.contains(&"wecom.secret".to_string()));
+        assert!(!empties.contains(&"qq.app_id".to_string()));
+    }
+
+    #[test]
+    fn export_import_roundtrip_and_whitelist() {
+        let base = tmpdir("export");
+        seed_default(&base);
+        // 放一些运行态/登录态文件，必须不被导出
+        std::fs::write(base.join("lyzbot.db"), b"sqlite").unwrap();
+        std::fs::write(base.join("weixin_session.json"), b"{}").unwrap();
+        std::fs::write(base.join("dashboard_token"), b"tok").unwrap();
+        std::fs::create_dir_all(base.join("backups")).unwrap();
+        std::fs::write(base.join("backups/x.bak"), b"x").unwrap();
+        std::fs::write(base.join("config.toml.bak.1"), b"old").unwrap();
+
+        let lines = export(&base, "default", None).unwrap();
+        assert!(lines[0].contains("已导出"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("model.api_key")), "报告应列出被清空的键：{lines:?}");
+        // 默认输出位置
+        let exp_dir = base.join("profile-exports");
+        let archives: Vec<_> = std::fs::read_dir(&exp_dir).unwrap().flatten().collect();
+        assert_eq!(archives.len(), 1);
+        let apath = archives[0].path();
+        assert!(apath.to_string_lossy().ends_with(".tar.gz"));
+
+        // 包内容检查：白名单内且无凭据/运行态
+        let f = std::fs::File::open(&apath).unwrap();
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        let mut names = Vec::new();
+        for e in ar.entries().unwrap().flatten() {
+            names.push(e.path().unwrap().to_string_lossy().to_string());
+        }
+        assert!(names.iter().any(|n| n.ends_with("config.toml")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("soul.md")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("skills/my-skill/SKILL.md")), "{names:?}");
+        for banned in ["lyzbot.db", "weixin_session.json", "dashboard_token", "backups", "config.toml.bak"] {
+            assert!(!names.iter().any(|n| n.contains(banned)), "不应打包 {banned}: {names:?}");
+        }
+
+        // 导入成新 profile
+        let lb = base.join("localbin");
+        let lines = import_profile(&base, &apath.to_string_lossy(), Some("imp1"), Some(&lb)).unwrap();
+        assert!(lines[0].contains("已导入"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("model.api_key") && l.contains("已脱敏")), "{lines:?}");
+        let dir = base.join("profiles/imp1");
+        assert!(dir.join("config.toml").is_file());
+        assert!(dir.join("soul.md").is_file());
+        assert!(dir.join("skills/my-skill/SKILL.md").is_file());
+        assert!(!dir.join("lyzbot.db").exists());
+        let cfg = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(!cfg.contains("sec-qq-1"), "导入后也不含凭据");
+        // 名字默认取档案顶层目录名（default 会被拒）
+        assert!(import_profile(&base, &apath.to_string_lossy(), None, None).is_err());
+        // 已存在拒绝
+        assert!(import_profile(&base, &apath.to_string_lossy(), Some("imp1"), None).is_err());
+        // 无 staging 残留
+        let leftovers: Vec<_> = std::fs::read_dir(base.join("profiles"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn write_archive(tag: &str, mut build: impl FnMut(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>)) -> PathBuf {
+        let d = tmpdir(&format!("arch-{tag}"));
+        let apath = d.join("a.tar.gz");
+        let f = std::fs::File::create(&apath).unwrap();
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+        let mut b = tar::Builder::new(enc);
+        build(&mut b);
+        let enc = b.into_inner().unwrap();
+        enc.finish().unwrap();
+        apath
+    }
+
+    fn add_file(b: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>, name: &str, body: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, name, body).unwrap();
+    }
+
+    #[test]
+    fn import_rejects_unsafe_archives() {
+        let base = tmpdir("imp");
+        seed_default(&base);
+        // 越界路径（tar crate 的 append_data 会拒绝设置 ".."，这里手写原始 header 模拟恶意档案）
+        let a = write_archive("trav", |b| {
+            add_file(b, "x/config.toml", b"[model]\napi_key=\"\"\n");
+            let mut h = tar::Header::new_gnu();
+            let raw = b"x/../../evil";
+            h.as_gnu_mut().unwrap().name[..raw.len()].copy_from_slice(raw);
+            h.set_size(4);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, &b"boom"[..]).unwrap();
+        });
+        let err = import_profile(&base, &a.to_string_lossy(), Some("evil1"), None).unwrap_err();
+        assert!(err.to_string().contains("越界"), "{err}");
+        assert!(!base.join("profiles/evil1").exists());
+        // 符号链接
+        let a2 = write_archive("link", |b| {
+            add_file(b, "y/config.toml", b"[model]\napi_key=\"\"\n");
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_mode(0o777);
+            h.set_link_name("/etc/passwd").unwrap();
+            h.set_cksum();
+            b.append_data(&mut h, "y/passwd", &[][..]).unwrap();
+        });
+        let err = import_profile(&base, &a2.to_string_lossy(), Some("evil2"), None).unwrap_err();
+        assert!(err.to_string().contains("符号链接"), "{err}");
+        // 多顶层目录
+        let a3 = write_archive("multi", |b| {
+            add_file(b, "m1/config.toml", b"[model]\napi_key=\"\"\n");
+            add_file(b, "m2/config.toml", b"[model]\napi_key=\"\"\n");
+        });
+        assert!(import_profile(&base, &a3.to_string_lossy(), Some("m"), None).is_err());
+        // 不是 profile（缺 config.toml）
+        let a4 = write_archive("nocfg", |b| add_file(b, "z/soul.md", b"hi"));
+        let err = import_profile(&base, &a4.to_string_lossy(), Some("z1"), None).unwrap_err();
+        assert!(err.to_string().contains("config.toml"), "{err}");
+        // 不是 tar.gz
+        let bad = base.join("bad.tar.gz");
+        std::fs::write(&bad, b"not a gzip").unwrap();
+        assert!(import_profile(&base, &bad.to_string_lossy(), Some("z2"), None).is_err());
+        assert!(!base.join("profiles/z1").exists());
         std::fs::remove_dir_all(&base).ok();
     }
 

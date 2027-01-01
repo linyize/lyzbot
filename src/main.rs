@@ -536,6 +536,20 @@ enum ProfileCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// 导出 profile 为 tar.gz（人设/技能/插件/脚本/配置；凭据清空，不含会话/cron/登录态）
+    Export {
+        name: String,
+        /// 输出路径（默认 <base>/profile-exports/<name>-<UTC时间戳>.tar.gz）
+        #[arg(short, long)]
+        out: Option<String>,
+    },
+    /// 从 tar.gz 导入为新 profile
+    Import {
+        archive: String,
+        /// 导入后的 profile 名（默认取档案顶层目录名）
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -943,6 +957,10 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                 ProfileCmd::Use { name } => profile::use_profile(&base, &name)?,
                 ProfileCmd::Rename { old, new } => profile::rename(&base, &old, &new, Some(&lb))?,
                 ProfileCmd::Delete { name, yes } => profile::delete(&base, &name, yes, Some(&lb))?,
+                ProfileCmd::Export { name, out } => profile::export(&base, &name, out.as_deref())?,
+                ProfileCmd::Import { archive, name } => {
+                    profile::import_profile(&base, &archive, name.as_deref(), Some(&lb))?
+                }
             };
             for l in lines {
                 println!("{l}");
