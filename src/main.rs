@@ -30,6 +30,7 @@ mod memory;
 mod native_tools;
 mod model;
 mod plugins;
+mod profile;
 mod qqbind;
 mod review;
 mod sandbox;
@@ -264,7 +265,7 @@ enum CheckpointCmd {
     about = "轻量 Rust agent harness（QQ 通道）"
 )]
 struct Cli {
-    /// profile 名：数据隔离到 ~/.lyzbot/profiles/<name>（不设=default，即 ~/.lyzbot）。也可用环境变量 LYZBOT_PROFILE
+    /// profile 名：数据隔离到 ~/.lyzbot/profiles/<name>（不设=用粘性默认 `lyzbot profile use`，再否则 default 即 ~/.lyzbot）。也可用环境变量 LYZBOT_PROFILE
     #[arg(long, global = true)]
     profile: Option<String>,
     #[command(subcommand)]
@@ -501,6 +502,40 @@ enum Cmd {
         #[arg(long, default_value = "")]
         link_pin: String,
     },
+    /// profile 管理（学 Hermes multi-profile：profile = 独立数据目录 ~/.lyzbot/profiles/<name>）
+    Profile {
+        #[command(subcommand)]
+        sub: ProfileCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// 列出全部 profile（当前/粘性默认/模型/通道/数据库 + 同名通道凭据冲突警告）
+    List,
+    /// 查看一个 profile 的详情
+    Show { name: String },
+    /// 新建 profile：默认空白（继承当前 profile 的模型与 API key，剥离通道凭据）；--clone 再复制 soul.md/skills/plugins
+    Create {
+        name: String,
+        /// 额外复制源 profile 的 soul.md、skills/、plugins/（配置与 API key 总是继承）
+        #[arg(long)]
+        clone: bool,
+        /// 指定克隆来源 profile（隐含 --clone；默认取当前生效 profile）
+        #[arg(long, default_value = "")]
+        clone_from: String,
+    },
+    /// 设为粘性默认（等同 kubectl use-context：之后不带 --profile 的命令都作用于它；`profile use default` 取消）
+    Use { name: String },
+    /// 改名（数据目录 + 命令别名 + 粘性默认一起改）
+    Rename { old: String, new: String },
+    /// 删除 profile（数据目录 + 命令别名；被常驻服务引用时拒绝）
+    Delete {
+        name: String,
+        /// 确认删除（不加只提示将删什么）
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -607,7 +642,7 @@ async fn main() -> Result<()> {
         tracing::info!(profile = %config::profile(), dir = %config::data_dir().display(), "使用 profile");
     }
     // 技能 curator 自动巡检（节流：默认 7 天跑一次；只标 stale / 归档 agent 创建的长期闲置技能，可 restore）
-    if !matches!(&cli.cmd, Cmd::Curator { .. }) {
+    if !matches!(&cli.cmd, Cmd::Curator { .. } | Cmd::Profile { .. }) {
         if let Ok(c) = config::Config::load() {
             let pol = skills::CuratorPolicy::from_cfg(c.curator.as_ref());
             if let Some(rep) = skills::curator_maybe_tick(&c.skills_dir(), &pol) {
@@ -894,6 +929,23 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                     println!("（VACUUM 需要独占；服务在跑时先停：systemctl --user stop lyzbot lyzbot-wecom lyzbot-weixin，跑完再 start）");
                     std::process::exit(1);
                 }
+            }
+        }
+        Cmd::Profile { sub } => {
+            let base = config::home_dir_default();
+            let lb = profile::local_bin_dir();
+            let lines = match sub {
+                ProfileCmd::List => profile::list_lines(&base),
+                ProfileCmd::Show { name } => profile::show_lines(&base, &name)?,
+                ProfileCmd::Create { name, clone, clone_from } => {
+                    profile::create(&base, &name, clone, &clone_from, Some(&lb))?
+                }
+                ProfileCmd::Use { name } => profile::use_profile(&base, &name)?,
+                ProfileCmd::Rename { old, new } => profile::rename(&base, &old, &new, Some(&lb))?,
+                ProfileCmd::Delete { name, yes } => profile::delete(&base, &name, yes, Some(&lb))?,
+            };
+            for l in lines {
+                println!("{l}");
             }
         }
         Cmd::Curator { args } => {

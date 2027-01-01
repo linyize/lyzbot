@@ -594,7 +594,7 @@ pub fn home() -> PathBuf {
 static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// profile 名合法性：仅 [A-Za-z0-9_-]{1,64}；"default" 等同不设
-fn valid_profile_name(s: &str) -> Option<String> {
+pub fn valid_profile_name(s: &str) -> Option<String> {
     let t = s.trim();
     if t.is_empty() || t.len() > 64 || t == "default" {
         return None;
@@ -605,17 +605,76 @@ fn valid_profile_name(s: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+/// 粘性默认 profile 文件（<base>/active_profile，`lyzbot profile use <name>` 写）
+pub const ACTIVE_PROFILE_FILE: &str = "active_profile";
+
+/// 给定基础目录下某 profile 的数据目录：default = <base>；其余 = <base>/profiles/<name>
+pub fn data_dir_in(base: &std::path::Path, profile: &str) -> PathBuf {
+    match valid_profile_name(profile) {
+        Some(p) => base.join("profiles").join(p),
+        None => base.to_path_buf(),
+    }
+}
+
+/// 读粘性默认（<base>/active_profile）：合法名且该 profile 有 config.toml 才算数；
+/// 指向已删除/无配置的目录 → 视为未设（caller 回退 default）
+pub fn sticky_profile(base: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(base.join(ACTIVE_PROFILE_FILE)).ok()?;
+    let name = valid_profile_name(&s)?;
+    if data_dir_in(base, &name).join("config.toml").is_file() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// 写粘性默认（`lyzbot profile use <name>`）
+pub fn set_sticky_profile(base: &std::path::Path, name: &str) -> Result<()> {
+    std::fs::write(base.join(ACTIVE_PROFILE_FILE), format!("{name}\n"))?;
+    Ok(())
+}
+
+/// 清除粘性默认（`lyzbot profile use default`）
+pub fn clear_sticky_profile(base: &std::path::Path) -> Result<()> {
+    let p = base.join(ACTIVE_PROFILE_FILE);
+    if p.exists() {
+        std::fs::remove_file(&p)?;
+    }
+    Ok(())
+}
+
 /// 设置当前 profile（来自 --profile 或 LYZBOT_PROFILE；非法名/空 = default）
 pub fn set_profile(name: &str) {
     let _ = PROFILE.set(valid_profile_name(name).unwrap_or_default());
 }
 
-/// 当前 profile（OnceLock 未设时回退读环境变量 LYZBOT_PROFILE）
+/// profile 解析优先级（纯函数，便于测试）：
+/// CLI `--profile`（set_profile 钉死，含显式 default）> `LYZBOT_PROFILE` 环境变量 > 粘性默认（active_profile）> default("")
+pub fn resolve_profile(cli: Option<&str>, env: Option<&str>, sticky: Option<&str>) -> String {
+    if let Some(c) = cli {
+        return valid_profile_name(c).unwrap_or_default();
+    }
+    if let Some(e) = env {
+        if let Some(p) = valid_profile_name(e) {
+            return p;
+        }
+    }
+    if let Some(s) = sticky {
+        if let Some(p) = valid_profile_name(s) {
+            return p;
+        }
+    }
+    String::new()
+}
+
+/// 当前 profile（OnceLock 未设时回退：LYZBOT_PROFILE → 粘性默认 <base>/active_profile → default）
 pub fn profile() -> String {
     if let Some(p) = PROFILE.get() {
         return p.clone();
     }
-    valid_profile_name(&std::env::var("LYZBOT_PROFILE").unwrap_or_default()).unwrap_or_default()
+    let env = std::env::var("LYZBOT_PROFILE").ok();
+    let sticky = sticky_profile(&home_dir_default());
+    resolve_profile(None, env.as_deref(), sticky.as_deref())
 }
 
 /// 基础数据目录：$LYZBOT_HOME（非空）优先，否则 ~/.lyzbot
@@ -905,5 +964,41 @@ media_timeout_seconds = 30
         let c3: WeixinCfg = toml::from_str("typing_enabled = false\ntyping_refresh_seconds = 2\n").unwrap();
         assert!(!c3.typing_enabled());
         assert_eq!(c3.typing_refresh_ms(), 2000);
+    }
+
+    #[test]
+    fn resolve_profile_precedence() {
+        // CLI 最高（显式 default 也钉死 ""，屏蔽 env/粘性）
+        assert_eq!(resolve_profile(Some("work"), Some("other"), Some("sticky")), "work");
+        assert_eq!(resolve_profile(Some("default"), Some("other"), Some("sticky")), "");
+        // env 次之；非法/空 env 落到粘性
+        assert_eq!(resolve_profile(None, Some("other"), Some("sticky")), "other");
+        assert_eq!(resolve_profile(None, Some("bad name"), Some("sticky")), "sticky");
+        assert_eq!(resolve_profile(None, Some(""), Some("sticky")), "sticky");
+        // 粘性再次之
+        assert_eq!(resolve_profile(None, None, Some("sticky")), "sticky");
+        // 都没有 → default
+        assert_eq!(resolve_profile(None, None, None), "");
+        assert_eq!(resolve_profile(None, Some("default"), Some("sticky")), "sticky");
+    }
+
+    #[test]
+    fn sticky_profile_requires_existing_config() {
+        let base = std::env::temp_dir().join(format!("lyzbot-sticky-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        // 指向不存在的 profile → None
+        set_sticky_profile(&base, "ghost").unwrap();
+        assert_eq!(sticky_profile(&base), None);
+        // 有 config.toml 才生效
+        std::fs::create_dir_all(base.join("profiles/real")).unwrap();
+        std::fs::write(base.join("profiles/real/config.toml"), "").unwrap();
+        set_sticky_profile(&base, "real").unwrap();
+        assert_eq!(sticky_profile(&base).as_deref(), Some("real"));
+        // 清除
+        clear_sticky_profile(&base).unwrap();
+        assert_eq!(sticky_profile(&base), None);
+        assert!(!base.join(ACTIVE_PROFILE_FILE).exists());
+        std::fs::remove_dir_all(&base).ok();
     }
 }

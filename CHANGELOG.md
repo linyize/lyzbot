@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **`lyzbot profile` 多 profile 管理（学 Hermes multi-profile）**：`list` / `show <名>` / `create <名> [--clone] [--clone-from <源>]` / `use <名>` / `rename <旧> <新>` / `delete <名> --yes`。profile = 独立数据目录 `~/.lyzbot/profiles/<名>`，目录里有 `config.toml` 才算（杂目录自动忽略）；`create` 默认空白——继承当前 profile 的模型与 API key，**剥离通道凭据段**（`[qq]`/`[wecom]`/`[weixin]`/`owners`，一个 bot 只能属于一个 profile），`--clone` 另复制 `soul.md`、`skills/`、`plugins/`（会话/记忆/cron 在 lyzbot.db，不复制）；隐藏 staging 目录完成后一次 rename 原子发布；`create`/`rename` 生成并维护 `~/.local/bin/<名>` 包装脚本（`<名> ...` = `lyzbot --profile <名> ...`）；`use` 写粘性默认 `<base>/active_profile`（解析优先级：`--profile` > `LYZBOT_PROFILE` > 粘性 > default；粘性指向已删 profile 自动忽略）；`delete` 需 `--yes`，被常驻服务（systemd unit/plist 引用该 profile）时拒绝；`list`/`create` 检测多个 profile 共用同一通道凭据并警告（不打印密钥值）；新名禁与子命令冲突（历史 profile 叫 wecom/weixin 不受影响）
+
 ## [0.6.4] - 2027-01-01
 
 ### Changed

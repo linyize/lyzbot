@@ -87,6 +87,7 @@ cargo build --release      # → target/release/lyzbot（约 13 MB，无运行�
 | `cron` / `approve` | 定时任务（`--script` 可挂 `<data_dir>/scripts/` 脚本；`--selfheal` 自愈模式）/ 审批「始终允许」白名单 |
 | `doctor` / `optimize` | 体检 / 数据库维护 |
 | `service` | 常驻服务管理：macOS LaunchAgent / Linux systemd --user（install/uninstall/status/logs） |
+| `profile` | 多 profile 管理（学 Hermes）：`list` / `show <名>` / `create <名> [--clone] [--clone-from <源>]` / `use <名>` / `rename <旧> <新>` / `delete <名> --yes`。profile = 独立数据目录 `~/.lyzbot/profiles/<名>`（目录里有 config.toml 才算）；`create` 默认空白——继承模型与 API key、**剥离通道凭据**（qq/wecom/weixin/owners），`--clone` 另复制 soul.md/skills/plugins；生成 `~/.local/bin/<名>` 命令别名；`use` 写粘性默认 `<base>/active_profile`（`--profile` > `LYZBOT_PROFILE` > 粘性 > default）；`list` 对多 profile 共用同一通道凭据打警告 |
 | `status` | 一览：配置/模型/通道/会话与 cron 计数/工具技能/常驻服务/是否暂停 |
 | `update [--check] [--yes] [--version X.Y.Z] [--rollback]` | 自检版本 + 自升级（消费 GitHub Release；直连→gh 镜像回退，asset digest sha256 校验，装前 `--version` 干跑，rename 换 inode，`.prev` 备份可回滚；通道内 `/update` 三通道通用） |
 | `pause` / `resume` | 紧急暂停（停 cron dispatch 与新消息轮次）/ 恢复 |
