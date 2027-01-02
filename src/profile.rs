@@ -1411,6 +1411,12 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
     if !all {
         names.retain(|n| n == cur);
     }
+    // dashboard 只展示配了通道（qq/wecom/weixin）的 profile（没配通道的档不出现在配置档选择器/管理表/跨节点列表）
+    names.retain(|n| {
+        read_light(&dir_in(base, n))
+            .map(|l| !l.channels.is_empty())
+            .unwrap_or(false)
+    });
     let lb = local_bin_dir_for_api();
     let rmap = running_roles_map(base);
     let mut items: Vec<serde_json::Value> = Vec::new();
@@ -2253,6 +2259,32 @@ secret = "sec-wc-1"
         assert!(!warns.is_empty(), "两个 profile 都有 qq 角色在跑 → 应报冲突");
         assert!(warns[0].contains("default") && warns[0].contains("dup"));
         assert!(!warns[0].contains("sec-qq-1"), "警告不得打印密钥值");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn dashboard_profiles_hides_profiles_without_channels() {
+        let base = tmpdir("dashchan");
+        seed_default(&base); // default 有 [qq]/[wecom]
+        // 空白 profile（通道凭据被剥离，无任何通道段）→ dashboard 不展示
+        let _ = create(&base, "blank1", &CreateOpts::default(), None).unwrap();
+        // 配了通道的 profile → 展示
+        std::fs::create_dir_all(base.join("profiles/withq")).unwrap();
+        std::fs::write(
+            base.join("profiles/withq/config.toml"),
+            "[model]\napi_base='https://x/v1'\napi_key='k'\nmodel='m'\n[qq]\napp_id='a2'\nclient_secret='s2'\n",
+        )
+        .unwrap();
+        let v = dashboard_profiles(&base, true, "");
+        let names: Vec<&str> = v["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"default"), "{names:?}");
+        assert!(names.contains(&"withq"), "{names:?}");
+        assert!(!names.contains(&"blank1"), "无通道的 profile 不应出现在 dashboard: {names:?}");
         std::fs::remove_dir_all(&base).ok();
     }
 
