@@ -2827,18 +2827,24 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
             if !matches!(mode, "blank" | "clone" | "clone_all") {
                 return Resp::err(400, "mode 只能是 blank | clone | clone_all");
             }
-            let from = bv
-                .get("from")
-                .and_then(|x| x.as_str())
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .unwrap_or_else(|| "default".to_string());
+            // blank 模式不指定 clone_from（否则 profile::create 的 want_clone 为真会顺带复制 soul/skills）
+            let from = if mode == "blank" {
+                String::new()
+            } else {
+                bv.get("from")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| "default".to_string())
+            };
+            let clone_channels = bv.get("clone_channels").and_then(|x| x.as_bool()).unwrap_or(false);
+            let no_credentials = bv.get("no_credentials").and_then(|x| x.as_bool()).unwrap_or(false);
             let o = crate::profile::CreateOpts {
                 clone: mode == "clone" || mode == "clone_all",
                 clone_all: mode == "clone_all",
                 clone_from: from.clone(),
-                clone_channels: false,
-                no_credentials: false,
+                clone_channels,
+                no_credentials,
                 no_alias: true,
                 description: bv.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             };
@@ -2915,6 +2921,118 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
                 Ok(lines) => {
                     dash_audit(&ctx.base, "profile_delete", json!({"name": name}));
                     Resp::json(&json!({"ok": true, "name": name, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
+        // ---- 配置档管理：命令别名（~/.local/bin wrapper；alias add/remove 同源）----
+        "/api/profile/alias/add" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let alias = bv.get("alias").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let prof = bv.get("profile").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if alias.is_empty() || prof.is_empty() {
+                return Resp::err(400, "body 需要 {\"alias\": \"...\", \"profile\": \"...\"}");
+            }
+            let lb = crate::profile::local_bin_dir_for_api();
+            match crate::profile::alias_add(&ctx.base, &lb, &alias, &prof) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_alias_add", json!({"alias": alias, "profile": prof}));
+                    Resp::json(&json!({"ok": true, "alias": alias, "profile": prof, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
+        "/api/profile/alias/remove" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let alias = bv.get("alias").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if alias.is_empty() {
+                return Resp::err(400, "body 需要 {\"alias\": \"...\"}");
+            }
+            let lb = crate::profile::local_bin_dir_for_api();
+            match crate::profile::alias_remove(&lb, &alias) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_alias_remove", json!({"alias": alias}));
+                    Resp::json(&json!({"ok": true, "alias": alias, "lines": lines}))
+                }
+                Err(e) => Resp::err(400, &format!("{e:#}")),
+            }
+        }
+        // ---- 配置档管理：导出（tar.gz 落 <base>/profile-exports；<=8MB 内嵌 b64 供浏览器下载）----
+        "/api/profile/export" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "body 需要 {\"name\": \"<profile 名>\"}");
+            }
+            match crate::profile::export(&ctx.base, &name, None) {
+                Ok(lines) => {
+                    // 从首行 "✅ 已导出 profile「n」→ <path>（x KB）" 取路径（导出目录可能回退到 ~/.lyzbot-profile-exports）
+                    let pstr = lines
+                        .first()
+                        .and_then(|l| l.split("→ ").nth(1))
+                        .and_then(|r| r.split('（').next())
+                        .map(|x| x.trim().to_string())
+                        .unwrap_or_default();
+                    let path = std::path::PathBuf::from(&pstr);
+                    let fname = path
+                        .file_name()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    dash_audit(&ctx.base, "profile_export", json!({"name": name, "file": fname, "size": size}));
+                    let mut v = json!({"ok": true, "name": name, "file": fname, "path": pstr, "size": size, "lines": lines});
+                    if size <= 8 * 1024 * 1024 {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            use base64::Engine as _;
+                            v["b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                        }
+                    }
+                    Resp::json(&v)
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
+        // ---- 配置档管理：从 tar.gz 导入（path = dashboard 所在机器上的档案路径）----
+        "/api/profile/import" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let path = bv.get("path").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if path.is_empty() {
+                return Resp::err(400, "body 需要 {\"path\": \"<dashboard 机器上的 tar.gz 路径>\", \"name\"?: \"...\"}");
+            }
+            let name_opt = bv.get("name").and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+            match crate::profile::import_profile(&ctx.base, &path, name_opt.as_deref(), None) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_import", json!({"path": path, "name": name_opt}));
+                    Resp::json(&json!({"ok": true, "path": path, "lines": lines}))
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -3829,9 +3947,10 @@ mod tests {
         std::env::set_var("LYZBOT_PROFILE_SERVICE_DIRS", &units);
         std::fs::write(
             base.join("config.toml"),
-            "[model]\nmodel='m1'\napi_base='https://x/v1'\napi_key='k'\n\n[qq]\napp_id='a'\n",
+            "[model]\nmodel='m1'\napi_base='https://x/v1'\napi_key='k'\n\n[qq]\napp_id='a'\nclient_secret='s'\n",
         )
         .unwrap();
+        std::fs::write(base.join("soul.md"), "人设：测试档").unwrap();
         let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
         let addr = start_server(mk_ctx(base.clone(), "tok-pc-123456", true, true)).await;
         let tok = "t=tok-pc-123456";
@@ -3905,9 +4024,85 @@ mod tests {
         let (c, b) = http_req(addr, "POST", &format!("/api/profile/delete?{tok}"), csrf, r#"{"name":"prename","confirm":"prename"}"#).await;
         assert_eq!(c, 200, "{b}");
         assert!(!base.join("profiles/prename").exists());
-        // 审计三条
+        // ---- P2：create 高级选项 / alias / export / import ----
+        let lbdir = base.join("localbin");
+        std::fs::create_dir_all(&lbdir).unwrap();
+        std::env::set_var("LYZBOT_PROFILE_LOCAL_BIN", &lbdir);
+        // clone + clone_channels=true：保留源 [qq] 段（默认剥，见上文）
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/create?{tok}"),
+            csrf,
+            r#"{"name":"pch","mode":"clone","from":"default","clone_channels":true}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        assert!(std::fs::read_to_string(base.join("profiles/pch/config.toml")).unwrap().contains("[qq]"));
+        // blank + no_credentials=true：api_key 清空；blank 不复制 soul/skills
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/create?{tok}"),
+            csrf,
+            r#"{"name":"pnc","mode":"blank","no_credentials":true}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        let cfg = std::fs::read_to_string(base.join("profiles/pnc/config.toml")).unwrap();
+        assert!(cfg.contains("[model]"), "{cfg}");
+        assert!(!cfg.contains("api_key='k'"), "no_credentials 应清空 api_key: {cfg}");
+        assert!(!base.join("profiles/pnc/soul.md").exists(), "blank 模式不应复制 soul.md");
+        // clone 模式应复制 soul.md（pch 是上面 clone 建的）
+        assert!(base.join("profiles/pch/soul.md").is_file(), "clone 应复制 soul.md");
+        // no_credentials 与 clone 同用 → 400
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/create?{tok}"), csrf, r#"{"name":"pbad","mode":"clone","no_credentials":true}"#).await;
+        assert_eq!(c, 400);
+        // alias add（写 wrapper）→ /api/profiles 的 aliases 列出 → remove
+        let (c, b) = http_req(addr, "POST", &format!("/api/profile/alias/add?{tok}"), csrf, r#"{"alias":"pchx","profile":"pch"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(lbdir.join("pchx").is_file());
+        let (_, bp) = http_req(addr, "GET", &format!("/api/profiles?{tok}"), "", "").await;
+        let vp: Value = serde_json::from_str(&bp).unwrap();
+        assert!(
+            vp["aliases"].as_array().unwrap().iter().any(|a| a["alias"] == "pchx" && a["profile"] == "pch"),
+            "{bp}"
+        );
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/alias/add?{tok}"), csrf, r#"{"alias":"zz","profile":"ghost"}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/alias/remove?{tok}"), csrf, r#"{"alias":"pchx"}"#).await;
+        assert_eq!(c, 200);
+        assert!(!lbdir.join("pchx").exists());
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/alias/remove?{tok}"), csrf, r#"{"alias":"pchx"}"#).await;
+        assert_eq!(c, 400, "不存在的别名 400");
+        // export → 落盘 + b64 内嵌；再 import 成新 profile
+        let (c, b) = http_req(addr, "POST", &format!("/api/profile/export?{tok}"), csrf, r#"{"name":"pch"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        let ve: Value = serde_json::from_str(&b).unwrap();
+        assert!(ve["b64"].as_str().map(|x| x.len() > 100).unwrap_or(false), "应内嵌 b64");
+        let epath = ve["path"].as_str().unwrap().to_string();
+        assert!(std::path::Path::new(&epath).is_file(), "{epath}");
+        let esc_path = epath.replace('\\', "\\\\");
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/import?{tok}"),
+            csrf,
+            &format!(r#"{{"path":"{esc_path}","name":"pimp"}}"#),
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        assert!(base.join("profiles/pimp/config.toml").is_file());
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/import?{tok}"), csrf, r#"{"path":"/nonexistent.tar.gz"}"#).await;
+        assert_eq!(c, 404);
+        std::env::remove_var("LYZBOT_PROFILE_LOCAL_BIN");
+        // 审计含全部动作
         let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
         assert!(audit.contains("profile_create") && audit.contains("profile_rename") && audit.contains("profile_delete"), "{audit}");
+        assert!(
+            audit.contains("profile_alias_add") && audit.contains("profile_alias_remove") && audit.contains("profile_export") && audit.contains("profile_import"),
+            "{audit}"
+        );
         // 未开 --all → 403；只读 → 403
         let addr2 = start_server(mk_ctx(base.clone(), "tok-pc-654321", true, false)).await;
         let (c, _) = http_req(addr2, "POST", "/api/profile/create?t=tok-pc-654321", csrf, r#"{"name":"x1","mode":"blank"}"#).await;

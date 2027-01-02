@@ -426,3 +426,5 @@ td.ops button.mini { margin-left: 4px; }
 /* 配置档管理表：新建按钮行 + 描述截断 */
 .prof-actions { margin: 4px 0 8px; }
 .prof-desc { display: inline-block; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+
+.alias-chip { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 6px; border-radius: 6px; background: #8882; font-size: 12px; }

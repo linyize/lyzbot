@@ -841,6 +841,14 @@ pub fn local_bin_dir() -> PathBuf {
     crate::config::home().join(".local").join("bin")
 }
 
+/// dashboard/API 用的别名目录：`LYZBOT_PROFILE_LOCAL_BIN` 可覆盖（测试/隔离用），否则同 local_bin_dir
+pub fn local_bin_dir_for_api() -> PathBuf {
+    match std::env::var_os("LYZBOT_PROFILE_LOCAL_BIN") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => local_bin_dir(),
+    }
+}
+
 /// wrapper 文件名：Windows 用 `<alias>.bat`（学 Hermes），其余 `<alias>`
 fn wrapper_file_name(alias: &str) -> String {
     if cfg!(windows) {
@@ -1288,7 +1296,7 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
     if !all {
         names.retain(|n| n == cur);
     }
-    let lb = local_bin_dir();
+    let lb = local_bin_dir_for_api();
     let mut items: Vec<serde_json::Value> = Vec::new();
     for n in &names {
         let dir = dir_in(base, n);
@@ -1337,12 +1345,28 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
         warnings = token_conflicts(base);
     }
     let sticky = crate::config::sticky_profile(base).unwrap_or_else(|| "default".to_string());
+    // 命令别名（~/.local/bin 里的 wrapper → profile）；all=false 时不暴露别的 profile 的别名
+    let mut alias_items: Vec<serde_json::Value> = Vec::new();
+    if all {
+        if let Ok(rd) = std::fs::read_dir(&lb) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    if let Some(t) = wrapper_target(&p) {
+                        alias_items.push(json!({"alias": e.file_name().to_string_lossy().to_string(), "profile": t}));
+                    }
+                }
+            }
+        }
+        alias_items.sort_by(|a, b| a["alias"].as_str().cmp(&b["alias"].as_str()));
+    }
     json!({
         "profiles": items,
         "current": cur,
         "sticky": sticky,
         "unfinished": unfinished,
         "warnings": warnings,
+        "aliases": alias_items,
     })
 }
 

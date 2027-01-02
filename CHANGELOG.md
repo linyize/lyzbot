@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Added — dashboard 配置档 P2 收尾（别名/导出导入/建档高级选项/跨节点聚合）
+
+- **POST `/api/profile/alias/add` `{alias, profile}` / `/api/profile/alias/remove` `{alias}`**：复用 `profile::alias_add/remove`（写/删 `~/.local/bin` wrapper，LINK：本机别名目录可用 `LYZBOT_PROFILE_LOCAL_BIN` 覆盖，测试隔离用）；`/api/profiles` 增 `aliases:[{alias,profile}]`；管理表下方出「命令别名」条（chips × 删除）＋ 添加别名
+- **POST `/api/profile/export` `{name}`**：`profile::export` 落 `<base>/profile-exports/*.tar.gz`，返回 `{file,path,size,lines}`，≤8MB 内嵌 `b64` 供浏览器直接下载（>8MB 只给服务器路径）；每行 `导出` 按钮
+- **POST `/api/profile/import` `{path, name?}`**：`profile::import_profile`（path = dashboard 机器上的 tar.gz）；表上方 `导入档案` 按钮
+- **create 高级选项**：`clone_channels`（保留源通道凭据段）/ `no_credentials`（清空 API key）；前端在 clone/blank 时分别多问一个 y/N 提示
+- **修复**：blank 模式此前会带 `from` 触发 `want_clone`，把源 soul/skills 也复制了（`profile::create` 语义：blank 应只继承 config）；现在 blank 不传 clone_from（单测断言 blank 不复制 soul、clone 会复制）
+- **概览页「各节点配置档」聚合表**（`--all` 且有远端节点时）：对 nodeList 里每个远端拉 `/api/profiles?node=`，一次看全部节点各自 profile 的模型/通道/消息/运行/状态（只读，连不上显示「连不上」）
+- 测试：`profile_crud_endpoints_and_gates` 扩 clone_channels 保留 [qq]、no_credentials 清 key、二者同用 400、alias add/list/remove/404/非别名 400、export(b64+落盘)/import/404、审计全动作；358 passed；浏览器实测 别名条增删、导出下载(blob 199B 落盘)、导入成 pimp、跨节点聚合表(lab3 default+远程3)
+
 ### Fixed / Added — 多 profile 前端同步 + 远程节点配置档选择 + describe
 
 - 选择器不再只渲染一次：抽出 `renderProfileSelector/loadLocalProfiles/refreshProfiles`，管理表里的新建/改名/删除后顶栏选择器即时同步（之前新建第二个 profile 要刷新页面才出现选择器、删/改名后选项残留）
