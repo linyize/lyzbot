@@ -270,8 +270,115 @@ fn read_light(dir: &Path) -> Option<LightCfg> {
     })
 }
 
-/// 同名通道凭据检测：同一凭据值出现在 >1 个 profile → 返回警告行（只打 profile 名与字段，不打值）
+/// 通道角色名（与 profile 名无关：profile 叫什么都行，角色才是「在用哪条通道凭据」的判据）
+const CHANNEL_ROLES: &[&str] = &["qq", "wecom", "weixin"];
+
+/// 从命令行 tokens 里找通道角色（`lyzbot --profile x wecom` 之类）
+fn channel_role_of(args: &[String]) -> Option<String> {
+    args.iter()
+        .find(|a| CHANNEL_ROLES.contains(&a.as_str()))
+        .cloned()
+}
+
+/// 全机「正在运行的通道角色」：profile 名 → 角色列表（qq/wecom/weixin）。
+/// 判据（与 profile 名字无关，只看进程在跑什么角色）：
+/// - Linux systemd user unit：ExecStart 的通道子命令 + `systemctl --user is-active`；
+///   profile 归属看 unit 里的 `LYZBOT_PROFILE=` / `--profile <名>`，都没有则 default；
+/// - supervise.json（Windows/macOS/手动 supervise）：心跳新鲜（≤30s）且角色 pid 有值。
+fn running_roles_map(base: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    use std::collections::HashMap;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut add = |p: &str, r: &str| {
+        let e = map.entry(p.to_string()).or_default();
+        if !e.iter().any(|x| x == r) {
+            e.push(r.to_string());
+        }
+    };
+    // 1) systemd user units（Linux）
+    for d in service_unit_dirs() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            let Some(svc) = fname.strip_suffix(".service") else { continue };
+            let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
+            // ExecStart 行里找通道子命令
+            let mut role: Option<String> = None;
+            let mut prof: Option<String> = None;
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("ExecStart=") {
+                    let toks: Vec<String> = rest
+                        .split_whitespace()
+                        .map(|t| t.trim_matches('"').to_string())
+                        .collect();
+                    if role.is_none() {
+                        role = channel_role_of(&toks);
+                    }
+                    if prof.is_none() {
+                        if let Some(i) = toks.iter().position(|t| t == "--profile") {
+                            prof = toks.get(i + 1).cloned();
+                        }
+                    }
+                }
+                if let Some(rest) = l.strip_prefix("Environment=") {
+                    for kv in rest.split_whitespace() {
+                        if let Some(v) = kv.strip_prefix("LYZBOT_PROFILE=") {
+                            prof = Some(v.trim_matches('"').to_string());
+                        }
+                    }
+                }
+            }
+            let Some(role) = role else { continue };
+            let prof = prof.filter(|p| !p.is_empty()).unwrap_or_else(|| "default".to_string());
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(out) = std::process::Command::new("systemctl")
+                    .args(["--user", "is-active", svc])
+                    .output()
+                {
+                    if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+                        add(&prof, &role);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (svc, prof, role);
+            }
+        }
+    }
+    // 2) supervise.json（心跳新鲜 + 角色 pid 有值）
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for name in list_names(base) {
+        let dir = dir_in(base, &name);
+        let p = crate::supervise::state_path(&dir);
+        let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+        let Ok(st) = serde_json::from_str::<crate::supervise::SuperviseState>(&txt) else { continue };
+        if now.saturating_sub(st.updated_at) > crate::supervise::ALIVE_WINDOW_SECS {
+            continue;
+        }
+        for r in &st.roles {
+            if r.pid.is_some() && CHANNEL_ROLES.contains(&r.name.as_str()) {
+                add(&name, &r.name);
+            }
+        }
+    }
+    map
+}
+
+/// 同名通道凭据检测：同一凭据值被 **≥2 个都有通道角色正在运行的 profile** 使用 → 警告。
+/// 只看「真的在跑这个通道的 profile」（与 profile 名字无关）；
+/// 仅配置里残留/占位、没有进程在用的不算冲突（避免把 default 基目录里的占位凭据误报）。
+/// 返回警告行（只打 profile 名与字段，不打值）
 pub fn token_conflicts(base: &Path) -> Vec<String> {
+    let map = running_roles_map(base);
+    token_conflicts_impl(base, &|n| map.get(n).cloned().unwrap_or_default())
+}
+
+fn token_conflicts_impl(base: &Path, roles_of: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
     use std::collections::HashMap;
     let mut seen: HashMap<String, Vec<(String, String)>> = HashMap::new(); // value → [(profile, field)]
     for name in list_names(base) {
@@ -284,14 +391,22 @@ pub fn token_conflicts(base: &Path) -> Vec<String> {
     }
     let mut out = Vec::new();
     for (_val, users) in seen {
-        let profs: std::collections::BTreeSet<&str> = users.iter().map(|(p, _)| p.as_str()).collect();
+        // 只有「该通道角色正在跑」的 profile 才算凭据的使用者
+        let active: Vec<&(String, String)> = users
+            .iter()
+            .filter(|(p, f)| {
+                let chan = f.split('.').next().unwrap_or("");
+                roles_of(p).iter().any(|r| r == chan)
+            })
+            .collect();
+        let profs: std::collections::BTreeSet<&str> = active.iter().map(|(p, _)| p.as_str()).collect();
         if profs.len() > 1 {
-            let who: Vec<String> = users
+            let who: Vec<String> = active
                 .iter()
                 .map(|(p, f)| format!("{p}（{f}）"))
                 .collect();
             out.push(format!(
-                "⚠️ 同一通道凭据被多个 profile 使用：{} —— 一个 bot 只能属于一个 profile，两个进程抢同一 token 会互相踢",
+                "⚠️ 同一通道凭据被多个 profile 同时使用（均在运行）：{} —— 一个 bot 只能属于一个 profile，两个进程抢同一 token 会互相踢",
                 who.join("、")
             ));
         }
@@ -1297,17 +1412,20 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
         names.retain(|n| n == cur);
     }
     let lb = local_bin_dir_for_api();
+    let rmap = running_roles_map(base);
     let mut items: Vec<serde_json::Value> = Vec::new();
     for n in &names {
         let dir = dir_in(base, n);
         let meta = read_meta(&dir);
         let mut it = json!({
             "name": n,
+            "base_dir": n == "default", // 隐式 profile：基目录 <base> 本身（无 profiles/<name> 子目录）
             "display_name": meta.display_name,
             "description": meta.description,
             "paused": dir.join("PAUSED").exists(),
             "skills": skill_count(&dir),
-            "running": service_running(n),
+            "running": service_running(n)
+                || rmap.get(n).map(|v| !v.is_empty()).unwrap_or(false),
             "alias": n != "default" && is_our_wrapper(&lb.join(wrapper_file_name(n)), n),
         });
         if let Some(l) = read_light(&dir) {
@@ -1381,6 +1499,7 @@ pub fn list_lines(base: &Path) -> Vec<String> {
         .map(|s| s.trim().to_string());
     let sticky = crate::config::sticky_profile(base);
     let names = list_names(base);
+    let rmap = running_roles_map(base);
     let mut lines = Vec::new();
     lines.push(format!(
         "{:<14} {:<4} {:<4} {:<4} {:<5} {:<20} {:<14} {}",
@@ -1410,7 +1529,7 @@ pub fn list_lines(base: &Path) -> Vec<String> {
             label(n, &meta),
             if n == &cur { "→" } else { "" },
             if sticky.as_deref() == Some(n.as_str()) { "✓" } else { "" },
-            if service_running(n) { "▶" } else { "-" },
+            if service_running(n) || rmap.get(n).map(|v| !v.is_empty()).unwrap_or(false) { "▶" } else { "-" },
             skill_count(&dir),
             model,
             chans,
@@ -1418,6 +1537,10 @@ pub fn list_lines(base: &Path) -> Vec<String> {
             db_s
         ));
     }
+    lines.push(
+        "注：default = 基目录（隐式 profile，无 profiles/<名> 子目录）；其余 profile 在 <base>/profiles/<名>/"
+            .to_string(),
+    );
     if let Some(raw) = sticky_raw {
         if crate::config::sticky_profile(base).is_none() && raw != "default" && !raw.is_empty() {
             lines.push(format!(
@@ -2105,8 +2228,29 @@ secret = "sec-wc-1"
         std::fs::write(base.join("profiles/dup/config.toml"), CFG).unwrap(); // 同凭据
         let names = list_names(&base);
         assert_eq!(names, vec!["default".to_string(), "dup".to_string()]);
-        let warns = token_conflicts(&base);
-        assert!(!warns.is_empty(), "应检测到 default 与 dup 共用凭据");
+        // 新语义：只有「该通道角色正在跑」的 profile 才算凭据使用者
+        let none = |_: &str| Vec::<String>::new();
+        assert!(token_conflicts_impl(&base, &none).is_empty(), "无角色在跑 → 不误报");
+        let only_default = |n: &str| {
+            if n == "default" {
+                vec!["qq".to_string()]
+            } else {
+                vec![]
+            }
+        };
+        assert!(
+            token_conflicts_impl(&base, &only_default).is_empty(),
+            "只有一边在跑 → 不算冲突"
+        );
+        let both = |n: &str| {
+            if n == "default" || n == "dup" {
+                vec!["qq".to_string()]
+            } else {
+                vec![]
+            }
+        };
+        let warns = token_conflicts_impl(&base, &both);
+        assert!(!warns.is_empty(), "两个 profile 都有 qq 角色在跑 → 应报冲突");
         assert!(warns[0].contains("default") && warns[0].contains("dup"));
         assert!(!warns[0].contains("sec-qq-1"), "警告不得打印密钥值");
         std::fs::remove_dir_all(&base).ok();

@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.7.4] - 2027-01-02
+
+### Changed — 凭据冲突只报「真的在跑」的；default 标注「基目录（隐式）」（B 方案）
+
+- **凭据冲突检测收窄**（`profile::token_conflicts`）：同一凭据值只有在 **≥2 个 profile 的该通道角色正在运行** 时才警告——判据是进程/unit 的命令行角色（systemd unit 的通道子命令 + `systemctl --user is-active`，或 `supervise.json` 心跳新鲜且角色 pid 有值），**与 profile 名字无关**；只在配置里同值（残留/占位凭据）但无进程使用的不再误报（此前 default 基目录的占位/残留凭据会把正在用的 profile 一起点名）
+- **运行状态把通道角色算进去**：`/api/profiles` 的 `running` 与 `profile list` 的「运行」列 = 有 unit 引用该 profile **或** 该 profile 有通道角色在跑（默认 profile 的 qq 由 `lyzbot.service` 跑，之前显示 `-`）
+- **default 标明「基目录（隐式）」**：`/api/profiles` 新增 `base_dir: true`（仅 default）；dashboard 选择器/管理表/概览卡片与 `profile list` 注记都标注 default = 基目录（无 `profiles/<名>` 子目录）
+- 测试：冲突检测改为可注入角色集（不误报/单边跑不报/双边跑才报）；dashboard 用例改断言无误报 + `base_dir` → 364 passed
+
 ## [0.7.3] - 2027-01-02
 
 ### Added — 按 OS 内置技能随二进制播种（新节点不用逐台手抄运维要点）
@@ -830,7 +839,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/linyize/lyzbot/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/linyize/lyzbot/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/linyize/lyzbot/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/linyize/lyzbot/compare/v0.7.0...v0.7.1

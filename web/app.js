@@ -211,7 +211,7 @@
         (d.display_name
           ? `${d.display_name} (${d.profile || "default"})`
           : d.profile === "default" || !d.profile
-          ? "默认"
+          ? "默认（基目录）"
           : d.profile),
       ],
       ...(d.description ? [["配置档说明", d.description]] : []),
@@ -1444,6 +1444,7 @@
       .map((p) => {
         const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
         const bits = [`${p.messages ?? "?"} 条`];
+        if (p.base_dir) bits.push("基目录");
         if (p.running) bits.push("▶ 运行中");
         if (p.paused) bits.push("已暂停");
         return `<option value="${esc(p.name)}"${p.name === cur ? " selected" : ""}>${esc(nm)}（${bits.join(
@@ -1602,6 +1603,7 @@
       .map((p) => {
         const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
         const tags = [];
+        if (p.base_dir) tags.push("基目录（隐式）");
         if (p.name === sticky) tags.push("默认");
         if (p.name === curName) tags.push("当前");
         const acts = [];

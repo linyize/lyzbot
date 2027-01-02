@@ -3866,8 +3866,11 @@ mod tests {
         assert!(!names.contains(&"deadx"), "墓碑不列为 profile: {names:?}");
         assert_eq!(v["unfinished"], json!(["deadx"]));
         let warns = v["warnings"].as_array().unwrap();
-        assert!(!warns.is_empty(), "应报凭据冲突: {b}");
+        // 只有配置里同值、没有两个 profile 的 qq 角色同时在跑 → 不再误报（B 方案）
+        assert!(warns.is_empty(), "无双方通道角色在跑时不应报警（避免占位/残留凭据误报）: {b}");
         assert!(!b.contains("topsecret-qq-999"), "警告不得泄露密钥");
+        assert_eq!(v["profiles"][0]["name"], "default");
+        assert_eq!(v["profiles"][0]["base_dir"], true, "default 是基目录（隐式）");
         let wp = v["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "workx").unwrap();
         assert_eq!(wp["display_name"], "工作机");
         assert_eq!(wp["description"], "负责企微");
