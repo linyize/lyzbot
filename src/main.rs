@@ -3787,19 +3787,53 @@ fn trigger_self_restart(target: &str) -> Result<()> {
         }
     }
     std::fs::write(&p, serde_json::json!({"target": target, "ts": ts}).to_string())?;
-    let unit = format!("lyzbot-selfrestart-{ts}");
-    let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service lyzbot-weixin.service";
-    let out = std::process::Command::new("systemd-run")
-        .args(["--user", "--collect", "--no-block", &format!("--unit={unit}"), "bash", "-c", script])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            tracing::info!(%target, "已触发重启（unit {unit}）");
-            Ok(())
+    // 1) Linux 优先 systemd-run 临时 unit（不依赖 supervise 监督器）
+    #[cfg(target_os = "linux")]
+    {
+        let unit = format!("lyzbot-selfrestart-{ts}");
+        let script = "sleep 2; systemctl --user try-restart lyzbot.service lyzbot-wecom.service lyzbot-weixin.service";
+        let out = std::process::Command::new("systemd-run")
+            .args(["--user", "--collect", "--no-block", &format!("--unit={unit}"), "bash", "-c", script])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                tracing::info!(%target, "已触发重启（unit {unit}）");
+                return Ok(());
+            }
+            Ok(o) => tracing::warn!(
+                %target,
+                "systemd-run 失败（{}），改走 supervise/launchd 通道",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!(%target, "systemd-run 不可用（{e}），改走 supervise/launchd 通道"),
         }
-        Ok(o) => anyhow::bail!("systemd-run 失败: {}", String::from_utf8_lossy(&o.stderr).trim()),
-        Err(e) => anyhow::bail!("systemd-run 不可用: {e}"),
     }
+    // 2) 通用（Windows 必走这里；macOS / 无 systemd-run 的 Linux 兜底）：
+    //    延迟 2 秒后走 update::trigger_restart_all（supervise 控制文件 / launchd / 已装 systemd unit）。
+    //    先同步探活，没可重启对象就直说，不谎报「正在重启」。
+    let base = config::home_dir_default();
+    let has_supervise = crate::supervise::supervisor_alive(&base);
+    #[cfg(target_os = "macos")]
+    let has_launchd = crate::service::installed_agents().iter().any(|(_, _, running, _)| *running);
+    #[cfg(not(target_os = "macos"))]
+    let has_launchd = false;
+    if !has_supervise && !has_launchd {
+        #[cfg(target_os = "linux")]
+        anyhow::bail!("systemd-run 不可用，且未发现运行中的 `lyzbot supervise` 监督器（无 systemd 环境请用 `lyzbot supervise start` 常驻）");
+        #[cfg(target_os = "macos")]
+        anyhow::bail!("没有正在运行的 lyzbot LaunchAgent 或 `lyzbot supervise` 监督器，无法自动重启");
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!("未发现运行中的 `lyzbot supervise` 监督器：升级已装好但无法自动重启。请用任务计划/启动项常驻 `lyzbot supervise`，或手动重启（参考 scripts/upgrade-windows.ps1）");
+    }
+    let tg = target.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        match crate::update::trigger_restart_all() {
+            Ok(u) => tracing::info!(%tg, "已触发重启: {}", u.join(" ")),
+            Err(e) => tracing::warn!(%tg, "升级后触发重启失败: {e}"),
+        }
+    });
+    Ok(())
 }
 
 /// /update 命令处理结果（三通道共用）

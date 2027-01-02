@@ -53,10 +53,16 @@ pub struct RoleSpec {
     pub args: Vec<String>,
 }
 
-/// 把一条角色命令（如 `"serve --bind 127.0.0.1:8820"` 或 `"wecom"`）解析成 RoleSpec
+/// 把一条角色命令（如 `"serve --bind 127.0.0.1:8820"` 或 `"wecom"`）解析成 RoleSpec。
+/// 角色名取子命令（跳过前置 `--profile <名>` / `-p <名>`）——否则 `--profile wecom wecom`
+/// 这类角色的日志全挤到 `--profile.log`、`logs/wecom.log` 反而不再更新
 pub fn parse_role(raw: &str) -> Option<RoleSpec> {
     let args: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
-    let name = args.first()?.clone();
+    let mut i = 0;
+    while i + 1 < args.len() && (args[i] == "--profile" || args[i] == "-p") {
+        i += 2;
+    }
+    let name = args.get(i).cloned().or_else(|| args.first().cloned())?;
     Some(RoleSpec { name, args })
 }
 
@@ -622,6 +628,12 @@ mod tests {
         let r = parse_role("serve --bind 127.0.0.1:8820 --nodes").unwrap();
         assert_eq!(r.name, "serve");
         assert_eq!(r.args, vec!["serve", "--bind", "127.0.0.1:8820", "--nodes"]);
+        // --profile <名> <子命令>：角色名应取子命令，日志文件才是 <子命令>.log
+        let r = parse_role("--profile wecom wecom").unwrap();
+        assert_eq!(r.name, "wecom");
+        assert_eq!(r.args, vec!["--profile", "wecom", "wecom"]);
+        let r2 = parse_role("-p work qq").unwrap();
+        assert_eq!(r2.name, "qq");
         let r = parse_role("  wecom  ").unwrap();
         assert_eq!(r.name, "wecom");
         assert_eq!(r.args, vec!["wecom"]);

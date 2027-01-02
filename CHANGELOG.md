@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed — Windows 自升级：/升级·/restart 不重启 + .prev 被占用卡死备份 + supervise 角色日志名
+
+- **`trigger_self_restart()` 补 Windows/macOS 路径**（`/升级`、`/update`、`/restart` 在 Windows 上前者永远失败：只写死 Linux 的 `systemd-run`）：Linux 仍优先 systemd-run；失败或非 Linux 时延迟 2 秒走 `update::trigger_restart_all()`（Windows = 写 `supervise.ctrl` 让监督器重启全部子进程；macOS = launchctl；Linux 兜底 = 已装 unit）。先同步探活（`supervise::supervisor_alive` / running LaunchAgent），没有可重启对象直接报错，不再谎报「正在重启」
+- **Windows `install_binary` 的 `.prev` 占用退化**：上次升级后没重启的旧进程会锁住 `lyzbot.exe.prev`（`remove_file` 静默失败 + `rename` 撞 os error 5 → 整次升级卡在「备份旧版」）。现在 `.prev` 删不掉/已存在时退到带时间戳的 `lyzbot.exe.prev-<ts>[-n]` 备份名（`pick_windows_backup` 纯函数，循环有上限），并 best-effort 清理其它可删的旧备份；`rollback_exe` 找不到 `.prev` 时取最新 `.prev-*`
+- **`supervise::parse_role` 角色名跳过前置 `--profile <名>`/`-p <名>`**：`--profile wecom wecom` 之前角色名取到 `--profile`，三个角色日志全挤进 `--profile.log`、`logs/<通道>.log` 反而不再更新；现在取子命令名（`logs/wecom.log`）
+- 测试 +2（`windows_backup_name_falls_back_when_prev_locked`、`cleanup_old_prev_backups_keeps_newest_only`，`parse_role_basic` 扩 --profile 用例）→ 360 passed
+
 ## [0.7.0] - 2027-01-02
 
 多 profile 体系落地：`lyzbot profile` 全套子命令（对齐 Hermes multi-profile）+ dashboard 多配置档管理（选择器/管理表/CRUD/说明/导出导入/别名/跨节点聚合）。

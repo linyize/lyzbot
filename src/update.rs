@@ -718,6 +718,46 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("{name}{suffix}")))
 }
 
+/// Windows 备份旧版 exe 的目标名：优先 `<exe>.prev`；
+/// 若 `.prev` 仍被占用（上次升级后没重启的进程映像锁着它，删不掉也覆盖不了）→
+/// 退到带时间戳的 `<exe>.prev-<unix秒>[-n]`，不让整个升级卡死在「备份旧版」这步。
+/// `exists` 由调用方给（便于单测注入，纯函数无副作用）。
+#[allow(dead_code)]
+fn pick_windows_backup(exe: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let prev = sibling(exe, ".prev");
+    if !exists(&prev) {
+        return prev;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut p = sibling(exe, &format!(".prev-{ts}"));
+    let mut n = 1u32;
+    while exists(&p) && n < 50 {
+        n += 1;
+        p = sibling(exe, &format!(".prev-{ts}-{n}"));
+    }
+    p
+}
+
+/// 清理 exe 同目录下可删的旧备份（`.prev*` 里除 keep 之外的；被占用的删不掉就留着，best-effort）
+#[allow(dead_code)]
+fn cleanup_old_prev_backups(exe: &Path, keep: &Path) {
+    let Some(dir) = exe.parent() else { return };
+    let Some(base) = exe.file_name().map(|s| s.to_string_lossy().to_string()) else { return };
+    let prefix = format!("{base}.prev");
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p != keep && name.starts_with(&prefix) && p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 /// 备份当前 exe 为 `<exe>.prev`、写同目录 `<exe>.new` 再 rename（同 fs 换 inode，运行中无感）
 pub fn install_binary(newbin: &Path, exe: &Path) -> Result<()> {
     let prev = sibling(exe, ".prev");
@@ -738,14 +778,26 @@ pub fn install_binary(newbin: &Path, exe: &Path) -> Result<()> {
         // Windows：运行中的 exe 不能被覆盖，但可以改名挪走（正在跑的进程映像不受影响），
         // 再把新 exe 放到原路径；旧版备份 = .prev（改名即备份，无需复制）。
         std::fs::copy(newbin, &tmp).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+        let mut backup = prev.clone();
         if exe.exists() {
+            // .prev 若被还锁着旧映像的进程占用（删不掉/不能覆盖）→ 换带时间戳的备份名，
+            // 不再因为「上一次升级后没重启」把这一次升级卡死在备份步骤
             let _ = std::fs::remove_file(&prev);
-            std::fs::rename(exe, &prev)
-                .with_context(|| format!("备份旧版(改名 {} → {}) 失败", exe.display(), prev.display()))?;
+            backup = pick_windows_backup(exe, &|p| p.exists());
+            if backup != prev {
+                tracing::warn!(
+                    "旧备份 {} 被占用（多半是上次升级后没重启的旧进程锁着），这次备份改名为 {}",
+                    prev.display(),
+                    backup.display()
+                );
+            }
+            std::fs::rename(exe, &backup)
+                .with_context(|| format!("备份旧版(改名 {} → {}) 失败", exe.display(), backup.display()))?;
+            cleanup_old_prev_backups(exe, &backup);
         }
         if let Err(e) = std::fs::rename(&tmp, exe) {
             // 尽量回滚
-            let _ = std::fs::rename(&prev, exe);
+            let _ = std::fs::rename(&backup, exe);
             return Err(e).with_context(|| format!("替换 {} 失败", exe.display()));
         }
         Ok(())
@@ -754,9 +806,33 @@ pub fn install_binary(newbin: &Path, exe: &Path) -> Result<()> {
 
 /// 用 `<exe>.prev` 回滚
 pub fn rollback_exe(exe: &Path) -> Result<()> {
-    let prev = sibling(exe, ".prev");
+    let mut prev = sibling(exe, ".prev");
     if !prev.exists() {
-        bail!("没有备份 {}（先成功升级过一次才有）", prev.display());
+        // Windows 上 .prev 被占用时会退成 .prev-<ts>[-n]；回滚取最新的一份
+        let prefix = format!(
+            "{}.prev-",
+            exe.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lyzbot".into())
+        );
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        if let Some(dir) = exe.parent() {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(&prefix) && e.path().is_file() {
+                        if let Ok(md) = e.metadata() {
+                            let t = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+                                best = Some((t, e.path()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, p)) => prev = p,
+            None => bail!("没有备份 {}（先成功升级过一次才有）", prev.display()),
+        }
     }
     let tmp = sibling(exe, ".new");
     std::fs::copy(&prev, &tmp)?;
@@ -1157,6 +1233,41 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lyz-upd-{tag}-{:?}-{}", std::process::id(), now_unix()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn windows_backup_name_falls_back_when_prev_locked() {
+        let exe = PathBuf::from("lyzbot.exe");
+        // .prev 不在 → 直接用 .prev
+        let b1 = pick_windows_backup(&exe, &|_| false);
+        assert_eq!(b1.file_name().unwrap().to_string_lossy(), "lyzbot.exe.prev");
+        // .prev 被占用（模拟：恰好 .prev 存在）→ 退到带时间戳的 .prev-<ts>
+        let b2 = pick_windows_backup(&exe, &|p| p.to_string_lossy().ends_with(".prev"));
+        let n2 = b2.file_name().unwrap().to_string_lossy().to_string();
+        assert!(n2.starts_with("lyzbot.exe.prev-"), "{n2}");
+        assert_ne!(n2, "lyzbot.exe.prev");
+        // 时间戳名也“存在”时继续 -n 递增，保证拿到一个不存在的目标
+        let b3 = pick_windows_backup(&exe, &|p| p.to_string_lossy().contains(".prev") && !p.to_string_lossy().ends_with("-3"));
+        assert!(b3.to_string_lossy().ends_with("-3"), "{}", b3.display());
+    }
+
+    #[test]
+    fn cleanup_old_prev_backups_keeps_newest_only() {
+        let d = tmpdir("prevclean");
+        let exe = d.join("lyzbot.exe");
+        std::fs::write(&exe, b"cur").unwrap();
+        std::fs::write(d.join("lyzbot.exe.prev"), b"old1").unwrap();
+        std::fs::write(d.join("lyzbot.exe.prev-100"), b"old2").unwrap();
+        std::fs::write(d.join("lyzbot.exe.new"), b"new").unwrap();
+        let keep = d.join("lyzbot.exe.prev-200");
+        std::fs::write(&keep, b"newest").unwrap();
+        cleanup_old_prev_backups(&exe, &keep);
+        assert!(keep.exists(), "keep 不能被清");
+        assert!(!d.join("lyzbot.exe.prev").exists());
+        assert!(!d.join("lyzbot.exe.prev-100").exists());
+        assert!(d.join("lyzbot.exe.new").exists(), "非 .prev* 文件不能动");
+        assert!(exe.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
