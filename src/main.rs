@@ -2209,6 +2209,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 watch_subagents_qq(&c6, &t6, &s6, &cfg6, &ex6).await;
                             });
                         }
+                        // agent 回合里跑过 `lyzbot update`：回复已发出，现在重启服务生效
+                        maybe_restart_after_turn("qq").await;
                     });
                     exec_rx.register(&reg_session, tid, jh.abort_handle());
                 }
@@ -2670,6 +2672,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 watch_subagents_wecom(&c6, &t6, &s6, &cfg6, &ex6).await;
                             });
                         }
+                        // agent 回合里跑过 `lyzbot update`：回复已发出，现在重启服务生效
+                        maybe_restart_after_turn("wecom").await;
                     });
                     exec_rx.register(&reg_session, tid, jh.abort_handle());
                 }
@@ -3109,6 +3113,8 @@ client_secret = "你的 QQ 机器人 ClientSecret"
                                 watch_subagents_weixin(&c6, &t6, &s6, &cfg6, &ex6).await;
                             });
                         }
+                        // agent 回合里跑过 `lyzbot update`：回复已发出，现在重启服务生效
+                        maybe_restart_after_turn("weixin").await;
                     });
                     exec_rx.register(&reg_session, tid, jh.abort_handle());
                 }
@@ -3895,6 +3901,19 @@ async fn maybe_handle_update_cmd(cfg: &config::Config, text: &str) -> UpdateCmdR
     match update::apply_release(cfg, &rel, &exe, &base).await {
         Ok(msg) => UpdateCmdReply::TextThenRestart(format!("✅ {msg}\n♻️ 约 2 秒后重启服务生效。")),
         Err(e) => UpdateCmdReply::Text(format!("升级失败: {e}")),
+    }
+}
+
+/// 本轮回复已发出：若 agent 回合里跑过 `lyzbot update`（写过 .restart_pending）→ 稍等回复送达后重启服务生效
+async fn maybe_restart_after_turn(tag: &str) {
+    if !update::take_restart_after_turn(&config::home_dir_default()) {
+        return;
+    }
+    tracing::info!(%tag, "回合后重启：agent 回合内升级过，回复已发出，触发服务重启");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    match update::trigger_restart_all() {
+        Ok(u) => tracing::info!("回合后重启已触发: {}", u.join(" ")),
+        Err(e) => tracing::warn!("回合后重启失败: {e}"),
     }
 }
 

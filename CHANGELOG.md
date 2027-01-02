@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed — 在对话里让 lyzbot 自己升级（`lyzbot update --yes`）不再打断本轮回复
+
+- **工具子进程注入 `LYZBOT_IN_AGENT_TURN=1`**（tools.rs spawn 所有外部工具脚本时）
+- **agent 回合内升级改为「回合后重启」**：`lyzbot update` 检测到该 env 时不再立即 `trigger_restart_all()`（那会把正在跑的那轮对话随进程一起杀掉，用户消息无回复），改写 `<base>/.restart_pending` 并提示「升级完成，回复发出后自动重启生效」
+- **通道进程回复发出后消费标记**：qq / wecom / weixin 三个通道循环在回复（含附件）发出后调 `maybe_restart_after_turn()`：标记在 → 等 800ms 保证送达 → `trigger_restart_all()`
+- 测试：`restart_after_turn_marker_roundtrip`（标记一次性消费 / env 判定）→ 367 passed
+
 ## [0.7.6] - 2027-01-02
 
 ### Fixed — dashboard 多 profile 切换后「实时：重连中」+ 全路径 429（0.7.0/0.7.1 回归）

@@ -1154,12 +1154,52 @@ pub async fn cli_update(
     }
     let msg = apply_release(&cfg, &rel, &exe, &base).await?;
     println!("✅ {msg}");
+    // 在 agent 回合里被调起（企微/QQ/微信对话让 lyzbot 自己升级）：不能立刻重启——重启会杀掉正在跑的那轮对话
+    // （用户消息无回复）。改写 <data_dir>/.restart_pending，由通道进程在本轮回复发出后触发重启
+    if in_agent_turn() {
+        match request_restart_after_turn(&base) {
+            Ok(()) => println!(
+                "♻️ 已在 agent 回合中：不立即重启（避免打断本轮对话）；本轮回复发出后通道进程会自动重启服务生效。回复里请告诉用户「升级完成，回复发出后自动重启生效」。"
+            ),
+            Err(e) => println!("（写回合后重启标记失败: {e}，请手动重启服务）"),
+        }
+        return Ok(0);
+    }
     // 触发重启（有已装服务时）
     match trigger_restart_all() {
         Ok(units) => println!("♻️ 正在重启服务: {}", units.join(" ")),
         Err(e) => println!("（未自动重启服务: {e}。手动重启后生效）"),
     }
     Ok(0)
+}
+
+/// 「本轮回复发出后再重启」标记文件名（<data_dir>/.restart_pending）
+pub const RESTART_PENDING_FILE: &str = ".restart_pending";
+
+/// 当前进程/工具子进程是否运行在 agent 回合里（tools.rs 给工具子进程注的 LYZBOT_IN_AGENT_TURN=1）
+pub fn in_agent_turn() -> bool {
+    std::env::var("LYZBOT_IN_AGENT_TURN").map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+/// 写「回合后重启」标记：由通道进程在回复发出后消费（take_restart_after_turn → trigger_restart_all）
+pub fn request_restart_after_turn(data_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(
+        data_dir.join(RESTART_PENDING_FILE),
+        serde_json::json!({"ts": now_unix()}).to_string(),
+    )?;
+    Ok(())
+}
+
+/// 取走「回合后重启」标记（存在 → 删除并返回 true）
+pub fn take_restart_after_turn(data_dir: &Path) -> bool {
+    let p = data_dir.join(RESTART_PENDING_FILE);
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+        true
+    } else {
+        false
+    }
 }
 
 fn empty_cfg() -> crate::config::Config {
@@ -1493,6 +1533,24 @@ mod tests {
         mark_started(&d);
         assert!(load_install_state(&d).acked_at.is_some());
         assert!(matches!(tick(&cfg, &d).await, TickAction::None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 回合后重启标记：写→读到→取一次就没了（幂等/一次性）；in_agent_turn 按 env 判定
+    #[test]
+    fn restart_after_turn_marker_roundtrip() {
+        let d = tmpdir("rtmark");
+        assert!(!take_restart_after_turn(&d), "没标记时不触发");
+        request_restart_after_turn(&d).unwrap();
+        assert!(d.join(RESTART_PENDING_FILE).exists());
+        assert!(take_restart_after_turn(&d), "标记在 → 触发一次");
+        assert!(!take_restart_after_turn(&d), "取走后再问就没有了");
+        // env 判定
+        std::env::remove_var("LYZBOT_IN_AGENT_TURN");
+        assert!(!in_agent_turn());
+        std::env::set_var("LYZBOT_IN_AGENT_TURN", "1");
+        assert!(in_agent_turn());
+        std::env::remove_var("LYZBOT_IN_AGENT_TURN");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
