@@ -256,10 +256,12 @@ pub async fn run(
         link_name: link.name.clone(),
     });
     let listener = TcpListener::bind(bind).await.with_context(|| format!("bind {bind} 失败"))?;
+    // 启动 banner 不回显 token 明文（journald/日志文件同用户可读；token 在 <data_dir>/dashboard_token，0600）
+    let token_hint = crate::config::data_dir().join("dashboard_token").display().to_string();
     if ctx.ui {
-        println!("dashboard: http://{bind}/?t={}", ctx.token);
+        println!("dashboard: http://{bind}/?t=<dashboard_token>  （token 在 {token_hint}）");
     } else {
-        println!("serve（只读 Node API，无 UI）: http://{bind}/api/status  （Bearer {} 或集群 token）", ctx.token);
+        println!("serve（只读 Node API，无 UI）: http://{bind}/api/status  （Bearer <dashboard_token> 或集群 token；token 在 {token_hint}）");
     }
     println!(
         "（{}；{}；{}；{}；token 在 <data_dir>/dashboard_token）",

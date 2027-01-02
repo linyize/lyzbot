@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed — dashboard/serve 启动 banner 不再回显 dashboard_token 明文（集群测试 C3）
+
+- 启动行改为 `dashboard: http://{bind}/?t=<dashboard_token>` + 提示 token 在 `<data_dir>/dashboard_token`（0600）；此前 token 明文进 journald / serve 日志（两个客户端节点的测试报告均报 C3）
+
 ### Fixed — 自升级重启/服务列表漏掉默认 QQ unit `lyzbot.service`
 
 - **`service::installed_agents()`（Linux）**：旧逻辑只枚举 `lyzbot-*.service`，默认 profile 的 QQ 通道 unit 叫 `lyzbot.service`（无短横线后缀）被漏掉 → `lyzbot update --yes` 重启只重启 wecom/weixin，QQ 通道一直跑旧二进制；补上 `lyzbot.service`
