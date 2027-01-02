@@ -38,9 +38,17 @@ def pdf_text(path, pages_spec):
         return "\n".join(out)
     except ImportError:
         pass
-    # pdftotext 兜底
+    # pdftotext 兜底（缺依赖时给明确安装提示，别吐裸 FileNotFoundError）
+    import shutil
     import subprocess
-    r = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, text=True, timeout=60)
+    exe = shutil.which("pdftotext")
+    if not exe:
+        raise RuntimeError(
+            "解析 PDF 需要 pymupdf 或 pdftotext，两者都没有："
+            "pip install pymupdf（首选），或安装 poppler 提供 pdftotext"
+            "（macOS: brew install poppler；Debian/Ubuntu: apt install poppler-utils）"
+        )
+    r = subprocess.run([exe, "-layout", path, "-"], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"pdftotext 失败: {r.stderr[:200]}")
     return r.stdout

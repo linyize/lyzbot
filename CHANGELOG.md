@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed — macOS 环境差异测试（0.7.7 前）
+
+- **`service install` 把 `LYZBOT_HOME` 写进 plist / systemd unit**：安装时 shell 里有非默认 LYZBOT_HOME 会带进 `EnvironmentVariables`（launchd/systemd 不继承 shell 环境，之前沙盒安装的服务会静默落回 `~/.lyzbot`）
+- **`parse_doc` 缺 `pdftotext` 明确提示**：先 `shutil.which` 检查，缺依赖报「pip install pymupdf 或 brew install poppler / apt install poppler-utils」，不再吐裸 FileNotFoundError 被误归因「路径不对」
+- **`shell_env.json` 权限收紧 0600**（terminal.py 写入/读取时 chmod；快照含登录环境全部变量，曾有 OPENAI_API_KEY 等）
+- docs：BSD coreutils 表按 macOS 26 实测修订（`xargs -r`/`sort -V`/`env -0`/`readlink -f` 新系统可用）；curl 下载不带 quarantine；W2 版本注记 0.7.7
+
 ### Fixed — 快速切节点偶发 400 `/api/nodes`（hub 集群测试发现 2）
 
 - `withProfile()`：`/api/nodes` 请求不再附带 `node=`（节点列表永远问本机；服务端不代理该端点，带 `?node=` 会 400）

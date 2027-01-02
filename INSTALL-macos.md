@@ -140,8 +140,8 @@ read_file / find_files / search_files / web_search / ssh_exec / approve_echo 和
 | `date -d '…'` | Python `datetime` / BSD `date -v` |
 | `stat -c '%s'` | `stat -f '%z'` / Python `os.stat` |
 | `grep -P` | 普通 grep / `rg` / Python `re` |
-| `find -printf` / `xargs -r` | `-exec` / 去掉 `-r`（BSD xargs 没这选项） |
-| `sort -V` / `tac` / `env -0` | Python 排序 / 反转 / `env` 逐行解析 |
-| `readlink -f` / `realpath` | 新系统才有；用 Python `os.path.realpath` |
+| `find -printf` / `xargs -r` | `-exec` / 去掉 `-r`（BSD xargs 旧系统没这选项；macOS 26 实测可用） |
+| `sort -V` / `tac` / `env -0` | Python 排序 / 反转 / `env` 逐行解析（macOS 26 已支持 sort -V / env -0，但旧系统没有，别依赖）|
+| `readlink -f` / `realpath` | 新系统才有（macOS 26 实测有）；用 Python `os.path.realpath` 更稳 |
 
 **新工具自检清单**：路径用 `pathlib`/`os.path.expanduser`；命令超时用 Python 参数不用 `timeout` 命令；shell 片段只用 POSIX 公共集；外部命令先 `which` 并给 `brew install xxx` 提示；不依赖 GNU 专属 flag。

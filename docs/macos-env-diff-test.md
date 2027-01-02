@@ -57,7 +57,7 @@ ls -l ~/.lyzbot/dashboard_token ~/.lyzbot/link_node_id ~/.lyzbot/nodes.toml 2>/d
 
 | # | 检查项 | 做法 | 预期 |
 |---|---|---|---|
-| M1 | 下载的 zip 带隔离标记 | `xattr -l lyzbot`（解压出来的那个文件）| 有 `com.apple.quarantine`；`xattr -d com.apple.quarantine ./lyzbot` 去掉后能运行 |
+| M1 | 下载的 zip 带隔离标记 | `xattr -l lyzbot`（解压出来的那个文件）| 浏览器下载的带 `com.apple.quarantine`；**curl 下载的不带**（只有 `com.apple.provenance`），可用 `xattr -w com.apple.quarantine 0083 ./lyzbot` 模拟；`xattr -d com.apple.quarantine ./lyzbot` 去掉后能运行 |
 | M2 | ad-hoc 签名 | `codesign --force --sign - <拷贝到沙盒的 lyzbot>` 再 `codesign --verify --verbose=1 <它>` | `valid on disk / satisfies its Designated Requirement` |
 | M3 | 未签名二进制被 Gatekeeper 拦 | 在沙盒里直接运行未去 quarantine 的副本（**别动 ~/.local/bin/lyzbot**）| 弹「无法验证开发者」/被拦，属预期 |
 | M4 | 替换后旧服务还能跑 | 见 §6（升级流程） | 重启后 `--version` 一致 |
@@ -95,7 +95,7 @@ ls ~/Library/Logs/lyzbot/                     # mactest.out.log / mactest.err.lo
 
 | # | 检查项 | 预期 |
 |---|---|---|
-| S1 | plist 内容 | 含 `<key>PATH</key>`（带 `/opt/homebrew/bin`、`/usr/local/bin`）、`LANG=en_US.UTF-8`、`ProcessType=Background`、`KeepAlive{SuccessfulExit=false}`、`ThrottleInterval=10`；`ProgramArguments` 是 lyzbot 绝对路径 + 参数 |
+| S1 | plist 内容 | 含 `<key>PATH</key>`（带 `/opt/homebrew/bin`、`/usr/local/bin`）、`LANG=en_US.UTF-8`、`ProcessType=Background`、`KeepAlive{SuccessfulExit=false}`、`ThrottleInterval=10`；`ProgramArguments` 是 lyzbot 绝对路径 + 参数；**安装时 shell 里有非默认 `LYZBOT_HOME` 的话 plist 会带 `LYZBOT_HOME`**（0.7.7+；老版本不带 → launchd 落回 `~/.lyzbot`，沙盒安装会串到真数据，先 `lyzbot --version` ≥0.7.7 再按本节做） |
 | S2 | `launchctl print gui/$(id -u)/com.lyzbot.mactest` | state = running，pid 与 `service status` 一致 |
 | S3 | 配置/换二进制生效方式 | `launchctl kickstart -k gui/$(id -u)/com.lyzbot.mactest` 后进程重启、状态仍 running（**改 config.toml 或换二进制后必须 kickstart，launchd 自己不会重读**） |
 | S4 | KeepAlive：异常退出才拉回 | `kill -9 <pid>` → 约 10s 后被拉回（ThrottleInterval）；正常 `launchctl bootout` 不拉回 |
@@ -130,9 +130,9 @@ ls ~/Library/Logs/lyzbot/                     # mactest.out.log / mactest.err.lo
 | B3 | `date -d '2020-01-01'` | GNU date 写法报错；BSD 是 `date -v` |
 | B4 | `stat -c '%s' f` | 报错；BSD 用 `stat -f '%z'` |
 | B5 | `grep -P '\d+' f` | 报错（BSD grep 无 -P）；用 `grep -E` 或 `rg` |
-| B6 | `find . -printf '%s'` / `xargs -r` | 报错；用 `-exec` / 去掉 `-r` |
-| B7 | `sort -V`、`tac`、`env -0` | 不可用（BSD 无）|
-| B8 | `readlink -f` | 新系统或有；稳妥用 `python3 -c 'os.path.realpath'` |
+| B6 | `find . -printf '%s'` / `xargs -r` | `find -printf` 报错（用 `-exec`）；`xargs -r` 旧系统无、**macOS 26 实测可用**（别依赖，去掉 `-r` 更稳） |
+| B7 | `sort -V`、`tac`、`env -0` | `tac` 不可用；`sort -V`/`env -0` 旧系统无、**macOS 26 实测可用**（跨版本脚本别依赖）|
+| B8 | `readlink -f /tmp` | **macOS 26 实测可用**（返回 `/private/tmp`）；旧系统无，稳妥用 `python3 -c 'os.path.realpath'` |
 
 > 这些是给「在 mac 上写/改工具脚本」的人看的：自检清单 = 路径用 pathlib、超时用 Python 参数、只用 POSIX 公共命令集、外部命令先 `which`、不依赖 GNU 专属 flag。
 
@@ -196,7 +196,7 @@ curl -N -s -H "Authorization: Bearer $TOK" http://127.0.0.1:18787/api/events | h
 | # | 检查项 | 预期 |
 |---|---|---|
 | W1 | 非回环 bind 默认拒绝 | `--bind 0.0.0.0:18787` 不带 `--insecure-plain-http` → 启动即报错拒绝 |
-| W2 | 启动 banner 不回显 token 明文 | 0.7.6 修复后：`?t=<dashboard_token>` 提示 token 文件路径（旧版会明文）|
+| W2 | 启动 banner 不回显 token 明文 | 0.7.7+ 修复：`?t=<dashboard_token>` 提示 token 文件路径（0.7.6 及更早会明文）|
 | W3 | 远程/链路（可选）| 两台 mac 之间 `serve --link-to` 或 mac↔Linux hub 跨平台互连（TLS1.3+指纹固定，无平台差异）；预期与 Linux 指南一致 |
 
 ---

@@ -58,11 +58,15 @@ fn systemd_escape(s: &str) -> String {
 }
 
 /// 生成 systemd user unit 文本（纯函数，可单测）
-pub fn unit_text(name: &str, exe: &str, args: &[String], out_log: &str, err_log: &str, path_env: &str) -> String {
+pub fn unit_text(name: &str, exe: &str, args: &[String], out_log: &str, err_log: &str, path_env: &str, extra_env: &[(String, String)]) -> String {
     let mut exec = systemd_escape(exe);
     for a in args {
         exec.push(' ');
         exec.push_str(&systemd_escape(a));
+    }
+    let mut extra = String::new();
+    for (k, v) in extra_env {
+        extra.push_str(&format!("Environment=\"{}={}\"\n", k, v.replace('"', "\\\"")));
     }
     format!(
         r#"[Unit]
@@ -77,7 +81,7 @@ Restart=on-failure
 RestartSec=10
 Environment="PATH={path}"
 Environment="LANG=en_US.UTF-8"
-StandardOutput=append:{out}
+{extra}StandardOutput=append:{out}
 StandardError=append:{err}
 LimitNOFILE=4096
 
@@ -89,7 +93,24 @@ WantedBy=default.target
         path = path_env,
         out = out_log,
         err = err_log,
+        extra = extra,
     )
+}
+
+/// 安装时当前 shell 的 LYZBOT_HOME（非默认路径才写进 plist/unit）：
+/// launchd/systemd 不继承调用者的 shell 环境，沙盒/自定义数据目录安装的服务会静默落回默认 ~/.lyzbot
+fn install_extra_env() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Ok(h) = std::env::var("LYZBOT_HOME") {
+        let h = h.trim();
+        if !h.is_empty() {
+            let def = config::home().join(".lyzbot");
+            if std::path::PathBuf::from(h) != def {
+                v.push(("LYZBOT_HOME".to_string(), h.to_string()));
+            }
+        }
+    }
+    v
 }
 
 /// ~/Library/LaunchAgents
@@ -124,11 +145,15 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// 生成 LaunchAgent plist（纯函数，可单测）
-pub fn plist_xml(label: &str, exe: &str, args: &[String], out_log: &str, err_log: &str, path_env: &str) -> String {
+pub fn plist_xml(label: &str, exe: &str, args: &[String], out_log: &str, err_log: &str, path_env: &str, extra_env: &[(String, String)]) -> String {
     let mut arg_lines = String::new();
     arg_lines.push_str(&format!("    <string>{}</string>\n", xml_escape(exe)));
     for a in args {
         arg_lines.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    let mut extra_xml = String::new();
+    for (k, v) in extra_env {
+        extra_xml.push_str(&format!("    <key>{}</key>\n    <string>{}</string>\n", xml_escape(k), xml_escape(v)));
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -161,7 +186,7 @@ pub fn plist_xml(label: &str, exe: &str, args: &[String], out_log: &str, err_log
     <string>{path}</string>
     <key>LANG</key>
     <string>en_US.UTF-8</string>
-  </dict>
+{extra}  </dict>
   <key>SoftResourceLimits</key>
   <dict>
     <key>NumberOfFiles</key>
@@ -175,6 +200,7 @@ pub fn plist_xml(label: &str, exe: &str, args: &[String], out_log: &str, err_log
         out_log = xml_escape(out_log),
         err_log = xml_escape(err_log),
         path = xml_escape(path_env),
+        extra = extra_xml,
     )
 }
 
@@ -255,6 +281,7 @@ pub fn install(channel: &str, profile: &str, name: Option<&str>) -> Result<()> {
         &out_log.to_string_lossy(),
         &err_log.to_string_lossy(),
         &launchd_path(),
+        &install_extra_env(),
     );
     let plist = plist_path(&name);
     std::fs::write(&plist, xml).with_context(|| format!("写 {}", plist.display()))?;
@@ -300,6 +327,7 @@ fn install_systemd(name: &str, exe: &std::path::Path, args: &[String], channel: 
         &out_log.to_string_lossy(),
         &err_log.to_string_lossy(),
         &launchd_path(),
+        &install_extra_env(),
     );
     let p = unit_path(name);
     std::fs::write(&p, text).with_context(|| format!("写 {}", p.display()))?;
@@ -705,8 +733,10 @@ mod tests {
             "/Users/x/Library/Logs/lyzbot/wecom.out.log",
             "/Users/x/Library/Logs/lyzbot/wecom.err.log",
             "/opt/homebrew/bin:/usr/bin:/bin",
+            &[("LYZBOT_HOME".to_string(), "/Users/x/lz-mac-test/home".to_string())],
         );
         assert!(xml.contains("<string>com.lyzbot.wecom</string>"));
+        assert!(xml.contains("<key>LYZBOT_HOME</key>\n    <string>/Users/x/lz-mac-test/home</string>"), "{xml}");
         assert!(xml.contains("<string>/Users/x/.local/bin/lyzbot</string>"));
         assert!(xml.contains("<string>--profile</string>"));
         assert!(xml.contains("<string>wecom</string>"));
@@ -715,7 +745,7 @@ mod tests {
         assert!(xml.contains("<string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
         assert!(xml.contains("apple.com/DTDs")); // DOCTYPE
         // XML 转义
-        let x2 = plist_xml("l", "/a&b/<c>", &[], "o", "e", "p");
+        let x2 = plist_xml("l", "/a&b/<c>", &[], "o", "e", "p", &[]);
         assert!(x2.contains("/a&amp;b/&lt;c&gt;"));
     }
 
@@ -736,7 +766,9 @@ mod tests {
             "/home/x/.local/state/lyzbot/logs/qq.out.log",
             "/home/x/.local/state/lyzbot/logs/qq.err.log",
             "/usr/local/bin:/usr/bin:/bin",
+            &[("LYZBOT_HOME".to_string(), "/home/x/lz-home".to_string())],
         );
+        assert!(u.contains("Environment=\"LYZBOT_HOME=/home/x/lz-home\""), "{u}");
         assert!(u.contains("Description=lyzbot qq"));
         assert!(u.contains("ExecStart=/home/x/.local/bin/lyzbot --profile work qq"));
         assert!(u.contains("Restart=on-failure"));
@@ -750,7 +782,7 @@ mod tests {
         assert_eq!(systemd_escape("--profile"), "--profile");
         assert_eq!(systemd_escape("/a b/c"), "\"/a b/c\"");
         assert_eq!(systemd_escape("a\"b"), "\"a\\\"b\"");
-        let u2 = unit_text("n", "/bin/x", &["/a b".to_string()], "o", "e", "p");
+        let u2 = unit_text("n", "/bin/x", &["/a b".to_string()], "o", "e", "p", &[]);
         assert!(u2.contains("ExecStart=/bin/x \"/a b\""));
     }
 

@@ -104,6 +104,11 @@ def load_snapshot():
     注意必须在 spawn 前做（-i 交互 shell 可能有噪声/延迟，最多等 8 秒）。"""
     p = snapshot_path()
     try:
+        if os.path.exists(p):
+            try:  # 老版本落盘的 0644 快照：读到就收紧权限
+                os.chmod(p, 0o600)
+            except Exception:
+                pass
         if os.path.exists(p) and time.time() - os.path.getmtime(p) < 7 * 86400:
             with open(p, "r", encoding="utf-8") as f:
                 d = json.load(f)
@@ -124,9 +129,18 @@ def load_snapshot():
         subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=8, env=envc)
         if os.path.exists(tmp):
+            # 快照含登录环境全部变量（可能有 OPENAI_API_KEY 等）：只让本人可读（0600）
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
             with open(tmp, "r", encoding="utf-8") as f:
                 d = json.load(f)
             os.replace(tmp, p)
+            try:
+                os.chmod(p, 0o600)
+            except Exception:
+                pass
             return d if isinstance(d, dict) else {}
     except Exception:
         pass
