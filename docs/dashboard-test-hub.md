@@ -95,10 +95,10 @@ TOK=$(cat ~/.lyzbot/dashboard_token)
 curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/status | head -c 300; echo
 # ② 节点列表：应有 local + 各客户端节点（link:true, id, name, host, peer）
 curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
-# ③ 取某个客户端节点 id 后（下面用 <ID> 代指）
+# ③ 取某个客户端节点 id 后（下面用 <ID> 代指；要完整 16 位 id，短前缀 404；唯一别名也行）
 curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/status?node=<ID>" | head -c 300; echo
-# ④ SSE 长连接：应持续输出 data: 帧 / : ping，不断开（Ctrl-C 退出）
-curl -N -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/events?node=<ID>" | head -5
+# ④ SSE 长连接（只支持本机节点；远端节点是只读拉取，不做长连接）：应持续输出 data: 帧 / : ping，不断开（Ctrl-C 退出）
+curl -N -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/events" | head -5
 ```
 
 ---
@@ -111,7 +111,7 @@ curl -N -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/events?nod
 | A1 | 顶栏节点下拉出现所有客户端节点（别名 + 同名时附 id 前 6 位） | ✅ |
 | A2 | 切到某客户端节点，概览页显示该节点的 model/通道/会话数/版本 | 数据是客户端的，不是 hub 的 |
 | A3 | 客户端节点 `systemctl --user restart lyzbot-link` 几秒后 | 下拉里短暂消失→回来，其它节点不受影响 |
-| A4 | `?node=` 用节点 id 与用唯一别名 | 都通；同名别名时返回 400 并给候选 |
+| A4 | `?node=` 用节点 id 与用唯一别名 | 都通（**id 要完整 16 位，短前缀 404**）；同名别名时返回 400 并给候选 |
 
 ### B. 各页签（本地 + 远程各看一遍）
 | # | 页签 | 看什么 |

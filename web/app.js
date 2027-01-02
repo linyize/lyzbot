@@ -42,7 +42,9 @@
       out += (out.includes("?") ? "&" : "?") + k + "=" + encodeURIComponent(v);
     };
     if (CUR_PROFILE) add("profile", CUR_PROFILE);
-    if (CUR_NODE) add("node", CUR_NODE);
+    // /api/nodes（节点列表）永远问本机：服务端不代理该端点（?node= 会被 400 拒绝），
+    // 快速切节点时 CUR_NODE 已变、节点列表请求仍带 node 会偶发 400
+    if (CUR_NODE && !out.startsWith("/api/nodes")) add("node", CUR_NODE);
     return out;
   }
 

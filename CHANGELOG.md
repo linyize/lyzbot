@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Fixed — 快速切节点偶发 400 `/api/nodes`（hub 集群测试发现 2）
+
+- `withProfile()`：`/api/nodes` 请求不再附带 `node=`（节点列表永远问本机；服务端不代理该端点，带 `?node=` 会 400）
+- docs：`?node=<id>` 要完整 16 位（短前缀 404）；`/api/events` SSE 只支持本机节点（远端只读拉取）
+
 ### Fixed — dashboard/serve 启动 banner 不再回显 dashboard_token 明文（集群测试 C3）
 
 - 启动行改为 `dashboard: http://{bind}/?t=<dashboard_token>` + 提示 token 在 `<data_dir>/dashboard_token`（0600）；此前 token 明文进 journald / serve 日志（两个客户端节点的测试报告均报 C3）

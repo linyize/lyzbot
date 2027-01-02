@@ -141,7 +141,7 @@ lyzbot serve --link-to <hub公网IP或域名>:8788 \
 ```
 
 - `--link-name`：这个节点的**别名**（`[A-Za-z0-9_-]{1,32}`，不能叫 `local`/`hub`）——**别名可重复**，仅展示用
-- 节点**唯一身份**是自动生成的 id（16 hex，首次启动写 `~/.lyzbot/link_node_id`，0600），不用手工指定；`?node=<id>` 随时可用（见 §4「节点身份」）
+- 节点**唯一身份**是自动生成的 id（16 hex，首次启动写 `~/.lyzbot/link_node_id`，0600），不用手工指定；`?node=<id>` 随时可用（要**完整 16 位**，短前缀 404；见 §4「节点身份」）
 - `--link-token`：不给就用客户端本机 `~/.lyzbot/nodes.toml` 的 `cluster_token`
 - `--link-pin`：**强烈建议给**。不给则 TOFU：首次连上记住并写 `~/.lyzbot/link_pin.txt`（0600），之后自动校验
 - 断线自动重连（1s 起指数退避，封顶 30s）
