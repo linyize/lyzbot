@@ -1573,7 +1573,7 @@
     el.innerHTML = `<table><thead><tr><th>节点</th><th>配置档</th><th>模型</th><th>通道</th><th>消息</th><th>运行</th><th>状态</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
   }
 
-  // ---------------- 配置档管理表（概览页，--all，本机） ----------------
+  // ---------------- 配置档管理表（「配置档」页签，--all，本机） ----------------
   async function refreshProfiles() {
     if (!CUR_NODE) {
       try {
@@ -1590,6 +1590,13 @@
     const el = $("profiles-table");
     const h = $("profiles-h");
     if (!el || !h) return;
+    const note = $("profiles-note");
+    if (note) {
+      note.textContent =
+        !ALL ? "当前 dashboard 未启用 --all：看不到配置档管理（重启 dashboard 时加 --all）"
+        : CUR_NODE ? "远程节点视图为只读，配置档管理请回到「本机」节点查看"
+        : "";
+    }
     if (!ALL || !PROFILE_DATA || CUR_NODE) {
       el.innerHTML = "";
       h.classList.add("hidden");
@@ -1619,7 +1626,6 @@
           acts.push(
             `<button class="mini" data-act="describe" data-name="${esc(p.name)}">说明</button>`
           );
-          acts.push(`<button class="mini" data-act="export" data-name="${esc(p.name)}">导出</button>`);
           acts.push(
             `<button class="mini" data-act="rename" data-name="${esc(p.name)}">${
               p.name === "default" ? "改展示名" : "改名"
@@ -1638,9 +1644,6 @@
         }</td><td>${acts.join(" ") || '<span class="dim">只读</span>'}</td></tr>`;
       })
       .join("");
-    const newBtn = WRITE
-      ? `<div class="prof-actions"><button class="mini" id="prof-new">＋ 新建配置档</button> <button class="mini" id="prof-import">导入档案</button></div>`
-      : "";
     const aliases = (d.aliases || [])
       .map(
         (a) =>
@@ -1652,62 +1655,10 @@
     const aliasBar = `<div class="prof-actions" id="prof-aliases"><span class="dim">命令别名：</span>${
       aliases || '<span class="dim">（无）</span>'
     }${WRITE ? ' <button class="mini" data-act="alias-add" data-name="">＋ 添加别名</button>' : ""}</div>`;
-    el.innerHTML = `${newBtn}<table><thead><tr><th>名称</th><th>模型</th><th>通道</th><th>消息</th><th>技能</th><th>运行</th><th>状态</th><th>数据库</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>${aliasBar}`;
+    el.innerHTML = `<table><thead><tr><th>名称</th><th>模型</th><th>通道</th><th>消息</th><th>技能</th><th>运行</th><th>状态</th><th>数据库</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>${aliasBar}`;
     renderNodesProfiles().catch(() => {});
   }
   $("profiles-table").addEventListener("click", async (ev) => {
-    const bimp = ev.target.closest("#prof-import");
-    if (bimp) {
-      const path = prompt("要导入的 tar.gz 路径（dashboard 所在机器上的文件）");
-      if (!path || !path.trim()) return;
-      const name = prompt("导入成哪个 profile 名（留空=用档案里的名字）", "");
-      if (name === null) return;
-      try {
-        const r = await postDirect("/api/profile/import", { path: path.trim(), name: (name || "").trim() });
-        await refreshProfiles();
-        toast("已导入：" + (r.lines && r.lines[0] ? r.lines[0] : "完成"));
-      } catch (e) {
-        toast(String(e));
-      }
-      return;
-    }
-    const bnew = ev.target.closest("#prof-new");
-    if (bnew) {
-      const name = prompt("新配置档名（字母数字_-，≤64）");
-      if (!name || !name.trim()) return;
-      const mode = prompt("模式：blank=空白 / clone=克隆（人设+技能） / clone_all=全量克隆（除会话历史）", "clone");
-      if (!mode || !["blank", "clone", "clone_all"].includes(mode.trim())) {
-        toast("模式只接受 blank / clone / clone_all");
-        return;
-      }
-      let from = "default";
-      let clone_channels = false;
-      let no_credentials = false;
-      if (mode.trim() !== "blank") {
-        from = prompt("克隆来源 profile（空=default）", "default") || "default";
-        clone_channels =
-          (prompt("保留源配置档的通道凭据段？（y/N；保留会让两个 profile 抢同一个 bot）", "n") || "")
-            .trim()
-            .toLowerCase() === "y";
-      } else {
-        no_credentials =
-          (prompt("清空 API key 等凭据（不继承模型密钥）？（y/N）", "n") || "").trim().toLowerCase() === "y";
-      }
-      try {
-        const r = await postDirect("/api/profile/create", {
-          name: name.trim(),
-          mode: mode.trim(),
-          from: from.trim(),
-          clone_channels,
-          no_credentials,
-        });
-        await refreshProfiles();
-        toast(`已创建「${r.name}」`);
-      } catch (e) {
-        toast(String(e));
-      }
-      return;
-    }
     const b = ev.target.closest("button[data-act]");
     if (!b) return;
     const act = b.dataset.act;
@@ -1726,25 +1677,6 @@
         const text = prompt(`配置档「${name}」的说明（留空=清除）`, cur.description || "");
         if (text === null) return;
         await postDirect("/api/profile/describe", { name, text: text.trim() });
-      } else if (act === "export") {
-        const r = await postDirect("/api/profile/export", { name });
-        if (r.b64) {
-          const bin = atob(r.b64);
-          const arr = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-          const blob = new Blob([arr], { type: "application/gzip" });
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = r.file || `${name}.tar.gz`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-          toast(`已导出「${name}」→ 下载 ${r.file}`);
-        } else {
-          toast(`已导出到服务器：${r.path}（超过 8MB 未内嵌下载）`);
-        }
-        return;
       } else if (act === "alias-add") {
         const alias = prompt("别名（~/.local/bin/<别名>）");
         if (!alias || !alias.trim()) return;
@@ -1811,7 +1743,12 @@
 
   // ---------------- tabs ----------------
   const loaders = {
-    overview: () => Promise.all([loadStatus(), loadSkillsTools(), Promise.resolve(renderProfilesTable())]),
+    overview: () => Promise.all([loadStatus(), loadSkillsTools()]),
+    profiles: async () => {
+      if (ALL && !CUR_NODE && !PROFILE_DATA) await loadLocalProfiles().catch(() => {});
+      renderProfilesTable();
+      await renderNodesProfiles().catch(() => {});
+    },
     sessions: loadSessions,
     usage: loadUsage,
     cron: loadCron,

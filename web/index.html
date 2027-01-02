@@ -43,6 +43,7 @@
 
 <nav id="tabs">
   <button data-tab="overview" class="active">概览</button>
+  <button data-tab="profiles">配置档</button>
   <button data-tab="sessions">会话</button>
   <button data-tab="usage">用量</button>
   <button data-tab="cron">定时任务</button>
@@ -65,13 +66,17 @@
   <section id="tab-overview" class="tab active">
     <h2>运行状态</h2>
     <div id="overview" class="cards"></div>
+    <h2>环境信息</h2>
+    <div id="env" class="cards"></div>
+    <div id="skills-tools" class="table-scroll"></div>
+  </section>
+
+  <section id="tab-profiles" class="tab">
+    <div id="profiles-note" class="dim"></div>
     <h2 id="profiles-h" class="hidden">配置档</h2>
     <div id="profiles-table" class="table-scroll"></div>
     <h2 id="nodes-profiles-h" class="hidden">各节点配置档</h2>
     <div id="nodes-profiles" class="table-scroll"></div>
-    <h2>环境信息</h2>
-    <div id="env" class="cards"></div>
-    <div id="skills-tools" class="table-scroll"></div>
   </section>
 
   <section id="tab-sessions" class="tab">

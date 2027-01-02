@@ -1411,14 +1411,17 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
     if !all {
         names.retain(|n| n == cur);
     }
-    // dashboard 只展示配了通道（qq/wecom/weixin）的 profile（没配通道的档不出现在配置档选择器/管理表/跨节点列表）
+    let rmap = running_roles_map(base);
+    // dashboard 只展示「配了通道」的 profile（没配 qq/wecom/weixin 的档不出现在选择器/管理表/跨节点列表）：
+    // config 里有 [qq]/[wecom]/[weixin] 段，或 weixin 登录态文件在，或该 profile 有通道角色在跑
     names.retain(|n| {
-        read_light(&dir_in(base, n))
-            .map(|l| !l.channels.is_empty())
-            .unwrap_or(false)
+        let dir = dir_in(base, n);
+        let has_sec = read_light(&dir).map(|l| !l.channels.is_empty()).unwrap_or(false);
+        let has_weixin_session = dir.join("weixin_session.json").is_file();
+        let has_role = rmap.get(n).map(|v| !v.is_empty()).unwrap_or(false);
+        has_sec || has_weixin_session || has_role
     });
     let lb = local_bin_dir_for_api();
-    let rmap = running_roles_map(base);
     let mut items: Vec<serde_json::Value> = Vec::new();
     for n in &names {
         let dir = dir_in(base, n);
@@ -2282,8 +2285,20 @@ secret = "sec-wc-1"
             .iter()
             .map(|p| p["name"].as_str().unwrap())
             .collect();
+        // weixin 通道没有 [weixin] 段，登录态文件 weixin_session.json 在 → 也算配了通道
+        std::fs::create_dir_all(base.join("profiles/wxs")).unwrap();
+        std::fs::write(base.join("profiles/wxs/config.toml"), "[model]\nmodel='m'\n").unwrap();
+        std::fs::write(base.join("profiles/wxs/weixin_session.json"), "{}").unwrap();
+        let v = dashboard_profiles(&base, true, "");
+        let names: Vec<&str> = v["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
         assert!(names.contains(&"default"), "{names:?}");
         assert!(names.contains(&"withq"), "{names:?}");
+        assert!(names.contains(&"wxs"), "weixin 登录态文件在 → 展示: {names:?}");
         assert!(!names.contains(&"blank1"), "无通道的 profile 不应出现在 dashboard: {names:?}");
         std::fs::remove_dir_all(&base).ok();
     }
