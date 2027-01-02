@@ -266,7 +266,7 @@ enum CheckpointCmd {
 )]
 struct Cli {
     /// profile 名：数据隔离到 ~/.lyzbot/profiles/<name>（不设=用粘性默认 `lyzbot profile use`，再否则 default 即 ~/.lyzbot）。也可用环境变量 LYZBOT_PROFILE
-    #[arg(long, global = true)]
+    #[arg(long, short = 'p', global = true)]
     profile: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,

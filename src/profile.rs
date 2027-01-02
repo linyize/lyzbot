@@ -374,6 +374,145 @@ fn count_files(p: &Path) -> (u64, u64) {
     (n, bytes)
 }
 
+/// 文本级机密兜底脱敏：把文本里混进的 `api_key = xxx` / `sk-xxxx` / `ghp_xxxx` 等清成 `***`。
+/// 返回 (新文本, 脱敏处数)。保守规则：值长度 >= 16 才算，避免误伤普通文字。
+fn scrub_text_secrets(txt: &str) -> (String, usize) {
+    const KEYS: &[&str] = &["api_key", "api-key", "apikey", "client_secret", "secret", "token", "password", "passwd", "authorization"];
+    const PREFIXES: &[&str] = &["sk-", "sk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA"];
+    let is_tok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+');
+    let mut n = 0usize;
+    let mut out = String::with_capacity(txt.len());
+    for line in txt.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let mut l: Vec<char> = body.chars().collect();
+        let lower: Vec<char> = body.to_ascii_lowercase().chars().collect();
+        // 1) key = value / key: value
+        for k in KEYS {
+            let kw: Vec<char> = k.chars().collect();
+            let mut i = 0;
+            while i + kw.len() <= lower.len() {
+                if lower[i..i + kw.len()] == kw[..] {
+                    // 找随后的 '=' 或 ':'
+                    let mut j = i + kw.len();
+                    let stop = (j + 24).min(l.len());
+                    let mut sep = None;
+                    while j < stop {
+                        if l[j] == '=' || l[j] == ':' {
+                            sep = Some(j);
+                            break;
+                        }
+                        if !(l[j] == ' ' || l[j] == '\t' || l[j] == '"' || l[j] == '\'') {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(mut v) = sep {
+                        v += 1;
+                        while v < l.len() && (l[v] == ' ' || l[v] == '\t' || l[v] == '"' || l[v] == '\'' || l[v] == '>' || l[v] == '<') {
+                            v += 1;
+                        }
+                        // 跳过 Bearer/Basic/Token 这类方案词，值在下一个 token
+                        let scheme_end = (0..l.len().saturating_sub(v))
+                            .take_while(|&d| is_tok(l[v + d]))
+                            .count()
+                            + v;
+                        let w: String = l[v..scheme_end].iter().collect();
+                        let wl = w.to_ascii_lowercase();
+                        if wl == "bearer" || wl == "basic" || wl == "token" {
+                            v = scheme_end;
+                            while v < l.len() && (l[v] == ' ' || l[v] == '\t' || l[v] == '"' || l[v] == '\'') {
+                                v += 1;
+                            }
+                        }
+                        let start = v;
+                        while v < l.len() && is_tok(l[v]) {
+                            v += 1;
+                        }
+                        if v - start >= 16 {
+                            for c in &mut l[start..v] {
+                                *c = '*';
+                            }
+                            n += 1;
+                        }
+                        i = v.max(i + kw.len());
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        // 2) 独立 token 前缀（sk-… / ghp_… 等）
+        for pre in PREFIXES {
+            let pw: Vec<char> = pre.chars().collect();
+            let mut i = 0;
+            while i + pw.len() < l.len() {
+                if l[i..i + pw.len()] == pw[..] {
+                    let start = i;
+                    let mut v = i + pw.len();
+                    while v < l.len() && is_tok(l[v]) {
+                        v += 1;
+                    }
+                    if v - start >= 18 {
+                        for c in &mut l[start..v] {
+                            *c = '*';
+                        }
+                        n += 1;
+                    }
+                    i = v;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out.extend(l);
+        out.push_str(nl);
+    }
+    (out, n)
+}
+
+fn is_text_ext(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).as_deref(),
+        Some("md" | "txt" | "toml" | "json" | "jsonl" | "yaml" | "yml" | "sh" | "py" | "js" | "ts" | "cfg" | "ini" | "conf" | "env")
+    )
+}
+
+/// 递归对目录内文本文件做兜底脱敏（跳过 config.toml——它已按字段 scrub）。返回改动文件数与处数
+fn scrub_tree_text(dir: &Path) -> (usize, usize) {
+    let mut files = 0usize;
+    let mut hits = 0usize;
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
+    for e in rd.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                let (f, h) = scrub_tree_text(&p);
+                files += f;
+                hits += h;
+            }
+            Ok(t) if t.is_file() && p.file_name().map(|x| x != "config.toml").unwrap_or(true) && is_text_ext(&p) => {
+                let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+                let (clean, n) = scrub_text_secrets(&txt);
+                if n > 0 {
+                    let _ = std::fs::write(&p, clean);
+                    files += 1;
+                    hits += n;
+                }
+            }
+            _ => {}
+        }
+    }
+    (files, hits)
+}
+
+fn inside_git_checkout(p: &Path) -> bool {
+    let Ok(resolved) = p.canonicalize() else { return false };
+    resolved.ancestors().any(|a| a.join(".git").exists())
+}
+
 /// `profile export <name> [-o out.tar.gz]`：把 profile 的可携带数据打成 tar.gz。
 /// 凭据清空（config.toml 机密键 → 空串）；会话/记忆/cron/登录态/浏览器缓存一律不进包。
 pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>> {
@@ -382,13 +521,44 @@ pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>>
     if !is_profile_dir(&dir) {
         bail!("profile「{n}」不存在或没有 config.toml（{}）", dir.display());
     }
-    let out_path: PathBuf = match out {
-        Some(o) if !o.trim().is_empty() => PathBuf::from(o),
-        _ => base.join("profile-exports").join(format!("{n}-{}.tar.gz", utc_stamp())),
+    let explicit_out = matches!(out, Some(o) if !o.trim().is_empty());
+    let out_path: PathBuf = if explicit_out {
+        PathBuf::from(out.unwrap().trim())
+    } else {
+        // 默认导出目录：<base>/profile-exports；落进 git 仓库则退到 ~/.lyzbot-profile-exports（学 Hermes），
+        // 两处都在仓库里就拒绝（避免把带密钥的档案提交进仓库）
+        let d1 = base.join("profile-exports");
+        let d2 = crate::config::home().join(".lyzbot-profile-exports");
+        let d = if !inside_git_checkout(&d1) || !d1.exists() && !inside_git_checkout(&d1) {
+            d1
+        } else if !inside_git_checkout(&d2) {
+            d2
+        } else {
+            bail!("默认导出目录落在 git 仓库中；请用 -o 指定仓库外路径");
+        };
+        d.join(format!("{n}-{}.tar.gz", utc_stamp()))
     };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            // 输出目录安全：不写进 symlink 目录、属主必须是当前用户（学 Hermes）
+            let exists_dir = parent.exists();
+            if exists_dir {
+                if parent.is_symlink() {
+                    bail!("导出目录 {} 是符号链接，拒绝往里面写档案；请用 -o 指定明确路径", parent.display());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(md) = std::fs::metadata(parent) {
+                        let me = unsafe { libc::getuid() };
+                        if md.uid() != me {
+                            bail!("导出目录 {} 属于其他用户，拒绝写入；请用 -o 指定明确路径", parent.display());
+                        }
+                    }
+                }
+            } else {
+                std::fs::create_dir_all(parent)?;
+            }
         }
     }
     // staging：把白名单条目拷进 <export 目录>/.staging-*/<n>/（config.toml 现场 scrub）
@@ -401,7 +571,7 @@ pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>>
     }
     let staged = staging_root.join(&n);
     std::fs::create_dir_all(&staged)?;
-    let result = (|| -> Result<(Vec<String>, Vec<String>)> {
+    let result = (|| -> Result<(Vec<String>, Vec<String>, usize, usize)> {
         let mut items: Vec<String> = Vec::new();
         let mut scrubbed: Vec<String> = Vec::new();
         for it in EXPORT_ITEMS {
@@ -425,16 +595,18 @@ pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>>
         if !staged.join("config.toml").is_file() {
             bail!("{} 没有 config.toml，不是有效 profile", dir.display());
         }
+        // 文本级兜底脱敏（soul.md/skills/plugins 等里混进的密钥也清掉）
+        let (text_files, text_hits) = scrub_tree_text(&staged);
         let f = std::fs::File::create(&out_path)?;
         let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
         let mut b = tar::Builder::new(enc);
         b.append_dir_all(&n, &staged)?;
         let enc = b.into_inner()?;
         enc.finish()?;
-        Ok((items, scrubbed))
+        Ok((items, scrubbed, text_files, text_hits))
     })();
     std::fs::remove_dir_all(&staging_root).ok();
-    let (items, scrubbed) = result?;
+    let (items, scrubbed, text_files, text_hits) = result?;
 
     let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let mut lines = vec![
@@ -448,6 +620,11 @@ pub fn export(base: &Path, name: &str, out: Option<&str>) -> Result<Vec<String>>
         lines.push(format!(
             "   config.toml：已清空机密键 {}（导入后需重新填写）",
             scrubbed.join("、")
+        ));
+    }
+    if text_hits > 0 {
+        lines.push(format!(
+            "   文本兜底脱敏：{text_files} 个文件共 {text_hits} 处（soul.md/skills 等里的 key/token 已清成 ***）"
         ));
     }
     lines.push(format!("   导入：lyzbot profile import {} --name <新名>", out_path.display()));
@@ -1174,17 +1351,15 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
     if new_dir.exists() {
         bail!("目标已存在：{}", new_dir.display());
     }
-    let units = referencing_units(&old);
-    if !units.is_empty() {
-        bail!(
-            "profile「{old}」被常驻服务引用：{} —— 先 `lyzbot service uninstall --name <服务名>`（或改成引用新名）再改名",
-            units.join("、")
-        );
-    }
     std::fs::rename(&old_dir, &new_dir).with_context(|| {
         format!("改名失败（有进程占用？先在用它的服务停下）：{} → {}", old_dir.display(), new_dir.display())
     })?;
     let mut lines = vec![format!("✅ 目录已改名：{} → {}", old_dir.display(), new_dir.display())];
+    // 常驻服务联动：引用旧名的 unit/plist 就地改指向新名并 try-restart（学 Hermes rename 的 service 迁移）
+    let svc_lines = retarget_service_units(&old, &new)?;
+    for l in &svc_lines {
+        lines.push(l.clone());
+    }
     #[cfg(unix)]
     if let Some(lb) = local_bin {
         let oldw = lb.join(&old);
@@ -1232,24 +1407,25 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
     if !is_profile_dir(&dir) {
         bail!("profile「{n}」不存在（{}）", dir.display());
     }
-    // 常驻服务引用检查（systemd user 目录）
     let units = referencing_units(&n);
-    if !units.is_empty() {
-        bail!(
-            "profile「{n}」被常驻服务引用：{} —— 先 `lyzbot service uninstall --name <服务名>` 再删",
-            units.join("、")
-        );
-    }
     let size_mb = dir_size(&dir) as f64 / 1048576.0;
     if !yes {
+        let svc_note = if units.is_empty() {
+            String::new()
+        } else {
+            format!("；将停用并删除常驻服务：{}", units.join("、"))
+        };
         bail!(
-            "将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}。确认请加 --yes",
+            "将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}{svc_note}。确认请加 --yes",
             dir.display(),
             size_mb
         );
     }
+    // 常驻服务联动：先停并删掉引用它的 unit/plist（学 Hermes delete_profile 的 service cleanup）
+    let svc_lines = remove_service_units(&n);
     std::fs::remove_dir_all(&dir).with_context(|| format!("删除 {} 失败", dir.display()))?;
     let mut lines = vec![format!("✅ 已删除 {}（{:.1} MB）", dir.display(), size_mb)];
+    lines.extend(svc_lines);
     #[cfg(unix)]
     if let Some(lb) = local_bin {
         let w = lb.join(&n);
@@ -1275,20 +1451,31 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
     Ok(lines)
 }
 
+/// 服务定义目录（systemd user unit / launchd plist）；LYZBOT_PROFILE_SERVICE_DIRS（冒号分隔）可覆盖（测试用）
+fn service_unit_dirs() -> Vec<PathBuf> {
+    if let Some(v) = std::env::var_os("LYZBOT_PROFILE_SERVICE_DIRS") {
+        return std::env::split_paths(&v).collect();
+    }
+    let home = crate::config::home();
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            home.join(".config/systemd/user"),
+            home.join("Library/LaunchAgents"),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![home.join(".config/systemd/user")]
+    }
+}
+
 /// 扫描 systemd user unit / launchd plist 里引用了该 profile 的文件名
 fn referencing_units(name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let home = crate::config::home();
     let pat_env = format!("LYZBOT_PROFILE={name}");
     let pat_arg = format!("--profile {name}");
-    #[cfg(target_os = "macos")]
-    let dirs = vec![
-        home.join(".config/systemd/user"),
-        home.join("Library/LaunchAgents"),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let dirs = vec![home.join(".config/systemd/user")];
-    for d in dirs {
+    for d in service_unit_dirs() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
@@ -1305,6 +1492,130 @@ fn referencing_units(name: &str) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// 在 unit/plist 文本里把 `--profile <old>` 改成 `--profile <new>`（两种格式）。返回 (新文本, 改动次数)
+fn retarget_unit_text(text: &str, old: &str, new: &str) -> (String, usize) {
+    // systemd unit / 单行：`--profile old `
+    let pat = format!("--profile {old}");
+    let mut out = text.to_string();
+    let mut n = 0;
+    // 确保后面不是名字的延续字符（old 是完整 token）
+    let mut search_from = 0;
+    while let Some(i) = out[search_from..].find(&pat) {
+        let start = search_from + i;
+        let end = start + pat.len();
+        let boundary_ok = out[end..]
+            .chars()
+            .next()
+            .map(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(true);
+        if boundary_ok {
+            out.replace_range(start..end, &format!("--profile {new}"));
+            n += 1;
+            search_from = start + format!("--profile {new}").len();
+        } else {
+            search_from = end;
+        }
+    }
+    // launchd plist：<string>--profile</string> 之后的第一个 <string>old</string>
+    let tag_old = format!("<string>{old}</string>");
+    let mut from = 0;
+    while let Some(i) = out[from..].find("<string>--profile</string>") {
+        let after = from + i + "<string>--profile</string>".len();
+        // 找下一个 <string>...</string>
+        if let Some(j) = out[after..].find("<string>") {
+            let vstart = after + j;
+            if let Some(k) = out[vstart..].find("</string>") {
+                let vend = vstart + k + "</string>".len();
+                if out[vstart..vend] == tag_old {
+                    out.replace_range(vstart..vend, &format!("<string>{new}</string>"));
+                    n += 1;
+                }
+            }
+            from = vstart;
+        } else {
+            break;
+        }
+    }
+    (out, n)
+}
+
+fn run_quiet(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new(cmd).args(args).output().ok()
+}
+
+/// rename 时把引用旧名 profile 的常驻服务改指向新名：改 unit/plist 文本并 reload/restart
+fn retarget_service_units(old: &str, new: &str) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let dirs = service_unit_dirs();
+    for dir in &dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let fname = e.file_name().to_string_lossy().to_string();
+            let is_unit = fname.ends_with(".service");
+            let is_plist = fname.ends_with(".plist");
+            if !is_unit && !is_plist {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(&path) else { continue };
+            let (pat_env, pat_arg) = (format!("LYZBOT_PROFILE={old}"), format!("--profile {old}"));
+            if !txt.contains(&pat_env) && !txt.contains(&pat_arg) {
+                continue;
+            }
+            let (mut new_txt, n) = retarget_unit_text(&txt, old, new);
+            if new_txt.contains(&pat_env) {
+                new_txt = new_txt.replace(&pat_env, &format!("LYZBOT_PROFILE={new}"));
+            }
+            if n == 0 && new_txt == txt {
+                continue;
+            }
+            std::fs::write(&path, &new_txt).with_context(|| format!("改写 {}", path.display()))?;
+            if is_unit {
+                let unit = fname.clone();
+                let _ = run_quiet("systemctl", &["--user", "daemon-reload"]);
+                let _ = run_quiet("systemctl", &["--user", "try-restart", &unit]);
+                lines.push(format!("   常驻服务已改指向新名：{fname}（try-restart）"));
+            } else {
+                let svc = fname.trim_end_matches(".plist").to_string();
+                let _ = run_quiet("launchctl", &["bootout", &format!("gui/{}", plist_uid_str()), &path.to_string_lossy()]);
+                let _ = run_quiet("systemctl", &["--user", "daemon-reload"]);
+                lines.push(format!("   常驻服务已改指向新名：{svc}.plist（需 launchctl bootstrap 生效）"));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+fn plist_uid_str() -> String {
+    run_quiet("id", &["-u"])
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// delete 时停掉并移除引用该 profile 的常驻服务（disable --now + 删 unit/plist + daemon-reload）
+fn remove_service_units(name: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for fname in referencing_units(name) {
+        let d = service_unit_dirs();
+        let path = d.iter().map(|x| x.join(&fname)).find(|p| p.is_file());
+        let Some(path) = path else { continue };
+        if fname.ends_with(".service") {
+            let _ = run_quiet("systemctl", &["--user", "disable", "--now", &fname]);
+            if std::fs::remove_file(&path).is_ok() {
+                let _ = run_quiet("systemctl", &["--user", "daemon-reload"]);
+                lines.push(format!("   已停用并删除服务 unit：{}", path.display()));
+            }
+        } else if fname.ends_with(".plist") {
+            let _ = run_quiet("launchctl", &["bootout", &format!("gui/{}/{}", plist_uid_str(), fname.trim_end_matches(".plist"))]);
+            if std::fs::remove_file(&path).is_ok() {
+                lines.push(format!("   已卸载并删除 LaunchAgent：{}", path.display()));
+            }
+        }
+    }
+    lines
 }
 
 fn dir_size(p: &Path) -> u64 {
@@ -1752,6 +2063,75 @@ secret = "sec-wc-1"
         assert!(import_profile(&base, &bad.to_string_lossy(), Some("z2"), None).is_err());
         assert!(!base.join("profiles/z1").exists());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn service_unit_text_retarget_both_formats() {
+        // systemd unit
+        let unit = "ExecStart=/home/x/.local/bin/lyzbot --profile old1 qq\nEnvironment=LYZBOT_PROFILE=old1\n";
+        let (out, n) = retarget_unit_text(unit, "old1", "new1");
+        assert_eq!(n, 1);
+        assert!(out.contains("--profile new1 qq"), "{out}");
+        // 前缀相同不算（old1 vs old10）
+        let (_, n) = retarget_unit_text("x --profile old10 qq", "old1", "new1");
+        assert_eq!(n, 0, "old10 不应被改名");
+        // launchd plist
+        let plist = "<array>\n  <string>/bin/lyzbot</string>\n  <string>--profile</string>\n  <string>old1</string>\n  <string>qq</string>\n</array>";
+        let (out, n) = retarget_unit_text(plist, "old1", "new1");
+        assert_eq!(n, 1);
+        assert!(out.contains("<string>--profile</string>\n  <string>new1</string>"), "{out}");
+        assert!(!out.contains("<string>old1</string>"));
+    }
+
+    #[test]
+    fn scrub_text_secrets_redacts_keys_keeps_prose() {
+        let txt = "正常文字 hello world 很长但没关系\napi_key = sk-abcdefghijklmnop1234\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\nTOKEN=short\n密码提示：不要泄露\nghp_1234567890abcdefghij1234567890\n";
+        let (out, n) = scrub_text_secrets(txt);
+        assert!(n >= 3, "n={n} out={out}");
+        assert!(!out.contains("sk-abcdefghijklmnop1234"), "{out}");
+        assert!(!out.contains("ghp_1234567890abcdefghij1234567890"), "{out}");
+        assert!(!out.contains("abcdefghijklmnopqrstuvwxyz"), "{out}");
+        assert!(out.contains("正常文字 hello world"), "散文不动: {out}");
+        assert!(out.contains("TOKEN=short"), "短值不误伤: {out}");
+    }
+
+    #[test]
+    fn export_scrubs_text_files_and_git_checkout_detection() {
+        let base = tmpdir("exptext");
+        seed_default(&base);
+        std::fs::create_dir_all(base.join("skills/demo")).unwrap();
+        std::fs::write(
+            base.join("skills/demo/x.md"),
+            "# demo\napi_key = sk-live-aaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        let lines = export(&base, "default", None).unwrap();
+        assert!(lines.iter().any(|l| l.contains("文本兜底脱敏")), "{lines:?}");
+        // 包里该文件已被脱敏
+        let apath = std::fs::read_dir(base.join("profile-exports")).unwrap().flatten().next().unwrap().path();
+        let f = std::fs::File::open(&apath).unwrap();
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        let mut found = false;
+        for e in ar.entries().unwrap().flatten() {
+            if e.path().unwrap().to_string_lossy().ends_with("skills/demo/x.md") {
+                let mut body = String::new();
+                use std::io::Read;
+                let mut e2 = e;
+                e2.read_to_string(&mut body).unwrap();
+                assert!(!body.contains("sk-live-aaaaaaaaaaaaaaaaaaaa"), "{body}");
+                assert!(body.contains("# demo"), "{body}");
+                found = true;
+            }
+        }
+        assert!(found);
+        // inside_git_checkout
+        let g = tmpdir("gitrepo");
+        std::fs::create_dir_all(g.join(".git")).unwrap();
+        std::fs::create_dir_all(g.join("sub/dir")).unwrap();
+        assert!(inside_git_checkout(&g.join("sub/dir")));
+        assert!(!inside_git_checkout(&base));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&g).ok();
     }
 
     #[test]

@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added — `profile` 对照 Hermes 补齐（第 3 批）
+
+- **rename/delete 运行时联动（学 Hermes）**：`rename` 不再拒绝，而是把引用旧名的 systemd unit / launchd plist 就地改写（`--profile 旧` → `--profile 新`，逐 token 边界匹配、不误伤 `old1`/`old10`；`LYZBOT_PROFILE=旧` 同步）并 `daemon-reload` + `try-restart`；`delete --yes` 先 `disable --now` + 删 unit/plist（plist 走 `launchctl bootout`）再删数据目录；不加 `--yes` 时提示将一并停删哪些服务。`LYZBOT_PROFILE_SERVICE_DIRS`（冒号分隔）可覆盖扫描目录（测试用）
+- **export 兜底脱敏 + 目的地安全**：对除 config.toml 外的文本文件（md/txt/toml/json/yaml/sh/py/js…）做文本级脱敏——`api_key/secret/token/password/authorization[:=] 值`（值 ≥16 字符、跳过 Bearer/Basic 方案词后取下一个 token）与 `sk-/ghp_/github_pat_/xoxb-/AKIA…` 独立 token，命中的值清成 `***`，报告处数；默认导出目录若在 git 仓库内退到 `~/.lyzbot-profile-exports`，两处都在仓库内则拒绝并提示 `-o`；拒绝写入 symlink 目录或属主非当前用户的目录
+- **`-p` 短旗标**：`lyzbot -p <profile> ...` 等同 `--profile <profile>`
+
+
 ### Added — `profile` 对照 Hermes 补齐（第 2 批）
 
 - **名称规范化**：`create/use/show/rename/delete/show/describe` 先规范化（trim、小写、非法字符折成 `-`、去首尾 `-/_`、截 64）——`My Work` → `my-work`，`Default` → `default`；`../etc` 折成 `etc` 无穿越
