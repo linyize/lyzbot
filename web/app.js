@@ -168,7 +168,15 @@
       ["工具", d.tools],
       ["技能", d.skills],
       ["数据库", (d.db_size_mb != null ? d.db_size_mb.toFixed(2) : "?") + " MB"],
-      ["配置档", d.profile === "default" || !d.profile ? "默认" : d.profile],
+      [
+        "配置档",
+        (d.display_name
+          ? `${d.display_name} (${d.profile || "default"})`
+          : d.profile === "default" || !d.profile
+          ? "默认"
+          : d.profile),
+      ],
+      ...(d.description ? [["配置档说明", d.description]] : []),
       ["模型接口", (d.api_base || "").replace(/^https?:\/\//, "")],
     ];
     let html = cards
@@ -1355,18 +1363,41 @@
     }
     const sel = $("profile-sel");
     const list = d.profiles || [];
+    // 提示横幅：未完成删除（墓碑）/ 多 profile 共用同一 bot 凭据（即使只有一个 profile 也要显示）
+    const notes = [];
+    (d.unfinished || []).forEach((t) =>
+      notes.push(`「${t}」上次删除未完成 —— 终端跑 lyzbot profile delete ${t} --yes 清理，或 profile create ${t} 覆盖重建`)
+    );
+    (d.warnings || []).forEach((w) => notes.push(w.replace(/^⚠️\s*/, "")));
+    if (notes.length) {
+      $("profile-banner-text").textContent = "⚠️ " + notes.join("；");
+      $("profile-banner").classList.remove("hidden");
+    }
     if (list.length <= 1) return; // 只有一个配置档不显示选择器
+    // 记住上次选的配置档（刷新后自动回到它）
+    let stored = "";
+    try {
+      stored = localStorage.getItem("lyzbot_profile") || "";
+    } catch (e) {}
+    const storedOk = !!stored && stored !== cur && list.some((p) => p.name === stored);
+    const curEff = storedOk ? stored : cur;
     sel.innerHTML = list
-      .map(
-        (p) =>
-          `<option value="${esc(p.name)}"${p.name === cur ? " selected" : ""}>${esc(p.name)}（${
-            p.messages ?? "?"
-          } 条${p.paused ? " · 已暂停" : ""}）</option>`
-      )
+      .map((p) => {
+        const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
+        const bits = [`${p.messages ?? "?"} 条`];
+        if (p.running) bits.push("▶ 运行中");
+        if (p.paused) bits.push("已暂停");
+        return `<option value="${esc(p.name)}"${p.name === curEff ? " selected" : ""}>${esc(nm)}（${bits.join(
+          " · "
+        )}）</option>`;
+      })
       .join("");
     $("profile-wrap").classList.remove("hidden");
     sel.addEventListener("change", () => {
       CUR_PROFILE = sel.value === "default" ? "" : sel.value;
+      try {
+        localStorage.setItem("lyzbot_profile", sel.value);
+      } catch (e) {}
       loadedTabs = {}; // 切配置档后所有标签重新拉
       curSession = null;
       $("sess-view").classList.add("hidden");
@@ -1375,6 +1406,13 @@
       loadStatus().catch(() => {});
       restartSSE();
     });
+    if (storedOk) {
+      CUR_PROFILE = stored === "default" ? "" : stored;
+      loadedTabs = {};
+      showTab(curTab);
+      loadStatus().catch(() => {});
+      restartSSE();
+    }
   }
 
   // ---------------- tabs ----------------

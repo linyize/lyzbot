@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Changed — dashboard 多 profile 完善
+
+- **`/api/profiles` 信息面与 CLI `profile list` 同源**（摘要逻辑统一到 `profile::dashboard_profiles`）：新增 `display_name`、`description`（profile.toml）、`channels`、`skills` 数、`running`（引用该 profile 的 systemd unit 是否 active）、`alias`（本工具 wrapper 是否存在）；顶层新增 `unfinished`（带墓碑的未完成删除）与 `warnings`（多 profile 共用同一 bot 凭据，不泄露密钥值）；`--all` 关闭时这两项为空（保密边界不变）
+- **`/api/status`** 增 `display_name` / `description`
+- **前端配置档选择器**（`--all`）：选项显示 `展示名 (id)` + 消息数 + ▶ 运行中/已暂停；选择写入 localStorage，刷新后自动回到上次的配置档（仍是有效 profile 时）；新增 `#profile-banner` 横幅：未完成删除墓碑（提示 CLI 清理命令）+ 凭据冲突警告；概览「配置档」卡显示展示名、新增「配置档说明」卡
+- 测试：新增 `profiles_enriched_fields_and_notices`（富字段/墓碑/冲突不泄密钥/非 --all 保密边界）；浏览器实测切换+刷新记忆+横幅
+
+
 ### Added — `profile` 对照 Hermes 补齐（第 5 批）：profile 推断/别名环境、交互式删除确认、Windows .bat wrapper
 
 - **从 `LYZBOT_HOME` 反推 profile**（学 Hermes 的 HERMES_HOME 推断）：`LYZBOT_HOME=<root>/profiles/<名>` 且有 config.toml → 身份即该 profile，根自动退到 `<root>`（`data_dir()` 不变）；解析链：`-p/--profile` > `LYZBOT_PROFILE`/`LYZBOT_PROFILE_NAME` > 反推 > 粘性默认 > default

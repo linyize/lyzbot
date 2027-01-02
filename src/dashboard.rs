@@ -1693,6 +1693,14 @@ fn api_status(ctx: &Ctx, q: &[(String, String)]) -> Resp {
     out["paused"] = json!(dir.join("PAUSED").exists());
     out["write"] = json!(ctx.write);
     out["all"] = json!(ctx.all);
+    // profile.toml 元数据（展示名/描述，CLI `profile describe` / rename default 设置）
+    let meta = crate::profile::read_meta(&dir);
+    if !meta.display_name.is_empty() {
+        out["display_name"] = json!(meta.display_name);
+    }
+    if !meta.description.is_empty() {
+        out["description"] = json!(meta.description);
+    }
     match read_cfg_light(&dir) {
         Ok(v) => {
             out["model"] = v["model"].clone();
@@ -1725,41 +1733,8 @@ fn api_status(ctx: &Ctx, q: &[(String, String)]) -> Resp {
 }
 
 fn api_profiles(ctx: &Ctx) -> Resp {
-    let mut names: Vec<String> = vec!["default".to_string()];
-    if let Ok(rd) = std::fs::read_dir(ctx.base.join("profiles")) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if valid_prof(&n) && n != "default" {
-                names.push(n);
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
-    if !ctx.all {
-        // 未开 --all：不列出/统计其它 profile
-        names.retain(|n| n == cur_prof(ctx));
-    }
-    let mut out: Vec<Value> = Vec::new();
-    for n in names {
-        let dir = prof_dir(ctx, &n).unwrap_or_else(|| ctx.base.clone());
-        let db = dir.join("lyzbot.db");
-        let mut item = json!({"name": n, "paused": dir.join("PAUSED").exists()});
-        if let Ok(v) = read_cfg_light(&dir) {
-            item["model"] = v["model"].clone();
-        }
-        if let Ok(c) = ro_conn(&db) {
-            let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
-            item["messages"] = json!(one("SELECT COUNT(*) FROM messages"));
-            item["sessions"] = json!(one("SELECT COUNT(DISTINCT session) FROM messages"));
-            item["db_size_mb"] = json!((std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0) as f64) / 1048576.0);
-        }
-        out.push(item);
-    }
-    Resp::json(&json!({
-        "profiles": out,
-        "current": if ctx.current.is_empty() { "default".to_string() } else { ctx.current.clone() }
-    }))
+    // 摘要逻辑（元数据/技能数/运行状态/墓碑/凭据冲突）统一在 profile.rs，与 CLI `profile list` 同源
+    Resp::json(&crate::profile::dashboard_profiles(&ctx.base, ctx.all, cur_prof(ctx)))
 }
 
 /// 节点清单：local + 配置的直连节点；`?tree=1` 时 BFS 展开各节点的 peers（多跳，最多 MAX_HOPS 跳），
@@ -3553,6 +3528,73 @@ mod tests {
         let code: u16 = txt.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         let body = txt.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
         (code, body)
+    }
+
+    #[tokio::test]
+    async fn profiles_enriched_fields_and_notices() {
+        let base = mk_base("profenrich");
+        let w = base.join("profiles").join("workx");
+        std::fs::create_dir_all(w.join("skills")).unwrap();
+        std::fs::write(w.join("skills/demo.md"), "# demo").unwrap();
+        // 与 default 共用 qq.app_id → 凭据冲突警告；带 profile.toml 元数据
+        std::fs::write(
+            w.join("config.toml"),
+            "[model]\nmodel='m2'\napi_base='https://y/v1'\n\n[qq]\napp_id='a'\nclient_secret='topsecret-qq-999'\n",
+        )
+        .unwrap();
+        let st = crate::store::Store::open(&w.join("lyzbot.db")).unwrap();
+        st.add_message("qq:c2c:wx", "user", "hi work").unwrap();
+        std::fs::write(
+            w.join("profile.toml"),
+            "display_name = '工作机'\ndescription = '负责企微'
+",
+        )
+        .unwrap();
+        // 墓碑躯壳（上次删除未完成）
+        let dead = base.join("profiles/deadx");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join(".deleted"), "deleted_at=x\n").unwrap();
+
+        // --all：列出全部 + 未完成删除 + 冲突警告（不泄露密钥值）
+        let addr = start_server(mk_ctx(base.clone(), "tok-pe-123456", false, true)).await;
+        let tok = "t=tok-pe-123456";
+        let (c, b) = http_req(addr, "GET", &format!("/api/profiles?{tok}"), "", "").await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<&str> = v["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"workx") && names.contains(&"default"), "{names:?}");
+        assert!(!names.contains(&"deadx"), "墓碑不列为 profile: {names:?}");
+        assert_eq!(v["unfinished"], json!(["deadx"]));
+        let warns = v["warnings"].as_array().unwrap();
+        assert!(!warns.is_empty(), "应报凭据冲突: {b}");
+        assert!(!b.contains("topsecret-qq-999"), "警告不得泄露密钥");
+        let wp = v["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "workx").unwrap();
+        assert_eq!(wp["display_name"], "工作机");
+        assert_eq!(wp["description"], "负责企微");
+        assert_eq!(wp["skills"], 1);
+        assert_eq!(wp["running"], false);
+        assert_eq!(wp["channels"], json!(["qq"]));
+        assert_eq!(wp["messages"], 1);
+        assert_eq!(wp["model"], "m2");
+
+        // /api/status 带元数据
+        let (c, b) = http_req(addr, "GET", &format!("/api/status?{tok}&profile=workx"), "", "").await;
+        assert_eq!(c, 200, "{b}");
+        let sv: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(sv["display_name"], "工作机");
+        assert_eq!(sv["description"], "负责企微");
+        let _ = sv;
+
+        // 未开 --all：只列当前 profile，不给跨 profile 的提示（保密边界）
+        let addr2 = start_server(mk_ctx(base.clone(), "tok-pe-654321", false, false)).await;
+        let (c, b) = http_req(addr2, "GET", "/api/profiles?t=tok-pe-654321", "", "").await;
+        assert_eq!(c, 200, "{b}");
+        let v2: Value = serde_json::from_str(&b).unwrap();
+        let names2: Vec<&str> = v2["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names2, vec!["default"]);
+        assert_eq!(v2["unfinished"], json!([]));
+        assert_eq!(v2["warnings"], json!([]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn mk_base(tag: &str) -> PathBuf {

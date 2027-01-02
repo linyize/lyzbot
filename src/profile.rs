@@ -148,16 +148,16 @@ impl Drop for ProfileLock {
 const META_FILE: &str = "profile.toml";
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
-struct Meta {
+pub(crate) struct Meta {
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    description: String,
+    pub(crate) description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    display_name: String,
+    pub(crate) display_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    previous_names: Vec<String>,
+    pub(crate) previous_names: Vec<String>,
 }
 
-fn read_meta(dir: &Path) -> Meta {
+pub(crate) fn read_meta(dir: &Path) -> Meta {
     std::fs::read_to_string(dir.join(META_FILE))
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -1275,6 +1275,73 @@ pub fn create(base: &Path, name: &str, o: &CreateOpts, local_bin: Option<&Path>)
         dest.join("config.toml").display()
     ));
     Ok(lines)
+}
+
+/// 给 dashboard 的多 profile 清单（对齐 CLI `profile list` 的信息面）：
+/// `{profiles:[{name, display_name, description, model, channels, messages, sessions, paused,
+///             db_size_mb, skills, running, alias}], current, unfinished:[..], warnings:[..]}`
+/// all=false 时只列当前 profile，且不给跨 profile 的 unfinished / warnings（保密边界）
+pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::Value {
+    use serde_json::json;
+    let cur = if current.is_empty() { "default" } else { current };
+    let mut names = list_names(base);
+    if !all {
+        names.retain(|n| n == cur);
+    }
+    let lb = local_bin_dir();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    for n in &names {
+        let dir = dir_in(base, n);
+        let meta = read_meta(&dir);
+        let mut it = json!({
+            "name": n,
+            "display_name": meta.display_name,
+            "description": meta.description,
+            "paused": dir.join("PAUSED").exists(),
+            "skills": skill_count(&dir),
+            "running": service_running(n),
+            "alias": n != "default" && is_our_wrapper(&lb.join(wrapper_file_name(n)), n),
+        });
+        if let Some(l) = read_light(&dir) {
+            if let Some(m) = l.model {
+                it["model"] = json!(m);
+            }
+            it["channels"] = json!(l.channels);
+        }
+        let db = dir.join("lyzbot.db");
+        if db.is_file() {
+            if let Ok(c) = rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+                it["messages"] = json!(one("SELECT COUNT(*) FROM messages"));
+                it["sessions"] = json!(one("SELECT COUNT(DISTINCT session) FROM messages"));
+                it["db_size_mb"] =
+                    json!((std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0) as f64) / 1048576.0);
+            }
+        }
+        items.push(it);
+    }
+    let mut unfinished: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    if all {
+        if let Ok(rd) = std::fs::read_dir(base.join("profiles")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() && is_tombstoned(&e.path()) {
+                    unfinished.push(e.file_name().to_string_lossy().to_string());
+                }
+            }
+        }
+        unfinished.sort();
+        warnings = token_conflicts(base);
+    }
+    json!({
+        "profiles": items,
+        "current": cur,
+        "unfinished": unfinished,
+        "warnings": warnings,
+    })
 }
 
 /// `profile list` 输出行
