@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added — `profile` 对照 Hermes 补齐（第 4 批）：删除墓碑 + 并发锁
+
+- **删除墓碑**（学 Hermes tombstone）：`delete` 在 rmtree 前写 `.deleted`；有墓碑的目录不算活 profile——`list` 不列出、只打「⚠️ 上次删除未完成…重跑 delete --yes 或 create 覆盖重建」恢复提示，`show` 同样提示；`delete --yes` 对墓碑躯壳可继续清理（失败时提示墓碑已写、可重跑）；`create`/`import` 遇到墓碑躯壳直接安全替换；无 config.toml 且无墓碑的杂目录 `create` 拒绝覆盖（fail closed，不动用户文件）
+- **per-profile 并发锁**（学 Hermes `_create_lock`）：`<base>/profiles/.lock-<名>`，`create`/`import`/`delete`/`rename` 全程持有（Drop 释放）；活在别的 lyzbot 进程手里的锁 → 报「正被另一个 lyzbot 进程操作（锁…pid…）稍后重试」；持锁进程已死（pid 不存活）→ 自动清掉陈旧锁重试；读不出 pid 的锁按活着算不乱抢
+
+
 ### Added — `profile` 对照 Hermes 补齐（第 3 批）
 
 - **rename/delete 运行时联动（学 Hermes）**：`rename` 不再拒绝，而是把引用旧名的 systemd unit / launchd plist 就地改写（`--profile 旧` → `--profile 新`，逐 token 边界匹配、不误伤 `old1`/`old10`；`LYZBOT_PROFILE=旧` 同步）并 `daemon-reload` + `try-restart`；`delete --yes` 先 `disable --now` + 删 unit/plist（plist 走 `launchctl bootout`）再删数据目录；不加 `--yes` 时提示将一并停删哪些服务。`LYZBOT_PROFILE_SERVICE_DIRS`（冒号分隔）可覆盖扫描目录（测试用）

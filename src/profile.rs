@@ -72,9 +72,76 @@ pub fn dir_in(base: &Path, name: &str) -> PathBuf {
     crate::config::data_dir_in(base, name)
 }
 
-/// 该目录是否算一个 profile（身份文件：config.toml）
+/// 删除墓碑（学 Hermes tombstone）：delete 在 rmtree 前写 .deleted；
+/// 有墓碑的目录一律视为「不是活 profile」（不列出/不可用），可被 create 安全替换或 delete 重试清理
+const TOMBSTONE_FILE: &str = ".deleted";
+
+fn is_tombstoned(dir: &Path) -> bool {
+    dir.join(TOMBSTONE_FILE).exists()
+}
+
+/// 该目录是否算一个 profile（身份文件：config.toml，且没有删除墓碑）
 fn is_profile_dir(dir: &Path) -> bool {
-    dir.join("config.toml").is_file()
+    !is_tombstoned(dir) && dir.join("config.toml").is_file()
+}
+
+/// 进程是否存活（锁的陈旧检测用）
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 每个 profile 名的互斥锁（学 Hermes _create_lock）：<base>/profiles/.lock-<name>
+/// create/import/delete/rename 期间持有；持有者进程死了（陈旧锁）自动清掉；Drop 释放
+struct ProfileLock {
+    path: PathBuf,
+}
+
+impl ProfileLock {
+    fn acquire(base: &Path, name: &str) -> Result<Self> {
+        std::fs::create_dir_all(base.join("profiles"))?;
+        let path = base.join("profiles").join(format!(".lock-{name}"));
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let pid: Option<u32> = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok());
+                    // 读不出 pid（刚建还没写完）也按活着算，不抢
+                    let alive = pid.map(pid_alive).unwrap_or(true);
+                    if !alive && attempt == 0 {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    bail!(
+                        "profile「{name}」正被另一个 lyzbot 进程操作（锁 {}，pid {}）——稍后重试",
+                        path.display(),
+                        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("profile「{name}」加锁失败（{}）", path.display());
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// profile 元数据文件（学 Hermes profile.yaml，lyzbot 用 TOML）：description / display_name / previous_names
@@ -685,9 +752,15 @@ pub fn import_profile(
         bail!("不能导入成 default（~/.lyzbot 本身）；用 --name 指定另一个名字");
     }
     let n = check_new_name(&want)?;
+    let _lock = ProfileLock::acquire(base, &n)?;
     let dest = base.join("profiles").join(&n);
     if dest.exists() {
-        bail!("profile「{n}」已存在：{}", dest.display());
+        if is_tombstoned(&dest) {
+            std::fs::remove_dir_all(&dest)
+                .with_context(|| format!("清理上次未删净的目录失败：{}", dest.display()))?;
+        } else {
+            bail!("profile「{n}」已存在：{}", dest.display());
+        }
     }
     std::fs::create_dir_all(base.join("profiles"))?;
     let staging_root = base
@@ -1014,9 +1087,21 @@ fn clone_all_skipped(name: &str) -> bool {
 /// 返回要给用户看的输出行。
 pub fn create(base: &Path, name: &str, o: &CreateOpts, local_bin: Option<&Path>) -> Result<Vec<String>> {
     let name = check_new_name(name)?;
+    let _lock = ProfileLock::acquire(base, &name)?;
     let dest = base.join("profiles").join(&name);
     if dest.exists() {
-        bail!("profile「{name}」已存在：{}", dest.display());
+        if is_tombstoned(&dest) {
+            // 上次删除未删净的躯壳（有墓碑）：安全替换（学 Hermes 清 ghost shell）
+            std::fs::remove_dir_all(&dest)
+                .with_context(|| format!("清理上次未删净的目录失败（有进程占用？）：{}", dest.display()))?;
+        } else if !is_profile_dir(&dest) {
+            bail!(
+                "{} 已存在但没有 config.toml，不像一个 profile（拒绝覆盖）；先手动移走/删除该目录",
+                dest.display()
+            );
+        } else {
+            bail!("profile「{name}」已存在：{}", dest.display());
+        }
     }
     let want_clone = o.clone || o.clone_all || !o.clone_from.trim().is_empty();
     if o.no_credentials && want_clone {
@@ -1232,6 +1317,20 @@ pub fn list_lines(base: &Path) -> Vec<String> {
             ));
         }
     }
+    // 删除未完成的躯壳（有墓碑）：只提示恢复，不当作 profile 列出
+    if let Ok(rd) = std::fs::read_dir(base.join("profiles")) {
+        let mut tombs: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir() && is_tombstoned(&e.path()))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        tombs.sort();
+        for t in tombs {
+            lines.push(format!(
+                "⚠️ 「{t}」上次删除未完成（有 .deleted 墓碑）——重跑 `lyzbot profile delete {t} --yes` 继续清理，或 `profile create {t}` 覆盖重建"
+            ));
+        }
+    }
     lines.extend(token_conflicts(base));
     lines
 }
@@ -1242,7 +1341,13 @@ pub fn show_lines(base: &Path, name: &str) -> Result<Vec<String>> {
     let dir = dir_in(base, &n);
     let mut lines = vec![format!("profile: {n}"), format!("目录: {}", dir.display())];
     if !is_profile_dir(&dir) {
-        lines.push("❌ 没有 config.toml（不是一个有效 profile）".to_string());
+        if is_tombstoned(&dir) {
+            lines.push(format!(
+                "❌ 上次删除未完成（有 .deleted 墓碑，缺 config.toml）——重跑 `lyzbot profile delete {n} --yes` 继续清理"
+            ));
+        } else {
+            lines.push("❌ 没有 config.toml（不是一个有效 profile）".to_string());
+        }
         return Ok(lines);
     }
     let meta = read_meta(&dir);
@@ -1343,6 +1448,7 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
     if old == new {
         bail!("新旧名字相同");
     }
+    let _lock = ProfileLock::acquire(base, &old)?;
     let old_dir = dir_in(base, &old);
     let new_dir = dir_in(base, &new);
     if !is_profile_dir(&old_dir) {
@@ -1403,8 +1509,10 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
         bail!("default 是基础目录本身，不能删除（要清空整个 lyzbot 用卸载流程）");
     }
     let n = check_existing_name(name)?;
+    let _lock = ProfileLock::acquire(base, &n)?;
     let dir = dir_in(base, &n);
-    if !is_profile_dir(&dir) {
+    let was_tomb = dir.is_dir() && is_tombstoned(&dir);
+    if !is_profile_dir(&dir) && !was_tomb {
         bail!("profile「{n}」不存在（{}）", dir.display());
     }
     let units = referencing_units(&n);
@@ -1415,15 +1523,24 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
         } else {
             format!("；将停用并删除常驻服务：{}", units.join("、"))
         };
+        let retry = if was_tomb { "（上次删除未完成，重跑本命令继续清理）" } else { "" };
         bail!(
-            "将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}{svc_note}。确认请加 --yes",
+            "{retry}将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}{svc_note}。确认请加 --yes",
             dir.display(),
             size_mb
         );
     }
     // 常驻服务联动：先停并删掉引用它的 unit/plist（学 Hermes delete_profile 的 service cleanup）
     let svc_lines = remove_service_units(&n);
-    std::fs::remove_dir_all(&dir).with_context(|| format!("删除 {} 失败", dir.display()))?;
+    // 先写删除墓碑再 rmtree：残留进程 mkdir 出来的空壳不会被当成活 profile 复活
+    let _ = std::fs::write(dir.join(TOMBSTONE_FILE), format!("deleted_at={}\n", utc_stamp()));
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        bail!(
+            "删除未完成：{}（{}）\n   墓碑已写入（.deleted）——排除占用后重跑 `lyzbot profile delete {n} --yes` 清理",
+            dir.display(),
+            e
+        );
+    }
     let mut lines = vec![format!("✅ 已删除 {}（{:.1} MB）", dir.display(), size_mb)];
     lines.extend(svc_lines);
     #[cfg(unix)]
@@ -2132,6 +2249,68 @@ secret = "sec-wc-1"
         assert!(!inside_git_checkout(&base));
         std::fs::remove_dir_all(&base).ok();
         std::fs::remove_dir_all(&g).ok();
+    }
+
+    #[test]
+    fn tombstone_visibility_recovery_and_replace() {
+        let base = tmpdir("tomb");
+        seed_default(&base);
+        // 模拟「删到一半」：目录里有 .deleted 墓碑 + 残留 config/junk
+        let dead = base.join("profiles/dead1");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join("config.toml"), CFG).unwrap();
+        std::fs::write(dead.join(".deleted"), "deleted_at=x\n").unwrap();
+        std::fs::write(dead.join("junk.bin"), b"x").unwrap();
+        // 不列入 profile 列表 + list 有恢复提示
+        assert_eq!(list_names(&base), vec!["default".to_string()]);
+        let ll = list_lines(&base).join("\n");
+        assert!(ll.contains("dead1") && ll.contains("删除未完成"), "{ll}");
+        // show 给出墓碑提示
+        let sl = show_lines(&base, "dead1").unwrap().join("\n");
+        assert!(sl.contains("删除未完成"), "{sl}");
+        // delete --yes 可继续清理躯壳
+        let _ = delete(&base, "dead1", true, None).unwrap();
+        assert!(!dead.exists());
+        // 再建一个躯壳，用 create 覆盖重建
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join(".deleted"), "x").unwrap();
+        let _ = create(&base, "dead1", &CreateOpts::default(), None).unwrap();
+        assert!(dead.join("config.toml").is_file());
+        assert!(!dead.join(".deleted").exists());
+        // 无 config.toml 且无墓碑的杂目录：create 拒绝覆盖（fail closed）
+        std::fs::create_dir_all(base.join("profiles/junkdir")).unwrap();
+        std::fs::write(base.join("profiles/junkdir/keep.txt"), b"mine").unwrap();
+        let e = create(&base, "junkdir", &CreateOpts::default(), None).unwrap_err();
+        assert!(e.to_string().contains("拒绝覆盖"), "{e}");
+        assert!(base.join("profiles/junkdir/keep.txt").is_file(), "不动用户文件");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn lock_blocks_live_holder_and_steals_stale() {
+        let base = tmpdir("lock");
+        seed_default(&base);
+        std::fs::create_dir_all(base.join("profiles")).unwrap();
+        // 活锁（本进程 pid 写入）→ create 被拒
+        let lock = base.join("profiles/.lock-busy1");
+        std::fs::write(&lock, std::process::id().to_string()).unwrap();
+        let e = create(&base, "busy1", &CreateOpts::default(), None).unwrap_err();
+        assert!(e.to_string().contains("正被另一个 lyzbot 进程操作"), "{e}");
+        assert!(!base.join("profiles/busy1").exists());
+        // 同一个锁也挡住 delete
+        let _ = create(&base, "busy2", &CreateOpts::default(), None).unwrap();
+        std::fs::write(base.join("profiles/.lock-busy2"), std::process::id().to_string()).unwrap();
+        assert!(delete(&base, "busy2", true, None).is_err());
+        // 陈旧锁（死 pid）→ 自动清掉并成功
+        std::fs::write(&lock, "4294967294").unwrap();
+        let _ = create(&base, "busy1", &CreateOpts::default(), None).unwrap();
+        assert!(!lock.exists(), "成功路径 Drop 释放锁");
+        // 读不出 pid 的锁按活着算（不抢）
+        let lock3 = base.join("profiles/.lock-busy3");
+        std::fs::write(&lock3, "").unwrap();
+        assert!(create(&base, "busy3", &CreateOpts::default(), None).is_err());
+        std::fs::remove_file(&lock3).unwrap();
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
