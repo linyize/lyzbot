@@ -231,11 +231,27 @@ impl RoleRt {
     }
 }
 
+/// 把监督器所处 profile / 数据目录传给子进程。
+/// `lyzbot --profile suptest supervise start` 的子进程若不继承 `LYZBOT_PROFILE`，
+/// 会回落到 sticky/default profile —— 等于拿默认 profile 的**真实通道凭据**起 qq/wecom
+/// （两个进程抢同一企微长连接）。角色 args 里自带的 `--profile <名>` 优先级更高（CLI > env）。
+fn apply_profile_env(cmd: &mut Command, prof: &str, base: &Path) {
+    // 数据目录锚定到监督器解析出的 base（不让子进程自己推断/粘性回落到别处）
+    cmd.env("LYZBOT_HOME", base);
+    if let Some(p) = crate::config::valid_profile_name(prof) {
+        cmd.env("LYZBOT_PROFILE", p);
+    } else {
+        cmd.env_remove("LYZBOT_PROFILE");
+        cmd.env_remove("LYZBOT_PROFILE_NAME");
+    }
+}
+
 fn spawn_role(base: &Path, exe: &Path, r: &mut RoleRt) {
     let logp = logs_dir(base).join(format!("{}.log", sanitize(&r.spec.name)));
     let _ = std::fs::create_dir_all(logs_dir(base));
     let mut cmd = Command::new(exe);
     cmd.args(&r.spec.args).stdin(Stdio::null());
+    apply_profile_env(&mut cmd, &crate::config::profile(), base);
     match std::fs::OpenOptions::new().create(true).append(true).open(&logp) {
         Ok(f) => {
             match f.try_clone() {
@@ -638,6 +654,41 @@ mod tests {
         assert_eq!(r.name, "wecom");
         assert_eq!(r.args, vec!["wecom"]);
         assert!(parse_role("   ").is_none());
+    }
+
+    #[test]
+    fn apply_profile_env_propagates_profile_and_home() {
+        let base = Path::new("/tmp/lyzbot-root/profiles/suptest");
+        let get = |c: &mut Command| -> std::collections::HashMap<String, Option<String>> {
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string())))
+                .collect()
+        };
+        // 具名 profile：子进程拿到 LYZBOT_PROFILE + LYZBOT_HOME
+        let mut cmd = Command::new("true");
+        apply_profile_env(&mut cmd, "suptest", base);
+        let e = get(&mut cmd);
+        assert_eq!(e.get("LYZBOT_PROFILE").and_then(|v| v.clone()).as_deref(), Some("suptest"));
+        assert_eq!(
+            e.get("LYZBOT_HOME").and_then(|v| v.clone()).as_deref(),
+            Some("/tmp/lyzbot-root/profiles/suptest")
+        );
+        // default profile：不设 LYZBOT_PROFILE，只锚定 HOME
+        let mut cmd2 = Command::new("true");
+        apply_profile_env(&mut cmd2, "", base);
+        let e2 = get(&mut cmd2);
+        // env_remove 后 get_envs 仍可能列出 key（值为 None），只要求“没有值”
+        assert!(!e2.get("LYZBOT_PROFILE").map(|v| v.is_some()).unwrap_or(false));
+        assert_eq!(
+            e2.get("LYZBOT_HOME").and_then(|v| v.clone()).as_deref(),
+            Some("/tmp/lyzbot-root/profiles/suptest")
+        );
+        // 显式 default：继承来的 LYZBOT_PROFILE 要清掉（不能漏给子进程）
+        let mut cmd3 = Command::new("true");
+        cmd3.env("LYZBOT_PROFILE", "leak");
+        apply_profile_env(&mut cmd3, "", base);
+        let e3 = get(&mut cmd3);
+        assert!(!e3.get("LYZBOT_PROFILE").map(|v| v.is_some()).unwrap_or(false));
     }
 
     #[test]

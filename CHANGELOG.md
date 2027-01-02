@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-02
+
+### Fixed — supervise 向子进程传递 profile（`--profile X supervise start` 不再回落默认凭据）
+
+- **`supervise::spawn_role` 注入 `LYZBOT_PROFILE` / `LYZBOT_HOME`**：之前 `lyzbot --profile suptest supervise start` 的子进程收不到 profile，回落 sticky/default —— 等于拿默认 profile 的**真实通道凭据**又起了一套 qq/wecom（与线上进程抢同一企微长连接，造成 ~12 秒消息丢失窗口）。现在子进程继承监督器解析出的 `LYZBOT_PROFILE`（default 时移除继承值），并以 `LYZBOT_HOME=<base>` 锚定数据目录；角色 args 里自带的 `--profile <名>` 仍优先（CLI > env）
+- 测试 +1（`apply_profile_env_propagates_profile_and_home`）→ 361 passed
+
 ## [0.7.1] - 2027-01-02
 
 ### Fixed — Windows 自升级：/升级·/restart 不重启 + .prev 被占用卡死备份 + supervise 角色日志名
@@ -815,7 +822,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/linyize/lyzbot/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/linyize/lyzbot/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/linyize/lyzbot/compare/v0.6.4...v0.7.0
 [0.6.4]: https://github.com/linyize/lyzbot/compare/v0.6.3...v0.6.4
