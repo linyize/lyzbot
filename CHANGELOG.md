@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed — dashboard 多 profile 切换后「实时：重连中」+ 全路径 429（0.7.0/0.7.1 回归）
+
+- **MFA 门禁跟 dashboard 本体不看 profile 目录**：`mfa_gate = login_mfa_required(&ctx.base)`（cookie 由 dashboard 签发，TOTP/配置都属它的基目录）；`token.mfa` 会话 cookie 永远接受，裸 token cookie 仅在未开 MFA 时接受。此前按被查询 profile 目录判定：切到没有 TOTP 密钥的 profile → `mfa_gate=false` → 拿 `token.mfa` 比裸 token → 401 → SSE 重连风暴
+- **会话形状 cookie 被拒不计 login_fail**：`lyzbot_dash` cookie 等于本机 token（或 `token.mfa`）仍被 401 时不再计数（防一个前端 bug 把整台机器 IP 封 60s，连 `/`、`/mfa` 都 429）；错 token 照常限速 5 次→429
+- **`--link-listen`/`--link-to` 在粘性默认切到别的 profile 时仍能找到 nodes.toml**：`data_dir/nodes.toml` 不存在时回退读基目录 `<base>/nodes.toml`（此前 `active_profile=wecom` 会把 hub 弄成 crash-loop：读不到 nodes.toml → 报「--link-listen 需要 cluster_token」）
+- 测试：新增 `profile_query_auth_uses_base_mfa_gate`（mfa 会话 cookie 跨 profile 200 / 裸 token 401 / 会话形状 401 不封 / 错 token 照封）→ 366 passed
+
 ## [0.7.5] - 2027-01-02
 
 ### Changed — dashboard 配置档独立页签；去掉导出/导入/新建；只展示配了通道的 profile

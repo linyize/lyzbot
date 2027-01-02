@@ -222,8 +222,12 @@ pub async fn run(
         Some(p) => load_nodes(Path::new(p)).map_err(|e| anyhow::anyhow!(e))?,
         None => {
             let def = data_dir.join(NODES_FILE);
+            let base_def = crate::config::home_dir_default().join(NODES_FILE);
             if def.exists() {
                 load_nodes(&def).map_err(|e| anyhow::anyhow!(e))?
+            } else if base_def != def && base_def.exists() {
+                // 粘性默认切到别的 profile 时 data_dir 变成 profiles/<名>，nodes.toml 仍在基目录
+                load_nodes(&base_def).map_err(|e| anyhow::anyhow!(e))?
             } else {
                 NodesConfig::default()
             }
@@ -1302,10 +1306,16 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
 
     // 鉴权（所有方法）：本机 dashboard_token，或集群只读 token（cluster_token）
     let (tok, via_query, from_cookie) = extract_tokens(&q, hget("cookie"), hget("authorization"));
-    // 登录二次验证（虚拟 MFA）：开启时 cookie 只认过了 MFA 的会话值（token.mfa），裸 token cookie 不算
-    let mfa_gate = audit_dir.as_deref().map(login_mfa_required).unwrap_or(false);
+    // 登录二次验证（虚拟 MFA）：开启时 cookie 只认过了 MFA 的会话值（token.mfa），裸 token cookie 不算。
+    // 门禁属于 dashboard 本体（cookie 由它签发 → 看 ctx.base 的 TOTP/配置），不看被查询的 profile 目录：
+    // 0.7.0/0.7.1 按 profile 目录判定，切到没有 TOTP 密钥的 profile → mfa_gate=false → token.mfa 拿去比裸 token → 401 →
+    // SSE 重连风暴 → login_fail 5 次后整机 IP 封 60s（连 /、/mfa 都 429）
+    let mfa_gate = login_mfa_required(&ctx.base);
     let own_ok = match tok.as_deref() {
-        Some(t) if from_cookie && mfa_gate => ct_eq(t, &dash_session_value(&ctx.token)),
+        Some(t) if from_cookie => {
+            // token.mfa 是更强的会话凭证，永远接受；裸 token 只在未开 MFA 时接受
+            ct_eq(t, &dash_session_value(&ctx.token)) || (!mfa_gate && ct_eq(t, &ctx.token))
+        }
         Some(t) => ct_eq(t, &ctx.token),
         None => false,
     };
@@ -1371,8 +1381,16 @@ async fn handle(mut sock: TcpStream, ctx: Arc<Ctx>) {
         return;
     }
     if !own_ok && !cluster_ok {
+        // 带了本机会话形状的 cookie（token.mfa / token，值等于本机 token）仍被拒 → 多半是前端/配置问题，
+        // 不计 login_fail：否则一个 UI bug 会把整台机器的 IP 封 60s（连 /、/mfa 都打不开）
+        let session_shaped = cookie_val(hget("cookie"), "lyzbot_dash")
+            .as_deref()
+            .map(|v| ct_eq(v, &dash_session_value(&ctx.token)) || ct_eq(v, &ctx.token))
+            .unwrap_or(false);
         if let Some(ip) = &lim_ip {
-            login_fail(ip, unix_now());
+            if !session_shaped {
+                login_fail(ip, unix_now());
+            }
         }
         if let Some(d) = &audit_dir {
             dash_audit(d, "login_fail", json!({"ip": ip_s, "path": path}));
@@ -5979,6 +5997,47 @@ token_file = "tok.txt"
         assert!(audit.contains("\"login_fail\""), "{audit}");
         assert!(audit.contains("\"login_blocked\""), "{audit}");
         assert!(audit.contains("203.0.113.7"), "{audit}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 多 profile 鉴权回归（0.7.0/0.7.1 的 401→429 风暴）：MFA 门禁跟 dashboard 本体（ctx.base）而不是被查询的
+    /// profile 目录；token.mfa 是更强凭证永远接受；带会话形状 cookie 的 401 不计 login_fail（不会把整机吓封）
+    #[tokio::test]
+    async fn profile_query_auth_uses_base_mfa_gate() {
+        let base = mk_base("prof-mfa-gate");
+        let tok = "tok-pmfa-123456";
+        // default（基目录）开了 MFA（有 TOTP 密钥）；profiles/wecom 目录没有
+        crate::totp::init_secret(&base).unwrap();
+        std::fs::create_dir_all(base.join("profiles/wecom")).unwrap();
+        std::fs::write(base.join("profiles/wecom/config.toml"), "[model]\nmodel='m'\n").unwrap();
+        let ctx = mk_ctx(base.clone(), tok, false, true);
+        let addr = start_server(ctx).await;
+        let cookie_mfa = format!("Cookie: lyzbot_dash={tok}.mfa\r\n");
+        let cookie_bare = format!("Cookie: lyzbot_dash={tok}\r\n");
+        // 过了 MFA 的会话 cookie 查别的 profile 应 200（旧版这里 401）
+        let (c, b) = http_req(addr, "GET", "/api/status?profile=wecom", &cookie_mfa, "").await;
+        assert_eq!(c, 200, "{b}");
+        // 开了 MFA 时裸 token cookie 仍拒（不能被绕过）
+        let (c2, _) = http_req(addr, "GET", "/api/status?profile=wecom", &cookie_bare, "").await;
+        assert_eq!(c2, 401, "开了 MFA 裸 token cookie 应 401");
+        // 会话形状 cookie 被拒不累计 login_fail：连打 6 次也只 401，不封
+        let xff_bare = format!("{cookie_bare}X-Forwarded-For: 203.0.113.9\r\n");
+        for i in 0..6 {
+            let (c, b) = http_req(addr, "GET", "/api/status?profile=wecom", &xff_bare, "").await;
+            assert_eq!(c, 401, "第 {} 次: {b}", i + 1);
+        }
+        let (c3, b) = http_req(addr, "GET", "/api/status", &xff_bare, "").await;
+        assert_eq!(c3, 401, "会话形状 cookie 被拒不该触发封禁: {b}");
+        // 非会话形状的错 token 仍照常限速：5 次后 429
+        let xff_wrong = format!("Cookie: lyzbot_dash=wrong-token\r\nX-Forwarded-For: 203.0.113.10\r\n");
+        for _ in 0..5 {
+            let (c, _) = http_req(addr, "GET", "/api/status", &xff_wrong, "").await;
+            assert_eq!(c, 401);
+        }
+        let (c4, b) = http_req(addr, "GET", "/api/status", "X-Forwarded-For: 203.0.113.10\r\n", "").await;
+        assert_eq!(c4, 429, "{b}");
+        login_fails().lock().unwrap().remove(&"203.0.113.9".parse().unwrap());
+        login_fails().lock().unwrap().remove(&"203.0.113.10".parse().unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
 
