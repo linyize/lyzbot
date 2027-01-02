@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [0.7.3] - 2027-01-02
+
+### Added — 按 OS 内置技能随二进制播种（新节点不用逐台手抄运维要点）
+
+- **`builtin_skills` 模块**：内核内置各 OS 运维技能（目前 `windows/lyzbot-windows-ops`、`linux/lyzbot-linux-ops`），启动时按 `std::env::consts::OS` 幂等播种到 `<skills_dir>/lyzbot/<name>.md`（skill_view 照常加载）。清单 `<skills_dir>/.builtin-skills.json` 记 sha256：内容没被改过才随新版本更新，改过或同名非内置技能一律保留用户版；`LYZBOT_NO_BUILTIN_SKILLS=1` 关闭；`profile` 子命令不触发
+- 内容来自 2027-01 实战教训：Windows（无 systemd 的 vbs→ps1→supervise 入口、重启当前通道别杀自己回合、升级脚本只回滚 exe 别覆盖 config.toml、PowerShell 写 ps1/避 BOM）、Linux（systemd --user/journalctl、升级验收链、多 profile 与 dashboard --all）
+- 测试 +3 → 364 passed
+
 ## [0.7.2] - 2027-01-02
 
 ### Fixed — supervise 向子进程传递 profile（`--profile X supervise start` 不再回落默认凭据）
@@ -822,7 +830,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/linyize/lyzbot/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/linyize/lyzbot/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/linyize/lyzbot/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/linyize/lyzbot/compare/v0.6.4...v0.7.0

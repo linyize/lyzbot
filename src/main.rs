@@ -9,6 +9,7 @@ mod audit;
 mod channel;
 mod checkpoint;
 mod compact;
+mod builtin_skills;
 mod config;
 mod cron;
 mod ctxplan;
@@ -698,6 +699,17 @@ async fn main() -> Result<()> {
             let pol = skills::CuratorPolicy::from_cfg(c.curator.as_ref());
             if let Some(rep) = skills::curator_maybe_tick(&c.skills_dir(), &pol) {
                 tracing::info!("技能 curator 自动巡检:\n{rep}");
+            }
+        }
+    }
+    // 内置技能播种（按当前 OS，幂等；见 builtin_skills 模块注释）
+    if !matches!(&cli.cmd, Cmd::Profile { .. }) && std::env::var_os("LYZBOT_NO_BUILTIN_SKILLS").is_none() {
+        let dir = config::Config::load()
+            .map(|c| c.skills_dir())
+            .unwrap_or_else(|_| config::data_dir().join("skills"));
+        if dir.parent().map(|p| p.is_dir()).unwrap_or(false) {
+            if let Some(rep) = builtin_skills::ensure(&dir) {
+                tracing::info!("内置技能播种:\n{rep}");
             }
         }
     }
