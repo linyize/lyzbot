@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.7.6] - 2027-01-02
+
 ### Fixed — dashboard 多 profile 切换后「实时：重连中」+ 全路径 429（0.7.0/0.7.1 回归）
 
 - **MFA 门禁跟 dashboard 本体不看 profile 目录**：`mfa_gate = login_mfa_required(&ctx.base)`（cookie 由 dashboard 签发，TOTP/配置都属它的基目录）；`token.mfa` 会话 cookie 永远接受，裸 token cookie 仅在未开 MFA 时接受。此前按被查询 profile 目录判定：切到没有 TOTP 密钥的 profile → `mfa_gate=false` → 拿 `token.mfa` 比裸 token → 401 → SSE 重连风暴
