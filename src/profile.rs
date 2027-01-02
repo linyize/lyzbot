@@ -1336,9 +1336,11 @@ pub fn dashboard_profiles(base: &Path, all: bool, current: &str) -> serde_json::
         unfinished.sort();
         warnings = token_conflicts(base);
     }
+    let sticky = crate::config::sticky_profile(base).unwrap_or_else(|| "default".to_string());
     json!({
         "profiles": items,
         "current": cur,
+        "sticky": sticky,
         "unfinished": unfinished,
         "warnings": warnings,
     })

@@ -2772,6 +2772,39 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
         "/api/node/chat/send" => node_chat_send(&bv, ctx),
         "/api/node/chat/approve" => node_chat_approve(&bv, ctx),
         "/api/node/chat/close" => node_chat_close(&bv, ctx),
+        // ---- 配置档管理：设/清粘性默认（base 级状态，跨 profile → 必须 --all；写门禁在 handle 已验）----
+        "/api/profile/use" => {
+            if !ctx.all {
+                return Resp::err(403, "设置粘性默认需要 --all（跨 profile 管理）");
+            }
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "body 需要 {\"name\": \"<profile 名|default>\"}");
+            }
+            if name == "default" {
+                return match crate::config::clear_sticky_profile(&ctx.base) {
+                    Ok(_) => {
+                        dash_audit(&ctx.base, "profile_use", json!({"name": "default"}));
+                        Resp::json(&json!({"ok": true, "sticky": "default"}))
+                    }
+                    Err(e) => Resp::err(500, &format!("清除粘性默认失败: {e}")),
+                };
+            }
+            let Some(n) = crate::config::valid_profile_name(&name) else {
+                return Resp::err(400, "profile 名非法");
+            };
+            let pdir = ctx.base.join("profiles").join(&n);
+            if !(pdir.join("config.toml").is_file() && !pdir.join(".deleted").exists()) {
+                return Resp::err(404, &format!("profile「{n}」不存在"));
+            }
+            match crate::config::set_sticky_profile(&ctx.base, &n) {
+                Ok(_) => {
+                    dash_audit(&ctx.base, "profile_use", json!({"name": n}));
+                    Resp::json(&json!({"ok": true, "sticky": n}))
+                }
+                Err(e) => Resp::err(500, &format!("写粘性默认失败: {e}")),
+            }
+        }
         "/api/pause" => {
             let reason = bv.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let secs = std::time::SystemTime::now()
@@ -3594,6 +3627,48 @@ mod tests {
         assert_eq!(names2, vec!["default"]);
         assert_eq!(v2["unfinished"], json!([]));
         assert_eq!(v2["warnings"], json!([]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn profile_use_sets_clears_sticky_and_gates() {
+        let base = mk_base("profuse");
+        let w = base.join("profiles").join("wuse");
+        std::fs::create_dir_all(&w).unwrap();
+        std::fs::write(w.join("config.toml"), "[model]\nmodel='m2'\napi_base='https://y/v1'\n").unwrap();
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+        // write+all：可设/清粘性默认
+        let addr = start_server(mk_ctx(base.clone(), "tok-pu-123456", true, true)).await;
+        let tok = "t=tok-pu-123456";
+        let (c, b) = http_req(addr, "POST", &format!("/api/profile/use?{tok}"), csrf, r#"{"name":"wuse"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["sticky"], "wuse");
+        assert_eq!(std::fs::read_to_string(base.join("active_profile")).unwrap().trim(), "wuse");
+        // /api/profiles 带 sticky
+        let (_, bp) = http_req(addr, "GET", &format!("/api/profiles?{tok}"), "", "").await;
+        let vp: Value = serde_json::from_str(&bp).unwrap();
+        assert_eq!(vp["sticky"], "wuse");
+        // 审计
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("profile_use"), "{audit}");
+        // 不存在的 profile → 404；非法名 → 400
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/use?{tok}"), csrf, r#"{"name":"ghost"}"#).await;
+        assert_eq!(c, 404);
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/use?{tok}"), csrf, r#"{"name":"../x"}"#).await;
+        assert_eq!(c, 400);
+        // default = 清除
+        let (c, b) = http_req(addr, "POST", &format!("/api/profile/use?{tok}"), csrf, r#"{"name":"default"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(!base.join("active_profile").exists(), "default 应删粘性文件");
+        // 未开 --all → 403（即使可写）
+        let addr2 = start_server(mk_ctx(base.clone(), "tok-pu-654321", true, false)).await;
+        let (c, _) = http_req(addr2, "POST", "/api/profile/use?t=tok-pu-654321", csrf, r#"{"name":"wuse"}"#).await;
+        assert_eq!(c, 403);
+        // 只读 → 403
+        let addr3 = start_server(mk_ctx(base.clone(), "tok-pu-111111", false, true)).await;
+        let (c, _) = http_req(addr3, "POST", "/api/profile/use?t=tok-pu-111111", csrf, r#"{"name":"wuse"}"#).await;
+        assert_eq!(c, 403);
         let _ = std::fs::remove_dir_all(&base);
     }
 

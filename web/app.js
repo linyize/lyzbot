@@ -97,6 +97,44 @@
     return data;
   }
 
+  // 同 post，但路径原样（不拼当前 CUR_PROFILE）——配置档管理动作显式带 ?profile= 自己指定目标
+  async function postDirect(path, body) {
+    let mfa = "";
+    const send = () =>
+      fetch(path, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: Object.assign(
+          { "Content-Type": "application/json", "X-Requested-With": "lyzbot-dashboard" },
+          mfa ? { "X-TOTP": mfa } : {}
+        ),
+        body: JSON.stringify(body || {}),
+      });
+    let r = await send();
+    let text = await r.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      data = { error: text };
+    }
+    if (r.status === 403 && data && typeof data.error === "string" && data.error.includes("X-TOTP")) {
+      const code = prompt("写操作需要虚拟 MFA 验证码（6 位）");
+      if (code && code.trim()) {
+        mfa = code.trim();
+        r = await send();
+        text = await r.text();
+        try {
+          data = JSON.parse(text);
+        } catch (e) {
+          data = { error: text };
+        }
+      }
+    }
+    if (!r.ok) throw new Error((data && data.error) || r.status);
+    return data;
+  }
+
   function fmtTime(ts) {
     if (!ts) return "—";
     const d = new Date(ts * 1000);
@@ -1352,6 +1390,7 @@
 
   // ---------------- 配置档切换（--all） ----------------
   let profInit = false;
+  let PROFILE_DATA = null;
   async function initProfiles(cur) {
     if (profInit) return;
     profInit = true;
@@ -1361,6 +1400,7 @@
     } catch (e) {
       return;
     }
+    PROFILE_DATA = d;
     const sel = $("profile-sel");
     const list = d.profiles || [];
     // 提示横幅：未完成删除（墓碑）/ 多 profile 共用同一 bot 凭据（即使只有一个 profile 也要显示）
@@ -1373,6 +1413,7 @@
       $("profile-banner-text").textContent = "⚠️ " + notes.join("；");
       $("profile-banner").classList.remove("hidden");
     }
+    renderProfilesTable();
     if (list.length <= 1) return; // 只有一个配置档不显示选择器
     // 记住上次选的配置档（刷新后自动回到它）
     let stored = "";
@@ -1415,9 +1456,83 @@
     }
   }
 
+  // ---------------- 配置档管理表（概览页，--all） ----------------
+  async function refreshProfiles() {
+    try {
+      PROFILE_DATA = await api("/api/profiles");
+    } catch (e) {}
+    renderProfilesTable();
+  }
+  function renderProfilesTable() {
+    const el = $("profiles-table");
+    const h = $("profiles-h");
+    if (!el || !h) return;
+    if (!ALL || !PROFILE_DATA || CUR_NODE) {
+      el.innerHTML = "";
+      h.classList.add("hidden");
+      return;
+    }
+    const d = PROFILE_DATA;
+    const sticky = d.sticky || "default";
+    const curName = CUR_PROFILE || "default";
+    h.classList.remove("hidden");
+    const rows = (d.profiles || [])
+      .map((p) => {
+        const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
+        const tags = [];
+        if (p.name === sticky) tags.push("默认");
+        if (p.name === curName) tags.push("当前");
+        const acts = [];
+        if (WRITE) {
+          acts.push(
+            p.paused
+              ? `<button class="mini" data-act="resume" data-name="${esc(p.name)}">▶ 恢复</button>`
+              : `<button class="mini" data-act="pause" data-name="${esc(p.name)}">⏸ 暂停</button>`
+          );
+          if (p.name !== sticky) {
+            acts.push(`<button class="mini" data-act="use" data-name="${esc(p.name)}">设为默认</button>`);
+          }
+        }
+        return `<tr><td>${esc(nm)}${tags.length ? ` <span class="dim">${esc(tags.join(" · "))}</span>` : ""}</td><td>${esc(
+          p.model || "-"
+        )}</td><td>${esc((p.channels || []).map(chanZh).join(" ") || "-")}</td><td>${p.messages ?? "?"}</td><td>${
+          p.skills ?? "?"
+        }</td><td>${p.running ? "▶" : "-"}</td><td>${p.paused ? "⏸ 已暂停" : "正常"}</td><td>${
+          p.db_size_mb != null ? p.db_size_mb.toFixed(2) + " MB" : "-"
+        }</td><td>${acts.join(" ") || '<span class="dim">只读</span>'}</td></tr>`;
+      })
+      .join("");
+    el.innerHTML = `<table><thead><tr><th>名称</th><th>模型</th><th>通道</th><th>消息</th><th>技能</th><th>运行</th><th>状态</th><th>数据库</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  $("profiles-table").addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button[data-act]");
+    if (!b) return;
+    const act = b.dataset.act;
+    const name = b.dataset.name;
+    try {
+      b.disabled = true;
+      if (act === "pause") {
+        await postDirect(`/api/pause?profile=${encodeURIComponent(name)}`, { reason: "dashboard 配置档管理" });
+      } else if (act === "resume") {
+        await postDirect(`/api/resume?profile=${encodeURIComponent(name)}`, {});
+      } else if (act === "use") {
+        await postDirect(`/api/profile/use`, { name });
+      }
+      await refreshProfiles();
+      toast(
+        act === "use" ? `已把「${name}」设为粘性默认` : act === "pause" ? `已暂停「${name}」` : `已恢复「${name}」`
+      );
+      if (!CUR_NODE) loadStatus().catch(() => {});
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      b.disabled = false;
+    }
+  });
+
   // ---------------- tabs ----------------
   const loaders = {
-    overview: () => Promise.all([loadStatus(), loadSkillsTools()]),
+    overview: () => Promise.all([loadStatus(), loadSkillsTools(), Promise.resolve(renderProfilesTable())]),
     sessions: loadSessions,
     usage: loadUsage,
     cron: loadCron,

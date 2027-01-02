@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added — dashboard 配置档管理表
+
+- **POST `/api/profile/use`**（写门禁 + CSRF + MFA 照旧；另需 `--all`）：`{"name":"<profile|default>"}` 设/清粘性默认 `<base>/active_profile`（target 须是有效 profile，非法名 400/不存在 404），写审计 `profile_use`
+- **`/api/profiles` 增 `sticky`**（当前粘性默认，缺省 "default"）
+- **概览页「配置档」管理表**（`--all` 显示，本机视角）：名称（`展示名 (id)` + 默认/当前标签）、模型、通道、消息、技能、运行、状态（正常/已暂停）、数据库大小；`--allow-write` 时每行有 ⏸ 暂停/▶ 恢复（对任意 profile，走 `/api/pause|resume?profile=`）和 设为默认（`/api/profile/use`）按钮，操作后自动刷新并 toast；只读模式显示「只读」；切到远程节点时隐藏
+- 新增前端 `postDirect()`（同 post 但不拼当前 CUR_PROFILE，配置档管理动作显式指定目标）
+- 测试：新增 `profile_use_sets_clears_sticky_and_gates`（设/清/404/400/--all 门禁/只读门禁/审计）；浏览器实测 设为默认→暂停→恢复 全链路
+
+
 ### Changed — dashboard 多 profile 完善
 
 - **`/api/profiles` 信息面与 CLI `profile list` 同源**（摘要逻辑统一到 `profile::dashboard_profiles`）：新增 `display_name`、`description`（profile.toml）、`channels`、`skills` 数、`running`（引用该 profile 的 systemd unit 是否 active）、`alias`（本工具 wrapper 是否存在）；顶层新增 `unfinished`（带墓碑的未完成删除）与 `warnings`（多 profile 共用同一 bot 凭据，不泄露密钥值）；`--all` 关闭时这两项为空（保密边界不变）
