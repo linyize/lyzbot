@@ -4,25 +4,55 @@
 
 ## [Unreleased]
 
-### Added — dashboard 配置档 P2 收尾（别名/导出导入/建档高级选项/跨节点聚合）
+## [0.7.0] - 2027-01-02
 
-- **POST `/api/profile/alias/add` `{alias, profile}` / `/api/profile/alias/remove` `{alias}`**：复用 `profile::alias_add/remove`（写/删 `~/.local/bin` wrapper，LINK：本机别名目录可用 `LYZBOT_PROFILE_LOCAL_BIN` 覆盖，测试隔离用）；`/api/profiles` 增 `aliases:[{alias,profile}]`；管理表下方出「命令别名」条（chips × 删除）＋ 添加别名
-- **POST `/api/profile/export` `{name}`**：`profile::export` 落 `<base>/profile-exports/*.tar.gz`，返回 `{file,path,size,lines}`，≤8MB 内嵌 `b64` 供浏览器直接下载（>8MB 只给服务器路径）；每行 `导出` 按钮
-- **POST `/api/profile/import` `{path, name?}`**：`profile::import_profile`（path = dashboard 机器上的 tar.gz）；表上方 `导入档案` 按钮
-- **create 高级选项**：`clone_channels`（保留源通道凭据段）/ `no_credentials`（清空 API key）；前端在 clone/blank 时分别多问一个 y/N 提示
-- **修复**：blank 模式此前会带 `from` 触发 `want_clone`，把源 soul/skills 也复制了（`profile::create` 语义：blank 应只继承 config）；现在 blank 不传 clone_from（单测断言 blank 不复制 soul、clone 会复制）
-- **概览页「各节点配置档」聚合表**（`--all` 且有远端节点时）：对 nodeList 里每个远端拉 `/api/profiles?node=`，一次看全部节点各自 profile 的模型/通道/消息/运行/状态（只读，连不上显示「连不上」）
-- 测试：`profile_crud_endpoints_and_gates` 扩 clone_channels 保留 [qq]、no_credentials 清 key、二者同用 400、alias add/list/remove/404/非别名 400、export(b64+落盘)/import/404、审计全动作；358 passed；浏览器实测 别名条增删、导出下载(blob 199B 落盘)、导入成 pimp、跨节点聚合表(lab3 default+远程3)
+多 profile 体系落地：`lyzbot profile` 全套子命令（对齐 Hermes multi-profile）+ dashboard 多配置档管理（选择器/管理表/CRUD/说明/导出导入/别名/跨节点聚合）。
 
-### Fixed / Added — 多 profile 前端同步 + 远程节点配置档选择 + describe
+### Added
 
-- 选择器不再只渲染一次：抽出 `renderProfileSelector/loadLocalProfiles/refreshProfiles`，管理表里的新建/改名/删除后顶栏选择器即时同步（之前新建第二个 profile 要刷新页面才出现选择器、删/改名后选项残留）
-- 改名当前选中的 profile → `CUR_PROFILE` 跟随新名（localStorage 同步）；删掉当前选中的 → 自动回退 default 并重拉当前标签（之前会残留 `?profile=已删` 导致后续请求 403/400）
-- **远程节点也能切配置档**（只读）：`applyNode` 后按 `?node=` 拉 `/api/profiles`（远端须 `--all` 才返回多 profile，否则列表为 1，选择器照旧隐藏）；localStorage 键按节点区分（`lyzbot_profile:<node>`，本机仍是 `lyzbot_profile`），切节点恢复该节点上次所选
-- **POST `/api/profile/describe`**（`{name,text}`，缺 `text` 字段 400、空串=清除；`--all`+写门禁+CSRF+MFA，审计 `profile_describe`）；管理表名称列显示 description、每行 `说明` 按钮
-- 测试：`profile_crud_endpoints_and_gates` 补 describe set/缺 text/清除/404 断言（358 单测全过）；浏览器实测 本机（新建→选择器即时出现、改名同步、选后删回退、describe）+ 远程节点（`serve --all` + nodes.toml：选择器列出远端 profile、切换后 `?node=lab&profile=work2` 路由正确、远端不同 profile DB 隔离）全链路
+#### `lyzbot profile` 多 profile 管理（学 Hermes multi-profile）
 
-### Added — dashboard 配置档新建/改名/删除（CRUD 齐了）
+- **`lyzbot profile` 多 profile 管理（学 Hermes multi-profile）**：`list` / `show <名>` / `create <名> [--clone] [--clone-from <源>]` / `use <名>` / `rename <旧> <新>` / `delete <名> --yes`。profile = 独立数据目录 `~/.lyzbot/profiles/<名>`，目录里有 `config.toml` 才算（杂目录自动忽略）；`create` 默认空白——继承当前 profile 的模型与 API key，**剥离通道凭据段**（`[qq]`/`[wecom]`/`[weixin]`/`owners`，一个 bot 只能属于一个 profile），`--clone` 另复制 `soul.md`、`skills/`、`plugins/`（会话/记忆/cron 在 lyzbot.db，不复制）；隐藏 staging 目录完成后一次 rename 原子发布；`create`/`rename` 生成并维护 `~/.local/bin/<名>` 包装脚本（`<名> ...` = `lyzbot --profile <名> ...`）；`use` 写粘性默认 `<base>/active_profile`（解析优先级：`--profile` > `LYZBOT_PROFILE` > 粘性 > default；粘性指向已删 profile 自动忽略）；`delete` 需 `--yes`，被常驻服务（systemd unit/plist 引用该 profile）时拒绝；`list`/`create` 检测多个 profile 共用同一通道凭据并警告（不打印密钥值）；新名禁与子命令冲突（历史 profile 叫 wecom/weixin 不受影响）
+
+#### `profile` 第 2 批：名称规范化 / create 选项面 / profile.toml 元数据 / 别名管理 / list·show 信息面
+
+- **名称规范化**：`create/use/show/rename/delete/show/describe` 先规范化（trim、小写、非法字符折成 `-`、去首尾 `-/_`、截 64）——`My Work` → `my-work`，`Default` → `default`；`../etc` 折成 `etc` 无穿越
+- **create 选项面**：`--clone-all`（全量复制，排除 lyzbot.db*/weixin_session.json/dashboard_token/browser_profile*/media/snapshots/checkpoints/backups/tool_outputs/*.bak* 等运行态）、`--clone-channels`（保留源通道凭据段，默认剥离；仅配克隆用）、`--no-credentials`（api_key 等清空、通道仍剥离；不可与克隆同用）、`--no-alias`、`--description <文>`
+- **profile 元数据 `profile.toml`**：`description` / `display_name` / `previous_names`；`profile describe <名> [描述...]` 读/设描述；`profile rename default "展示名"` = 设 default 的展示名（canonical id 不变，学 Hermes）；rename 把旧名记入 previous_names；list 显示 `展示名 (id)`、show 显示 显示名/描述/曾用名
+- **别名管理** `profile alias list|add <别名> <profile>|remove <别名>`：自定义别名（别名可≠profile）；冲突检查（保留子命令、`~/.local/bin` 非本工具文件、PATH 上同名命令，如 `/usr/bin/w`）；remove 仅删本工具生成的；profile rename/delete 对仍指向它的自定义别名打提示
+- **list/show 信息面**：list 加「运行」（引用该 profile 的 systemd unit 是否 active）与「技能」列（数 skills/ 下 *.md）；show 加 技能数/运行状态
+
+#### `profile` 第 3 批：rename/delete 运行时联动 + export 兜底脱敏 + `-p` 短旗标
+
+- **rename/delete 运行时联动（学 Hermes）**：`rename` 不再拒绝，而是把引用旧名的 systemd unit / launchd plist 就地改写（`--profile 旧` → `--profile 新`，逐 token 边界匹配、不误伤 `old1`/`old10`；`LYZBOT_PROFILE=旧` 同步）并 `daemon-reload` + `try-restart`；`delete --yes` 先 `disable --now` + 删 unit/plist（plist 走 `launchctl bootout`）再删数据目录；不加 `--yes` 时提示将一并停删哪些服务。`LYZBOT_PROFILE_SERVICE_DIRS`（冒号分隔）可覆盖扫描目录（测试用）
+- **export 兜底脱敏 + 目的地安全**：对除 config.toml 外的文本文件（md/txt/toml/json/yaml/sh/py/js…）做文本级脱敏——`api_key/secret/token/password/authorization[:=] 值`（值 ≥16 字符、跳过 Bearer/Basic 方案词后取下一个 token）与 `sk-/ghp_/github_pat_/xoxb-/AKIA…` 独立 token，命中的值清成 `***`，报告处数；默认导出目录若在 git 仓库内退到 `~/.lyzbot-profile-exports`，两处都在仓库内则拒绝并提示 `-o`；拒绝写入 symlink 目录或属主非当前用户的目录
+- **`-p` 短旗标**：`lyzbot -p <profile> ...` 等同 `--profile <profile>`
+
+#### `profile` 第 4 批：删除墓碑 + per-profile 并发锁
+
+- **删除墓碑**（学 Hermes tombstone）：`delete` 在 rmtree 前写 `.deleted`；有墓碑的目录不算活 profile——`list` 不列出、只打「⚠️ 上次删除未完成…重跑 delete --yes 或 create 覆盖重建」恢复提示，`show` 同样提示；`delete --yes` 对墓碑躯壳可继续清理（失败时提示墓碑已写、可重跑）；`create`/`import` 遇到墓碑躯壳直接安全替换；无 config.toml 且无墓碑的杂目录 `create` 拒绝覆盖（fail closed，不动用户文件）
+- **per-profile 并发锁**（学 Hermes `_create_lock`）：`<base>/profiles/.lock-<名>`，`create`/`import`/`delete`/`rename` 全程持有（Drop 释放）；活在别的 lyzbot 进程手里的锁 → 报「正被另一个 lyzbot 进程操作（锁…pid…）稍后重试」；持锁进程已死（pid 不存活）→ 自动清掉陈旧锁重试；读不出 pid 的锁按活着算不乱抢
+
+#### `profile` 第 5 批：LYZBOT_HOME 反推 profile / 交互式删除确认 / Windows .bat wrapper
+
+- **从 `LYZBOT_HOME` 反推 profile**（学 Hermes 的 HERMES_HOME 推断）：`LYZBOT_HOME=<root>/profiles/<名>` 且有 config.toml → 身份即该 profile，根自动退到 `<root>`（`data_dir()` 不变）；解析链：`-p/--profile` > `LYZBOT_PROFILE`/`LYZBOT_PROFILE_NAME` > 反推 > 粘性默认 > default
+- **交互式删除确认**（学 Hermes）：`profile delete <名>` 不带 `--yes` 时若 stdin 是终端 → 打印将删摘要并要求输入 profile 名确认（输错取消）；非终端仍报错提示 `--yes`
+- **Windows `.bat` wrapper**：wrapper 写入按平台分派——Windows 写 `<别名>.bat`（`@echo off` + `"%EXE%" --profile <名> %*`），其余写 POSIX sh 脚本；wrapper 相关逻辑去掉 `cfg(unix)` 限制
+
+#### `profile export/import` 档案迁移 + rename 被服务引用时拒绝
+
+- **`lyzbot profile export/import`**：档案 tar.gz 迁移。export 只打白名单（config.toml/soul.md/skills/plugins/hooks/scripts/tools/lessons），不含 lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、browser_profile*、media、备份等运行态/登录态；config.toml 里机密键（api_key/client_secret/secret/token/*_secret/*_password/*_token 等）值清空、键与结构保留，输出报告列出被清空的键。import 要求顶层恰一个目录（名=profile 名，可 `--name` 覆盖；拒导入成 default），拒绝越界路径/符号链接/硬链接/特殊文件/多顶层目录/非 tar.gz，缺 config.toml 拒收；落地前 staging、config.toml chmod 0600；导入后提示需重填的凭据并生成 `~/.local/bin/<名>` 别名。默认导出到 `<base>/profile-exports/<名>-<UTC时间戳>.tar.gz`
+- **`profile rename` 被常驻服务引用时拒绝**：改为拒绝并列出引用旧名的 unit 文件（对齐 delete；改名会让 unit 里的 `--profile 旧名`/`LYZBOT_PROFILE=旧名` 失联）
+
+#### dashboard「配置档」管理表（`--all`）+ 设为默认/暂停/恢复
+
+- **POST `/api/profile/use`**（写门禁 + CSRF + MFA 照旧；另需 `--all`）：`{"name":"<profile|default>"}` 设/清粘性默认 `<base>/active_profile`（target 须是有效 profile，非法名 400/不存在 404），写审计 `profile_use`
+- **`/api/profiles` 增 `sticky`**（当前粘性默认，缺省 "default"）
+- **概览页「配置档」管理表**（`--all` 显示，本机视角）：名称（`展示名 (id)` + 默认/当前标签）、模型、通道、消息、技能、运行、状态（正常/已暂停）、数据库大小；`--allow-write` 时每行有 ⏸ 暂停/▶ 恢复（对任意 profile，走 `/api/pause|resume?profile=`）和 设为默认（`/api/profile/use`）按钮，操作后自动刷新并 toast；只读模式显示「只读」；切到远程节点时隐藏
+- 新增前端 `postDirect()`（同 post 但不拼当前 CUR_PROFILE，配置档管理动作显式指定目标）
+- 测试：新增 `profile_use_sets_clears_sticky_and_gates`（设/清/404/400/--all 门禁/只读门禁/审计）；浏览器实测 设为默认→暂停→恢复 全链路
+
+#### dashboard 配置档 CRUD（新建 blank/clone/clone_all / 改名 / 删除）
 
 - **POST `/api/profile/create`**：`{"name","mode":"blank|clone|clone_all","from":"<源 profile,默认 default>","description"}` → 调 `profile::create`（沿 CLI 语义：克隆默认剥离通道凭据段；不生成 ~/.local/bin 别名）；名字必须已是规范名（`../x` 这类会被 CLI 静默规范化的直接 400 拒绝）；需要 `--all`
 - **POST `/api/profile/rename`**：`{"from","to"}` → `profile::rename`（default 则改展示名；单位/软链联动、粘性默认跟随交接 CLI 逻辑）；需要 `--all`
@@ -31,58 +61,34 @@
 - **概览页「配置档」表**：`--allow-write` 时顶部 `＋ 新建配置档`（prompt 名称/模式/来源）；每行 `改名`（default 行=改展示名）、非 default 行 `删除`（prompt 输入 profile 名确认，输入不匹配取消）
 - 测试：新增 `profile_crud_endpoints_and_gates`（克隆建档+剥通道段、重名/非法名/坏 mode 400、改名 404、delete confirm 不匹配 400 且目录保留、default 拒删、正常删除、审计三条、`--all`/只读/缺 CSRF 403）；浏览器实测 新建(克隆)→改名→删除→confirm 不匹配不删 全链路；358 单测全过
 
-### Added — dashboard 配置档管理表
+#### dashboard 配置档 P2：别名 / 导出导入 / 建档高级选项 / 跨节点聚合
 
-- **POST `/api/profile/use`**（写门禁 + CSRF + MFA 照旧；另需 `--all`）：`{"name":"<profile|default>"}` 设/清粘性默认 `<base>/active_profile`（target 须是有效 profile，非法名 400/不存在 404），写审计 `profile_use`
-- **`/api/profiles` 增 `sticky`**（当前粘性默认，缺省 "default"）
-- **概览页「配置档」管理表**（`--all` 显示，本机视角）：名称（`展示名 (id)` + 默认/当前标签）、模型、通道、消息、技能、运行、状态（正常/已暂停）、数据库大小；`--allow-write` 时每行有 ⏸ 暂停/▶ 恢复（对任意 profile，走 `/api/pause|resume?profile=`）和 设为默认（`/api/profile/use`）按钮，操作后自动刷新并 toast；只读模式显示「只读」；切到远程节点时隐藏
-- 新增前端 `postDirect()`（同 post 但不拼当前 CUR_PROFILE，配置档管理动作显式指定目标）
-- 测试：新增 `profile_use_sets_clears_sticky_and_gates`（设/清/404/400/--all 门禁/只读门禁/审计）；浏览器实测 设为默认→暂停→恢复 全链路
+- **POST `/api/profile/alias/add` `{alias, profile}` / `/api/profile/alias/remove` `{alias}`**：复用 `profile::alias_add/remove`（写/删 `~/.local/bin` wrapper，LINK：本机别名目录可用 `LYZBOT_PROFILE_LOCAL_BIN` 覆盖，测试隔离用）；`/api/profiles` 增 `aliases:[{alias,profile}]`；管理表下方出「命令别名」条（chips × 删除）＋ 添加别名
+- **POST `/api/profile/export` `{name}`**：`profile::export` 落 `<base>/profile-exports/*.tar.gz`，返回 `{file,path,size,lines}`，≤8MB 内嵌 `b64` 供浏览器直接下载（>8MB 只给服务器路径）；每行 `导出` 按钮
+- **POST `/api/profile/import` `{path, name?}`**：`profile::import_profile`（path = dashboard 机器上的 tar.gz）；表上方 `导入档案` 按钮
+- **create 高级选项**：`clone_channels`（保留源通道凭据段）/ `no_credentials`（清空 API key）；前端在 clone/blank 时分别多问一个 y/N 提示
+- **概览页「各节点配置档」聚合表**（`--all` 且有远端节点时）：对 nodeList 里每个远端拉 `/api/profiles?node=`，一次看全部节点各自 profile 的模型/通道/消息/运行/状态（只读，连不上显示「连不上」）
+- 测试：`profile_crud_endpoints_and_gates` 扩 clone_channels 保留 [qq]、no_credentials 清 key、二者同用 400、alias add/list/remove/404/非别名 400、export(b64+落盘)/import/404、审计全动作；358 passed；浏览器实测 别名条增删、导出下载(blob 199B 落盘)、导入成 pimp、跨节点聚合表(lab3 default+远程3)
 
+#### 远程节点配置档选择（只读）+ describe 端点
 
-### Changed — dashboard 多 profile 完善
+- **远程节点也能切配置档**（只读）：`applyNode` 后按 `?node=` 拉 `/api/profiles`（远端须 `--all` 才返回多 profile，否则列表为 1，选择器照旧隐藏）；localStorage 键按节点区分（`lyzbot_profile:<node>`，本机仍是 `lyzbot_profile`），切节点恢复该节点上次所选
+- **POST `/api/profile/describe`**（`{name,text}`，缺 `text` 字段 400、空串=清除；`--all`+写门禁+CSRF+MFA，审计 `profile_describe`）；管理表名称列显示 description、每行 `说明` 按钮
+
+（相关测试见各批条目；`cargo test --release` 358 passed）
+
+### Changed
 
 - **`/api/profiles` 信息面与 CLI `profile list` 同源**（摘要逻辑统一到 `profile::dashboard_profiles`）：新增 `display_name`、`description`（profile.toml）、`channels`、`skills` 数、`running`（引用该 profile 的 systemd unit 是否 active）、`alias`（本工具 wrapper 是否存在）；顶层新增 `unfinished`（带墓碑的未完成删除）与 `warnings`（多 profile 共用同一 bot 凭据，不泄露密钥值）；`--all` 关闭时这两项为空（保密边界不变）
 - **`/api/status`** 增 `display_name` / `description`
 - **前端配置档选择器**（`--all`）：选项显示 `展示名 (id)` + 消息数 + ▶ 运行中/已暂停；选择写入 localStorage，刷新后自动回到上次的配置档（仍是有效 profile 时）；新增 `#profile-banner` 横幅：未完成删除墓碑（提示 CLI 清理命令）+ 凭据冲突警告；概览「配置档」卡显示展示名、新增「配置档说明」卡
 - 测试：新增 `profiles_enriched_fields_and_notices`（富字段/墓碑/冲突不泄密钥/非 --all 保密边界）；浏览器实测切换+刷新记忆+横幅
 
+### Fixed
 
-### Added — `profile` 对照 Hermes 补齐（第 5 批）：profile 推断/别名环境、交互式删除确认、Windows .bat wrapper
-
-- **从 `LYZBOT_HOME` 反推 profile**（学 Hermes 的 HERMES_HOME 推断）：`LYZBOT_HOME=<root>/profiles/<名>` 且有 config.toml → 身份即该 profile，根自动退到 `<root>`（`data_dir()` 不变）；解析链：`-p/--profile` > `LYZBOT_PROFILE`/`LYZBOT_PROFILE_NAME` > 反推 > 粘性默认 > default
-- **交互式删除确认**（学 Hermes）：`profile delete <名>` 不带 `--yes` 时若 stdin 是终端 → 打印将删摘要并要求输入 profile 名确认（输错取消）；非终端仍报错提示 `--yes`
-- **Windows `.bat` wrapper**：wrapper 写入按平台分派——Windows 写 `<别名>.bat`（`@echo off` + `"%EXE%" --profile <名> %*`），其余写 POSIX sh 脚本；wrapper 相关逻辑去掉 `cfg(unix)` 限制
-
-
-### Added — `profile` 对照 Hermes 补齐（第 4 批）：删除墓碑 + 并发锁
-
-- **删除墓碑**（学 Hermes tombstone）：`delete` 在 rmtree 前写 `.deleted`；有墓碑的目录不算活 profile——`list` 不列出、只打「⚠️ 上次删除未完成…重跑 delete --yes 或 create 覆盖重建」恢复提示，`show` 同样提示；`delete --yes` 对墓碑躯壳可继续清理（失败时提示墓碑已写、可重跑）；`create`/`import` 遇到墓碑躯壳直接安全替换；无 config.toml 且无墓碑的杂目录 `create` 拒绝覆盖（fail closed，不动用户文件）
-- **per-profile 并发锁**（学 Hermes `_create_lock`）：`<base>/profiles/.lock-<名>`，`create`/`import`/`delete`/`rename` 全程持有（Drop 释放）；活在别的 lyzbot 进程手里的锁 → 报「正被另一个 lyzbot 进程操作（锁…pid…）稍后重试」；持锁进程已死（pid 不存活）→ 自动清掉陈旧锁重试；读不出 pid 的锁按活着算不乱抢
-
-
-### Added — `profile` 对照 Hermes 补齐（第 3 批）
-
-- **rename/delete 运行时联动（学 Hermes）**：`rename` 不再拒绝，而是把引用旧名的 systemd unit / launchd plist 就地改写（`--profile 旧` → `--profile 新`，逐 token 边界匹配、不误伤 `old1`/`old10`；`LYZBOT_PROFILE=旧` 同步）并 `daemon-reload` + `try-restart`；`delete --yes` 先 `disable --now` + 删 unit/plist（plist 走 `launchctl bootout`）再删数据目录；不加 `--yes` 时提示将一并停删哪些服务。`LYZBOT_PROFILE_SERVICE_DIRS`（冒号分隔）可覆盖扫描目录（测试用）
-- **export 兜底脱敏 + 目的地安全**：对除 config.toml 外的文本文件（md/txt/toml/json/yaml/sh/py/js…）做文本级脱敏——`api_key/secret/token/password/authorization[:=] 值`（值 ≥16 字符、跳过 Bearer/Basic 方案词后取下一个 token）与 `sk-/ghp_/github_pat_/xoxb-/AKIA…` 独立 token，命中的值清成 `***`，报告处数；默认导出目录若在 git 仓库内退到 `~/.lyzbot-profile-exports`，两处都在仓库内则拒绝并提示 `-o`；拒绝写入 symlink 目录或属主非当前用户的目录
-- **`-p` 短旗标**：`lyzbot -p <profile> ...` 等同 `--profile <profile>`
-
-
-### Added — `profile` 对照 Hermes 补齐（第 2 批）
-
-- **名称规范化**：`create/use/show/rename/delete/show/describe` 先规范化（trim、小写、非法字符折成 `-`、去首尾 `-/_`、截 64）——`My Work` → `my-work`，`Default` → `default`；`../etc` 折成 `etc` 无穿越
-- **create 选项面**：`--clone-all`（全量复制，排除 lyzbot.db*/weixin_session.json/dashboard_token/browser_profile*/media/snapshots/checkpoints/backups/tool_outputs/*.bak* 等运行态）、`--clone-channels`（保留源通道凭据段，默认剥离；仅配克隆用）、`--no-credentials`（api_key 等清空、通道仍剥离；不可与克隆同用）、`--no-alias`、`--description <文>`
-- **profile 元数据 `profile.toml`**：`description` / `display_name` / `previous_names`；`profile describe <名> [描述...]` 读/设描述；`profile rename default "展示名"` = 设 default 的展示名（canonical id 不变，学 Hermes）；rename 把旧名记入 previous_names；list 显示 `展示名 (id)`、show 显示 显示名/描述/曾用名
-- **别名管理** `profile alias list|add <别名> <profile>|remove <别名>`：自定义别名（别名可≠profile）；冲突检查（保留子命令、`~/.local/bin` 非本工具文件、PATH 上同名命令，如 `/usr/bin/w`）；remove 仅删本工具生成的；profile rename/delete 对仍指向它的自定义别名打提示
-- **list/show 信息面**：list 加「运行」（引用该 profile 的 systemd unit 是否 active）与「技能」列（数 skills/ 下 *.md）；show 加 技能数/运行状态
-
-
-### Added
-- **`lyzbot profile export/import`**：档案 tar.gz 迁移。export 只打白名单（config.toml/soul.md/skills/plugins/hooks/scripts/tools/lessons），不含 lyzbot.db（会话/记忆/cron）、weixin_session.json、dashboard_token、browser_profile*、media、备份等运行态/登录态；config.toml 里机密键（api_key/client_secret/secret/token/*_secret/*_password/*_token 等）值清空、键与结构保留，输出报告列出被清空的键。import 要求顶层恰一个目录（名=profile 名，可 `--name` 覆盖；拒导入成 default），拒绝越界路径/符号链接/硬链接/特殊文件/多顶层目录/非 tar.gz，缺 config.toml 拒收；落地前 staging、config.toml chmod 0600；导入后提示需重填的凭据并生成 `~/.local/bin/<名>` 别名。默认导出到 `<base>/profile-exports/<名>-<UTC时间戳>.tar.gz`
-- **`profile rename` 被常驻服务引用时拒绝**：改为拒绝并列出引用旧名的 unit 文件（对齐 delete；改名会让 unit 里的 `--profile 旧名`/`LYZBOT_PROFILE=旧名` 失联）
-
-### Added
-- **`lyzbot profile` 多 profile 管理（学 Hermes multi-profile）**：`list` / `show <名>` / `create <名> [--clone] [--clone-from <源>]` / `use <名>` / `rename <旧> <新>` / `delete <名> --yes`。profile = 独立数据目录 `~/.lyzbot/profiles/<名>`，目录里有 `config.toml` 才算（杂目录自动忽略）；`create` 默认空白——继承当前 profile 的模型与 API key，**剥离通道凭据段**（`[qq]`/`[wecom]`/`[weixin]`/`owners`，一个 bot 只能属于一个 profile），`--clone` 另复制 `soul.md`、`skills/`、`plugins/`（会话/记忆/cron 在 lyzbot.db，不复制）；隐藏 staging 目录完成后一次 rename 原子发布；`create`/`rename` 生成并维护 `~/.local/bin/<名>` 包装脚本（`<名> ...` = `lyzbot --profile <名> ...`）；`use` 写粘性默认 `<base>/active_profile`（解析优先级：`--profile` > `LYZBOT_PROFILE` > 粘性 > default；粘性指向已删 profile 自动忽略）；`delete` 需 `--yes`，被常驻服务（systemd unit/plist 引用该 profile）时拒绝；`list`/`create` 检测多个 profile 共用同一通道凭据并警告（不打印密钥值）；新名禁与子命令冲突（历史 profile 叫 wecom/weixin 不受影响）
+- **修复**：blank 模式此前会带 `from` 触发 `want_clone`，把源 soul/skills 也复制了（`profile::create` 语义：blank 应只继承 config）；现在 blank 不传 clone_from（单测断言 blank 不复制 soul、clone 会复制）
+- 选择器不再只渲染一次：抽出 `renderProfileSelector/loadLocalProfiles/refreshProfiles`，管理表里的新建/改名/删除后顶栏选择器即时同步（之前新建第二个 profile 要刷新页面才出现选择器、删/改名后选项残留）
+- 改名当前选中的 profile → `CUR_PROFILE` 跟随新名（localStorage 同步）；删掉当前选中的 → 自动回退 default 并重拉当前标签（之前会残留 `?profile=已删` 导致后续请求 403/400）
 
 ## [0.6.4] - 2027-01-01
 
@@ -800,7 +806,9 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/linyize/lyzbot/compare/v0.6.4...v0.7.0
+[0.6.4]: https://github.com/linyize/lyzbot/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/linyize/lyzbot/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/linyize/lyzbot/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/linyize/lyzbot/compare/v0.6.0...v0.6.1
