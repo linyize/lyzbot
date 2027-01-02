@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.7.7] - 2027-01-02
+
 ### Added / Changed — macOS 完善（签名 + 内置运维技能 + 一键安装）
 
 - **release 包 ad-hoc 签名**：CI macOS job 在 lipo 后 `codesign --force --options runtime --timestamp=none --sign -` 再 `--verify`（未签名 + quarantine 会被 Gatekeeper 直接杀 `Killed: 9`；正式 Developer ID+公证仍需 Apple 证书）
