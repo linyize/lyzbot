@@ -2926,6 +2926,34 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
                 }
             }
         }
+        // ---- 配置档管理：改/清描述（profile describe 同源）----
+        "/api/profile/describe" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "body 需要 {\"name\": \"<profile 名>\", \"text\": \"<描述，空串=清除>\"}");
+            }
+            let Some(text_v) = bv.get("text") else {
+                return Resp::err(400, "body 需要 {\"name\": \"...\", \"text\": \"...\"}（text 空串=清除）");
+            };
+            let text = text_v.as_str().unwrap_or("").trim().to_string();
+            match crate::profile::describe(&ctx.base, &name, &[text.clone()]) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_describe", json!({"name": name, "text": text}));
+                    Resp::json(&json!({"ok": true, "name": name, "description": text, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
         "/api/pause" => {
             let reason = bv.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let secs = std::time::SystemTime::now()
@@ -3846,6 +3874,25 @@ mod tests {
         assert!(base.join("profiles/prename/config.toml").is_file());
         // 不存在 → 404
         let (c, _) = http_req(addr, "POST", &format!("/api/profile/rename?{tok}"), csrf, r#"{"from":"ghost","to":"g2"}"#).await;
+        assert_eq!(c, 404);
+        // describe：set / 缺 text 字段 400 / 空串清除 / 不存在 404
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/describe?{tok}"),
+            csrf,
+            r#"{"name":"prename","text":"远程编排说明"}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        assert!(std::fs::read_to_string(base.join("profiles/prename/profile.toml")).unwrap().contains("远程编排说明"));
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/describe?{tok}"), csrf, r#"{"name":"prename"}"#).await;
+        assert_eq!(c, 400, "缺 text 字段不能当成清除");
+        assert!(std::fs::read_to_string(base.join("profiles/prename/profile.toml")).unwrap().contains("远程编排说明"));
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/describe?{tok}"), csrf, r#"{"name":"prename","text":""}"#).await;
+        assert_eq!(c, 200);
+        assert!(!std::fs::read_to_string(base.join("profiles/prename/profile.toml")).unwrap_or_default().contains("远程编排说明"));
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/describe?{tok}"), csrf, r#"{"name":"ghost","text":"x"}"#).await;
         assert_eq!(c, 404);
         // 删除：confirm 不匹配 → 400 且目录仍在
         let (c, _) = http_req(addr, "POST", &format!("/api/profile/delete?{tok}"), csrf, r#"{"name":"prename","confirm":"wrong"}"#).await;

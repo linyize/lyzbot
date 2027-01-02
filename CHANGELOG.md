@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Fixed / Added — 多 profile 前端同步 + 远程节点配置档选择 + describe
+
+- 选择器不再只渲染一次：抽出 `renderProfileSelector/loadLocalProfiles/refreshProfiles`，管理表里的新建/改名/删除后顶栏选择器即时同步（之前新建第二个 profile 要刷新页面才出现选择器、删/改名后选项残留）
+- 改名当前选中的 profile → `CUR_PROFILE` 跟随新名（localStorage 同步）；删掉当前选中的 → 自动回退 default 并重拉当前标签（之前会残留 `?profile=已删` 导致后续请求 403/400）
+- **远程节点也能切配置档**（只读）：`applyNode` 后按 `?node=` 拉 `/api/profiles`（远端须 `--all` 才返回多 profile，否则列表为 1，选择器照旧隐藏）；localStorage 键按节点区分（`lyzbot_profile:<node>`，本机仍是 `lyzbot_profile`），切节点恢复该节点上次所选
+- **POST `/api/profile/describe`**（`{name,text}`，缺 `text` 字段 400、空串=清除；`--all`+写门禁+CSRF+MFA，审计 `profile_describe`）；管理表名称列显示 description、每行 `说明` 按钮
+- 测试：`profile_crud_endpoints_and_gates` 补 describe set/缺 text/清除/404 断言（358 单测全过）；浏览器实测 本机（新建→选择器即时出现、改名同步、选后删回退、describe）+ 远程节点（`serve --all` + nodes.toml：选择器列出远端 profile、切换后 `?node=lab&profile=work2` 路由正确、远端不同 profile DB 隔离）全链路
+
 ### Added — dashboard 配置档新建/改名/删除（CRUD 齐了）
 
 - **POST `/api/profile/create`**：`{"name","mode":"blank|clone|clone_all","from":"<源 profile,默认 default>","description"}` → 调 `profile::create`（沿 CLI 语义：克隆默认剥离通道凭据段；不生成 ~/.local/bin 别名）；名字必须已是规范名（`../x` 这类会被 CLI 静默规范化的直接 400 拒绝）；需要 `--all`

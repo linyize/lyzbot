@@ -422,3 +422,7 @@ td.ops button.mini { margin-left: 4px; }
 }
 /* 长路径/URL 不撑破窄屏（会话摘要卡片 / 消息 / 聊天） */
 .mem-item, .msg .content, .chat-msg { overflow-wrap: anywhere; }
+
+/* 配置档管理表：新建按钮行 + 描述截断 */
+.prof-actions { margin: 4px 0 8px; }
+.prof-desc { display: inline-block; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }

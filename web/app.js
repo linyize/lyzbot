@@ -196,7 +196,7 @@
     initNodes().catch(() => {});
     // 多配置档选择器
     ALL = !!d.all;
-    if (ALL && !CUR_NODE) initProfiles(d.profile || "default").catch(() => {});
+    if (ALL && !CUR_NODE) loadLocalProfiles().catch(() => {});
     if (!CUR_PROFILE && d.profile && d.profile !== "default") CUR_PROFILE = d.profile;
 
     const cards = [
@@ -1296,7 +1296,11 @@
     try {
       sessionStorage.setItem("lyzbot_node", CUR_NODE);
     } catch (e) {}
+    // 换节点：配置档选择跟着节点走（按节点各自的 localStorage 记忆；远程只读、远端开 --all 才有得选）
     CUR_PROFILE = "";
+    const stn = profStored();
+    if (stn && stn !== "default") CUR_PROFILE = stn;
+    NODE_PROFILES = null;
     $("profile-wrap").classList.add("hidden");
     loadedTabs = {}; // 换节点后所有标签重新拉
     curSession = null;
@@ -1312,6 +1316,14 @@
     showTab(curTab);
     loadStatus().catch(() => {});
     restartSSE();
+    if (CUR_NODE) {
+      fetchNodeProfiles()
+        .then(() => {
+          if (!CUR_NODE || ensureProfValid()) return;
+          renderProfileSelector();
+        })
+        .catch(() => {});
+    }
   }
 
   async function initNodes() {
@@ -1388,12 +1400,101 @@
     }
   }
 
-  // ---------------- 配置档切换（--all） ----------------
-  let profInit = false;
-  let PROFILE_DATA = null;
-  async function initProfiles(cur) {
-    if (profInit) return;
-    profInit = true;
+  // ---------------- 配置档切换（--all；远程节点按远端 --all 只读展示） ----------------
+  let PROFILE_DATA = null; // 本机（--all）：管理表 + 选择器数据
+  let NODE_PROFILES = null; // 远程节点：只读列表
+  let profListenerBound = false;
+
+  function profKey() {
+    return "lyzbot_profile" + (CUR_NODE ? ":" + CUR_NODE : "");
+  }
+  function profStored() {
+    try {
+      return localStorage.getItem(profKey()) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+  function profStore(v) {
+    try {
+      localStorage.setItem(profKey(), v);
+    } catch (e) {}
+  }
+  function currentProfList() {
+    if (CUR_NODE) return (NODE_PROFILES && NODE_PROFILES.profiles) || [];
+    if (!ALL || !PROFILE_DATA) return [];
+    return PROFILE_DATA.profiles || [];
+  }
+
+  function renderProfileSelector() {
+    const sel = $("profile-sel");
+    const wrap = $("profile-wrap");
+    const list = currentProfList();
+    if (list.length <= 1) {
+      wrap.classList.add("hidden");
+      sel.innerHTML = "";
+      return;
+    }
+    const cur = CUR_PROFILE || "default";
+    sel.innerHTML = list
+      .map((p) => {
+        const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
+        const bits = [`${p.messages ?? "?"} 条`];
+        if (p.running) bits.push("▶ 运行中");
+        if (p.paused) bits.push("已暂停");
+        return `<option value="${esc(p.name)}"${p.name === cur ? " selected" : ""}>${esc(nm)}（${bits.join(
+          " · "
+        )}）</option>`;
+      })
+      .join("");
+    wrap.classList.remove("hidden");
+    if (!profListenerBound) {
+      profListenerBound = true;
+      sel.addEventListener("change", () => {
+        CUR_PROFILE = sel.value === "default" ? "" : sel.value;
+        profStore(sel.value);
+        loadedTabs = {}; // 切配置档后所有标签重新拉
+        curSession = null;
+        $("sess-view").classList.add("hidden");
+        $("sess-list").classList.remove("hidden");
+        showTab(curTab);
+        loadStatus().catch(() => {});
+        restartSSE();
+      });
+    }
+  }
+
+  // 当前选中的配置档在当前视图（本机/远程）里已不存在（被删/改名）→ 回退 default 并重拉
+  function ensureProfValid() {
+    const list = currentProfList();
+    if (CUR_PROFILE && list.length && !list.some((p) => p.name === CUR_PROFILE)) {
+      CUR_PROFILE = "";
+      profStore("default");
+      loadedTabs = {};
+      showTab(curTab);
+      restartSSE();
+      return true;
+    }
+    return false;
+  }
+
+  async function fetchNodeProfiles() {
+    if (!CUR_NODE) {
+      NODE_PROFILES = null;
+      return;
+    }
+    try {
+      // 不带当前 profile 参数：拿的是该节点完整的 profile 清单（远端未开 --all 时只有它当前那个）
+      const r = await fetch(`/api/profiles?node=${encodeURIComponent(CUR_NODE)}`, { credentials: "same-origin" });
+      NODE_PROFILES = r.ok ? await r.json() : null;
+    } catch (e) {
+      NODE_PROFILES = null;
+    }
+  }
+
+  // 本机（--all）配置档数据：横幅 + 管理表 + 选择器；并恢复/校验 localStorage 记住的当前档
+  async function loadLocalProfiles() {
+    if (!ALL || CUR_NODE) return;
     let d;
     try {
       d = await api("/api/profiles");
@@ -1401,9 +1502,6 @@
       return;
     }
     PROFILE_DATA = d;
-    const sel = $("profile-sel");
-    const list = d.profiles || [];
-    // 提示横幅：未完成删除（墓碑）/ 多 profile 共用同一 bot 凭据（即使只有一个 profile 也要显示）
     const notes = [];
     (d.unfinished || []).forEach((t) =>
       notes.push(`「${t}」上次删除未完成 —— 终端跑 lyzbot profile delete ${t} --yes 清理，或 profile create ${t} 覆盖重建`)
@@ -1412,56 +1510,35 @@
     if (notes.length) {
       $("profile-banner-text").textContent = "⚠️ " + notes.join("；");
       $("profile-banner").classList.remove("hidden");
+    } else {
+      $("profile-banner").classList.add("hidden");
     }
     renderProfilesTable();
-    if (list.length <= 1) return; // 只有一个配置档不显示选择器
-    // 记住上次选的配置档（刷新后自动回到它）
-    let stored = "";
-    try {
-      stored = localStorage.getItem("lyzbot_profile") || "";
-    } catch (e) {}
-    const storedOk = !!stored && stored !== cur && list.some((p) => p.name === stored);
-    const curEff = storedOk ? stored : cur;
-    sel.innerHTML = list
-      .map((p) => {
-        const nm = p.display_name && p.display_name !== p.name ? `${p.display_name} (${p.name})` : p.name;
-        const bits = [`${p.messages ?? "?"} 条`];
-        if (p.running) bits.push("▶ 运行中");
-        if (p.paused) bits.push("已暂停");
-        return `<option value="${esc(p.name)}"${p.name === curEff ? " selected" : ""}>${esc(nm)}（${bits.join(
-          " · "
-        )}）</option>`;
-      })
-      .join("");
-    $("profile-wrap").classList.remove("hidden");
-    sel.addEventListener("change", () => {
-      CUR_PROFILE = sel.value === "default" ? "" : sel.value;
-      try {
-        localStorage.setItem("lyzbot_profile", sel.value);
-      } catch (e) {}
-      loadedTabs = {}; // 切配置档后所有标签重新拉
-      curSession = null;
-      $("sess-view").classList.add("hidden");
-      $("sess-list").classList.remove("hidden");
-      showTab(curTab);
-      loadStatus().catch(() => {});
-      restartSSE();
-    });
-    if (storedOk) {
-      CUR_PROFILE = stored === "default" ? "" : stored;
+    const stored = profStored();
+    const names = (d.profiles || []).map((p) => p.name);
+    if (stored && stored !== "default" && names.includes(stored) && stored !== (CUR_PROFILE || "default")) {
+      CUR_PROFILE = stored;
       loadedTabs = {};
       showTab(curTab);
-      loadStatus().catch(() => {});
       restartSSE();
+      return; // showTab 会带新 CUR_PROFILE 重走 loadStatus
     }
+    if (ensureProfValid()) return;
+    renderProfileSelector();
   }
 
-  // ---------------- 配置档管理表（概览页，--all） ----------------
+  // ---------------- 配置档管理表（概览页，--all，本机） ----------------
   async function refreshProfiles() {
-    try {
-      PROFILE_DATA = await api("/api/profiles");
-    } catch (e) {}
+    if (!CUR_NODE) {
+      try {
+        PROFILE_DATA = await api("/api/profiles");
+      } catch (e) {}
+    } else {
+      await fetchNodeProfiles();
+    }
     renderProfilesTable();
+    ensureProfValid();
+    renderProfileSelector();
   }
   function renderProfilesTable() {
     const el = $("profiles-table");
@@ -1493,6 +1570,9 @@
             acts.push(`<button class="mini" data-act="use" data-name="${esc(p.name)}">设为默认</button>`);
           }
           acts.push(
+            `<button class="mini" data-act="describe" data-name="${esc(p.name)}">说明</button>`
+          );
+          acts.push(
             `<button class="mini" data-act="rename" data-name="${esc(p.name)}">${
               p.name === "default" ? "改展示名" : "改名"
             }</button>`
@@ -1501,11 +1581,11 @@
             acts.push(`<button class="mini" data-act="delete" data-name="${esc(p.name)}">删除</button>`);
           }
         }
-        return `<tr><td>${esc(nm)}${tags.length ? ` <span class="dim">${esc(tags.join(" · "))}</span>` : ""}</td><td>${esc(
-          p.model || "-"
-        )}</td><td>${esc((p.channels || []).map(chanZh).join(" ") || "-")}</td><td>${p.messages ?? "?"}</td><td>${
-          p.skills ?? "?"
-        }</td><td>${p.running ? "▶" : "-"}</td><td>${p.paused ? "⏸ 已暂停" : "正常"}</td><td>${
+        return `<tr><td>${esc(nm)}${tags.length ? ` <span class="dim">${esc(tags.join(" · "))}</span>` : ""}${
+          p.description ? ` <span class="dim prof-desc">${esc(p.description)}</span>` : ""
+        }</td><td>${esc(p.model || "-")}</td><td>${esc((p.channels || []).map(chanZh).join(" ") || "-")}</td><td>${
+          p.messages ?? "?"
+        }</td><td>${p.skills ?? "?"}</td><td>${p.running ? "▶" : "-"}</td><td>${p.paused ? "⏸ 已暂停" : "正常"}</td><td>${
           p.db_size_mb != null ? p.db_size_mb.toFixed(2) + " MB" : "-"
         }</td><td>${acts.join(" ") || '<span class="dim">只读</span>'}</td></tr>`;
       })
@@ -1546,6 +1626,7 @@
     if (!b) return;
     const act = b.dataset.act;
     const name = b.dataset.name;
+    let followed = false;
     try {
       b.disabled = true;
       if (act === "pause") {
@@ -1554,6 +1635,11 @@
         await postDirect(`/api/resume?profile=${encodeURIComponent(name)}`, {});
       } else if (act === "use") {
         await postDirect(`/api/profile/use`, { name });
+      } else if (act === "describe") {
+        const cur = ((PROFILE_DATA && PROFILE_DATA.profiles) || []).find((p) => p.name === name) || {};
+        const text = prompt(`配置档「${name}」的说明（留空=清除）`, cur.description || "");
+        if (text === null) return;
+        await postDirect("/api/profile/describe", { name, text: text.trim() });
       } else if (act === "rename") {
         const to = prompt(
           name === "default" ? "默认配置档的展示名（canonical id 仍是 default）" : `把「${name}」改名为：`,
@@ -1561,6 +1647,13 @@
         );
         if (!to || !to.trim() || to.trim() === name) return;
         await postDirect("/api/profile/rename", { from: name, to: to.trim() });
+        if (CUR_PROFILE === name) {
+          // 改名的正是当前选中的配置档：选择跟着走（默认档改名只改展示名，CUR_PROFILE 恒为空）
+          CUR_PROFILE = to.trim();
+          profStore(CUR_PROFILE);
+          loadedTabs = {};
+          followed = true;
+        }
       } else if (act === "delete") {
         const c = prompt(
           `删除 profile「${name}」不可恢复（含会话数据库/记忆/cron/技能，引用它常驻服务会被停用删除）。\n输入 profile 名确认删除：`
@@ -1580,11 +1673,16 @@
           ? `已暂停「${name}」`
           : act === "resume"
           ? `已恢复「${name}」`
+          : act === "describe"
+          ? `已更新「${name}」的说明`
           : act === "rename"
           ? `已改名「${name}」`
           : `已删除「${name}」`
       );
-      if (!CUR_NODE) loadStatus().catch(() => {});
+      if (!CUR_NODE) {
+        loadStatus().catch(() => {});
+        if (followed) showTab(curTab);
+      }
     } catch (e) {
       toast(String(e));
     } finally {
