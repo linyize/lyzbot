@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.7.5] - 2027-01-02
+
+### Changed — dashboard 配置档独立页签；去掉导出/导入/新建；只展示配了通道的 profile
+
+- **配置档独立页签**：导航栏「概览」后新增 `profiles` 页签，原概览里的配置档管理表与「各节点配置档」整块移入；未 `--all` 或远程节点只读视图时显示提示文字
+- **去掉导出/导入/新建按钮**：dashboard 管理表的「导出」与底部「＋ 新建配置档 / 导入档案」按钮及前端处理删除（后端 `/api/profile/{export,import,create}` API 与 CLI 保留，行内 暂停/恢复、设为默认、说明、改名/改展示名、删除 照旧）
+- **只展示配了通道的 profile**：`dashboard_profiles()` 过滤未配 qq/wecom/weixin 的档（不出现于选择器/管理表/跨节点列表；CLI `profile list` 仍全列）；判据三选一：config 有 `[qq]`/`[wecom]`/`[weixin]` 段，或 `weixin_session.json` 在（weixin 通道无配置段，只靠登录态文件），或该 profile 有通道角色在跑
+- 测试：新增 `dashboard_profiles_hides_profiles_without_channels` 用例 → 365 passed
+
 ## [0.7.4] - 2027-01-02
 
 ### Changed — 凭据冲突只报「真的在跑」的；default 标注「基目录（隐式）」（B 方案）
