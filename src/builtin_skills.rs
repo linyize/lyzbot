@@ -31,6 +31,11 @@ pub const BUILTIN: &[BuiltinSkill] = &[BuiltinSkill {
     category: "lyzbot",
     name: "lyzbot-linux-ops",
     main: include_str!("../builtin-skills/linux/lyzbot-linux-ops.md"),
+}, BuiltinSkill {
+    os: "macos",
+    category: "lyzbot",
+    name: "lyzbot-macos-ops",
+    main: include_str!("../builtin-skills/macos/lyzbot-macos-ops.md"),
 }];
 
 const MANIFEST: &str = ".builtin-skills.json";
@@ -158,6 +163,12 @@ mod tests {
             && i.description.contains("systemd")));
         // 第二次：无事发生
         assert!(ensure_for(&d, "linux").is_none());
+        // macOS 只装 macos 那条
+        let d2 = tmp("osmac");
+        ensure_for(&d2, "macos").unwrap();
+        assert!(d2.join("lyzbot").join("lyzbot-macos-ops.md").is_file());
+        assert!(!d2.join("lyzbot").join("lyzbot-linux-ops.md").exists());
+        let _ = std::fs::remove_dir_all(&d2);
         // 未知 OS：什么都不装
         assert!(ensure_for(&d, "plan9").is_none());
         let _ = std::fs::remove_dir_all(&d);

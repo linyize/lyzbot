@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added / Changed — macOS 完善（签名 + 内置运维技能 + 一键安装）
+
+- **release 包 ad-hoc 签名**：CI macOS job 在 lipo 后 `codesign --force --options runtime --timestamp=none --sign -` 再 `--verify`（未签名 + quarantine 会被 Gatekeeper 直接杀 `Killed: 9`；正式 Developer ID+公证仍需 Apple 证书）
+- **macOS 内置运维技能**：`builtin-skills/macos/lyzbot-macos-ops.md`（LaunchAgent/kickstart、TCC 与签名、BSD 命令坑、launchd 环境/shell_env、睡眠 cron、日志位置），随二进制按 OS 播种（`builtin_skills::BUILTIN` 加 macos 条目 + 测试）
+- **`scripts/install-macos.sh` 一键安装**：去 quarantine → 装二进制（旧的先备份）→ ad-hoc 签名 → 拷工具脚本+渲染 JSON 模板 → PATH 提示 → 首次 `init`（仅无 config.toml 时）→ `doctor`；随 release zip 分发；INSTALL-macos.md 加「一键脚本」入口 + 已知限制（日志不轮转、ad-hoc 签名首次放行、升级瞬间崩溃报告属预期）
+
 ### Fixed — macOS 环境差异测试（0.7.7 前）
 
 - **`service install` 把 `LYZBOT_HOME` 写进 plist / systemd unit**：安装时 shell 里有非默认 LYZBOT_HOME 会带进 `EnvironmentVariables`（launchd/systemd 不继承 shell 环境，之前沙盒安装的服务会静默落回 `~/.lyzbot`）

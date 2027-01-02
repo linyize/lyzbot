@@ -139,6 +139,10 @@ jobs:
             target/x86_64-apple-darwin/release/lyzbot \
             target/aarch64-apple-darwin/release/lyzbot
           chmod +x dist/lyzbot-macos-universal/lyzbot
+          # ad-hoc 签名：未签名的二进制带 quarantine 会被 Gatekeeper 直接杀（Killed: 9）。
+          # 正式 Developer ID + 公证需要 Apple 证书（另做）；ad-hoc 能免掉大部分首次拦截。
+          codesign --force --options runtime --timestamp=none --sign - dist/lyzbot-macos-universal/lyzbot
+          codesign --verify --verbose=1 dist/lyzbot-macos-universal/lyzbot
           file dist/lyzbot-macos-universal/lyzbot
           dist/lyzbot-macos-universal/lyzbot --version
 
@@ -149,7 +153,7 @@ jobs:
           dist=dist/lyzbot-macos-universal
           cp INSTALL-macos.md README.md "$dist/"
           mkdir -p "$dist/scripts" "$dist/tools" "$dist/templates" "$dist/examples"
-          cp scripts/upgrade-macos.sh "$dist/scripts/"
+          cp scripts/upgrade-macos.sh scripts/install-macos.sh "$dist/scripts/"
           cp tools/*.py "$dist/tools/"
           cp -R templates/. "$dist/templates/"
           cp -R examples/. "$dist/examples/"

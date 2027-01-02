@@ -8,7 +8,9 @@
 **方式 A：release 包（推荐）**
 
 1. 从 GitHub Releases 下载 `lyzbot-macos-universal-<版本>.zip` 并解压。
-2. 解压目录里执行：
+2. **一键脚本（推荐）**：解压目录里 `bash scripts/install-macos.sh`
+   （去 quarantine → 装二进制到 `~/.local/bin`（旧的先备份）→ ad-hoc 签名 → 拷工具脚本+渲染模板 → PATH 提示 → 首次 `init` → `doctor`；不动已有 `~/.lyzbot` 配置）
+3. 或按下面手工步骤：
 
 ```bash
 xattr -d com.apple.quarantine ./lyzbot 2>/dev/null || true   # 去掉联网下载隔离标记
@@ -105,7 +107,9 @@ bash scripts/upgrade-macos.sh --service com.lyzbot.weixin
 - **睡眠/合盖期间 cron 不执行**；唤醒后会按「latest-only 补跑」把停机期间错过的**最近一次**补发一次（0.5.9+，回看窗口 7 天，更早的不补）
 - 定时用本地时区（不硬编码 UTC），符合预期
 - Apple Silicon 与 Intel 用同一个 universal 二进制；不要混用 `x86_64` 专版
-- 崩溃报告在 `~/Library/Logs/DiagnosticReports/`
+- 崩溃报告在 `~/Library/Logs/DiagnosticReports/`（升级/重签瞬间旧进程可能被系统杀出 `Code Signature Invalid` 报告，属预期）
+- LaunchAgent 的 `~/Library/Logs/lyzbot/*.out/err.log` 只追加、**不轮转**，长期跑定期看大小/自行清空
+- release 包现为 ad-hoc 签名（不是 Developer ID + 公证）：首次运行若仍被 Gatekeeper 拦，去 系统设置→隐私与安全性 允许一次
 
 ## 7. 工具层环境适配（写/改工具与脚本前先看）
 
