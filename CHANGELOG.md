@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-02
+
 ### Fixed — Windows 自升级：/升级·/restart 不重启 + .prev 被占用卡死备份 + supervise 角色日志名
 
 - **`trigger_self_restart()` 补 Windows/macOS 路径**（`/升级`、`/update`、`/restart` 在 Windows 上前者永远失败：只写死 Linux 的 `systemd-run`）：Linux 仍优先 systemd-run；失败或非 Linux 时延迟 2 秒走 `update::trigger_restart_all()`（Windows = 写 `supervise.ctrl` 让监督器重启全部子进程；macOS = launchctl；Linux 兜底 = 已装 unit）。先同步探活（`supervise::supervisor_alive` / running LaunchAgent），没有可重启对象直接报错，不再谎报「正在重启」
@@ -813,7 +815,8 @@
 ### Fixed
 - steer 测试不再依赖宿主 `~/.lyzbot/tools/terminal.json`（CI 干净 HOME 下失败）
 
-[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/linyize/lyzbot/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/linyize/lyzbot/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/linyize/lyzbot/compare/v0.6.4...v0.7.0
 [0.6.4]: https://github.com/linyize/lyzbot/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/linyize/lyzbot/compare/v0.6.2...v0.6.3
