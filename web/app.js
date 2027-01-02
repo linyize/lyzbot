@@ -1492,6 +1492,14 @@
           if (p.name !== sticky) {
             acts.push(`<button class="mini" data-act="use" data-name="${esc(p.name)}">设为默认</button>`);
           }
+          acts.push(
+            `<button class="mini" data-act="rename" data-name="${esc(p.name)}">${
+              p.name === "default" ? "改展示名" : "改名"
+            }</button>`
+          );
+          if (p.name !== "default") {
+            acts.push(`<button class="mini" data-act="delete" data-name="${esc(p.name)}">删除</button>`);
+          }
         }
         return `<tr><td>${esc(nm)}${tags.length ? ` <span class="dim">${esc(tags.join(" · "))}</span>` : ""}</td><td>${esc(
           p.model || "-"
@@ -1502,9 +1510,38 @@
         }</td><td>${acts.join(" ") || '<span class="dim">只读</span>'}</td></tr>`;
       })
       .join("");
-    el.innerHTML = `<table><thead><tr><th>名称</th><th>模型</th><th>通道</th><th>消息</th><th>技能</th><th>运行</th><th>状态</th><th>数据库</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const newBtn = WRITE
+      ? `<div class="prof-actions"><button class="mini" id="prof-new">＋ 新建配置档</button></div>`
+      : "";
+    el.innerHTML = `${newBtn}<table><thead><tr><th>名称</th><th>模型</th><th>通道</th><th>消息</th><th>技能</th><th>运行</th><th>状态</th><th>数据库</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   $("profiles-table").addEventListener("click", async (ev) => {
+    const bnew = ev.target.closest("#prof-new");
+    if (bnew) {
+      const name = prompt("新配置档名（字母数字_-，≤64）");
+      if (!name || !name.trim()) return;
+      const mode = prompt("模式：blank=空白 / clone=克隆（人设+技能） / clone_all=全量克隆（除会话历史）", "clone");
+      if (!mode || !["blank", "clone", "clone_all"].includes(mode.trim())) {
+        toast("模式只接受 blank / clone / clone_all");
+        return;
+      }
+      let from = "default";
+      if (mode.trim() !== "blank") {
+        from = prompt("克隆来源 profile（空=default）", "default") || "default";
+      }
+      try {
+        const r = await postDirect("/api/profile/create", {
+          name: name.trim(),
+          mode: mode.trim(),
+          from: from.trim(),
+        });
+        await refreshProfiles();
+        toast(`已创建「${r.name}」`);
+      } catch (e) {
+        toast(String(e));
+      }
+      return;
+    }
     const b = ev.target.closest("button[data-act]");
     if (!b) return;
     const act = b.dataset.act;
@@ -1517,10 +1554,35 @@
         await postDirect(`/api/resume?profile=${encodeURIComponent(name)}`, {});
       } else if (act === "use") {
         await postDirect(`/api/profile/use`, { name });
+      } else if (act === "rename") {
+        const to = prompt(
+          name === "default" ? "默认配置档的展示名（canonical id 仍是 default）" : `把「${name}」改名为：`,
+          name === "default" ? "" : name
+        );
+        if (!to || !to.trim() || to.trim() === name) return;
+        await postDirect("/api/profile/rename", { from: name, to: to.trim() });
+      } else if (act === "delete") {
+        const c = prompt(
+          `删除 profile「${name}」不可恢复（含会话数据库/记忆/cron/技能，引用它常驻服务会被停用删除）。\n输入 profile 名确认删除：`
+        );
+        if (c === null) return;
+        if (c.trim() !== name) {
+          toast("输入不匹配，已取消");
+          return;
+        }
+        await postDirect("/api/profile/delete", { name, confirm: c.trim() });
       }
       await refreshProfiles();
       toast(
-        act === "use" ? `已把「${name}」设为粘性默认` : act === "pause" ? `已暂停「${name}」` : `已恢复「${name}」`
+        act === "use"
+          ? `已把「${name}」设为粘性默认`
+          : act === "pause"
+          ? `已暂停「${name}」`
+          : act === "resume"
+          ? `已恢复「${name}」`
+          : act === "rename"
+          ? `已改名「${name}」`
+          : `已删除「${name}」`
       );
       if (!CUR_NODE) loadStatus().catch(() => {});
     } catch (e) {

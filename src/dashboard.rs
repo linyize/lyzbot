@@ -11,6 +11,7 @@
 //!   GET  /  /app.js /app.css
 //!   GET  /api/status /api/sessions /api/sessions/<key>/messages /api/usage /api/cron[?full=1]
 //!        /api/memory /api/logs /api/skills /api/tools /api/subagents /api/profiles /api/events(SSE)
+//!        (POST) /api/profile/{use,create,rename,delete} —— 配置档管理（需 --all）
 //!        /api/cron/run-result /api/model /api/approvals /api/extensions /api/doctor /api/env
 //!   POST /api/pause /api/resume /api/cron/<id>/toggle /api/memory/<id>   （需 --allow-write）
 //!        /api/cron/add /api/cron/<id>/edit|delete|run /api/sessions/delete
@@ -2805,6 +2806,126 @@ fn post_route(path: &str, body: &[u8], q: &[(String, String)], ctx: &Ctx, ip: &s
                 Err(e) => Resp::err(500, &format!("写粘性默认失败: {e}")),
             }
         }
+        // ---- 配置档管理：新建（空白/克隆/全量克隆）----
+        "/api/profile/create" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "body 需要 {\"name\": \"<新 profile 名>\"}");
+            }
+            // 规范名必须与请求名一致（否则 ../x 会被静默规范化成 x 建出来，API 要明确拒绝）
+            let norm = crate::profile::normalize_name(&name);
+            if norm != name {
+                return Resp::err(
+                    400,
+                    &format!("profile 名不规范：规范化后为「{norm}」，请直接使用规范名（小写字母/数字/_/-，≤64）"),
+                );
+            }
+            let mode = bv.get("mode").and_then(|x| x.as_str()).unwrap_or("blank");
+            if !matches!(mode, "blank" | "clone" | "clone_all") {
+                return Resp::err(400, "mode 只能是 blank | clone | clone_all");
+            }
+            let from = bv
+                .get("from")
+                .and_then(|x| x.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            let o = crate::profile::CreateOpts {
+                clone: mode == "clone" || mode == "clone_all",
+                clone_all: mode == "clone_all",
+                clone_from: from.clone(),
+                clone_channels: false,
+                no_credentials: false,
+                no_alias: true,
+                description: bv.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            };
+            match crate::profile::create(&ctx.base, &name, &o, None) {
+                Ok(lines) => {
+                    dash_audit(
+                        &ctx.base,
+                        "profile_create",
+                        json!({"name": name, "mode": mode, "from": from}),
+                    );
+                    Resp::json(&json!({"ok": true, "name": name, "mode": mode, "from": from, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
+        // ---- 配置档管理：改名（default 则改展示名）----
+        "/api/profile/rename" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let from = bv.get("from").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let to = bv.get("to").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if from.is_empty() || to.is_empty() {
+                return Resp::err(400, "body 需要 {\"from\": \"...\", \"to\": \"...\"}");
+            }
+            if crate::profile::normalize_name(&from) != "default" {
+                let norm = crate::profile::normalize_name(&to);
+                if norm != to {
+                    return Resp::err(
+                        400,
+                        &format!("目标名不规范：规范化后为「{norm}」，请直接使用规范名（小写字母/数字/_/-，≤64）"),
+                    );
+                }
+            }
+            match crate::profile::rename(&ctx.base, &from, &to, None) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_rename", json!({"from": from, "to": to}));
+                    Resp::json(&json!({"ok": true, "from": from, "to": to, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
+        // ---- 配置档管理：删除（破坏性：body 需 confirm == name 双重确认）----
+        "/api/profile/delete" => {
+            if !ctx.all {
+                return Resp::err(403, "管理配置档需要 --all（跨 profile 管理）");
+            }
+            let name = bv.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return Resp::err(400, "body 需要 {\"name\": \"<profile 名>\", \"confirm\": \"<同名确认>\"}");
+            }
+            let confirm = bv.get("confirm").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if confirm != name {
+                return Resp::err(400, "删除需确认：body 的 confirm 必须与 name 相同");
+            }
+            if name == "default" {
+                return Resp::err(400, "default 是基础目录本身，不能删除");
+            }
+            match crate::profile::delete(&ctx.base, &name, true, None) {
+                Ok(lines) => {
+                    dash_audit(&ctx.base, "profile_delete", json!({"name": name}));
+                    Resp::json(&json!({"ok": true, "name": name, "lines": lines}))
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("不存在") {
+                        Resp::err(404, &msg)
+                    } else {
+                        Resp::err(400, &msg)
+                    }
+                }
+            }
+        }
         "/api/pause" => {
             let reason = bv.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let secs = std::time::SystemTime::now()
@@ -3668,6 +3789,87 @@ mod tests {
         // 只读 → 403
         let addr3 = start_server(mk_ctx(base.clone(), "tok-pu-111111", false, true)).await;
         let (c, _) = http_req(addr3, "POST", "/api/profile/use?t=tok-pu-111111", csrf, r#"{"name":"wuse"}"#).await;
+        assert_eq!(c, 403);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn profile_crud_endpoints_and_gates() {
+        let base = mk_base("profcrud");
+        let units = base.join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::env::set_var("LYZBOT_PROFILE_SERVICE_DIRS", &units);
+        std::fs::write(
+            base.join("config.toml"),
+            "[model]\nmodel='m1'\napi_base='https://x/v1'\napi_key='k'\n\n[qq]\napp_id='a'\n",
+        )
+        .unwrap();
+        let csrf = "X-Requested-With: lyzbot-dashboard\r\n";
+        let addr = start_server(mk_ctx(base.clone(), "tok-pc-123456", true, true)).await;
+        let tok = "t=tok-pc-123456";
+        // 新建 clone（源 default）：拿到 profile 目录 + config
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/create?{tok}"),
+            csrf,
+            r#"{"name":"pnew","mode":"clone","from":"default","description":"测试档"}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["name"], "pnew");
+        let pd = base.join("profiles").join("pnew");
+        assert!(pd.join("config.toml").is_file());
+        // 克隆默认剥离通道段（源 default 有 [qq]，新 profile 不应有）
+        let cfg = std::fs::read_to_string(pd.join("config.toml")).unwrap();
+        assert!(cfg.contains("[model]"), "{cfg}");
+        assert!(!cfg.contains("[qq]"), "克隆应剥离通道凭据: {cfg}");
+        // 重名 → 400；非法名 → 400；坏 mode → 400
+        let (c1, _) = http_req(addr, "POST", &format!("/api/profile/create?{tok}"), csrf, r#"{"name":"pnew","mode":"blank"}"#).await;
+        assert_eq!(c1, 400);
+        let (c2, _) = http_req(addr, "POST", &format!("/api/profile/create?{tok}"), csrf, r#"{"name":"../x","mode":"blank"}"#).await;
+        assert_eq!(c2, 400);
+        let (c3, _) = http_req(addr, "POST", &format!("/api/profile/create?{tok}"), csrf, r#"{"name":"pm2","mode":"weird"}"#).await;
+        assert_eq!(c3, 400);
+        // 改名 pnew → prename
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            &format!("/api/profile/rename?{tok}"),
+            csrf,
+            r#"{"from":"pnew","to":"prename"}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        assert!(!base.join("profiles/pnew").exists());
+        assert!(base.join("profiles/prename/config.toml").is_file());
+        // 不存在 → 404
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/rename?{tok}"), csrf, r#"{"from":"ghost","to":"g2"}"#).await;
+        assert_eq!(c, 404);
+        // 删除：confirm 不匹配 → 400 且目录仍在
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/delete?{tok}"), csrf, r#"{"name":"prename","confirm":"wrong"}"#).await;
+        assert_eq!(c, 400);
+        assert!(base.join("profiles/prename").is_dir());
+        // default 不可删
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/delete?{tok}"), csrf, r#"{"name":"default","confirm":"default"}"#).await;
+        assert_eq!(c, 400);
+        // 正常删除（confirm == name）
+        let (c, b) = http_req(addr, "POST", &format!("/api/profile/delete?{tok}"), csrf, r#"{"name":"prename","confirm":"prename"}"#).await;
+        assert_eq!(c, 200, "{b}");
+        assert!(!base.join("profiles/prename").exists());
+        // 审计三条
+        let audit = std::fs::read_to_string(base.join("audit.jsonl")).unwrap_or_default();
+        assert!(audit.contains("profile_create") && audit.contains("profile_rename") && audit.contains("profile_delete"), "{audit}");
+        // 未开 --all → 403；只读 → 403
+        let addr2 = start_server(mk_ctx(base.clone(), "tok-pc-654321", true, false)).await;
+        let (c, _) = http_req(addr2, "POST", "/api/profile/create?t=tok-pc-654321", csrf, r#"{"name":"x1","mode":"blank"}"#).await;
+        assert_eq!(c, 403);
+        let addr3 = start_server(mk_ctx(base.clone(), "tok-pc-111111", false, true)).await;
+        let (c, _) = http_req(addr3, "POST", "/api/profile/create?t=tok-pc-111111", csrf, r#"{"name":"x1","mode":"blank"}"#).await;
+        assert_eq!(c, 403);
+        // 缺 CSRF → 403
+        let (c, _) = http_req(addr, "POST", &format!("/api/profile/create?{tok}"), "", r#"{"name":"x1","mode":"blank"}"#).await;
         assert_eq!(c, 403);
         let _ = std::fs::remove_dir_all(&base);
     }

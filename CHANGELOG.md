@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added — dashboard 配置档新建/改名/删除（CRUD 齐了）
+
+- **POST `/api/profile/create`**：`{"name","mode":"blank|clone|clone_all","from":"<源 profile,默认 default>","description"}` → 调 `profile::create`（沿 CLI 语义：克隆默认剥离通道凭据段；不生成 ~/.local/bin 别名）；名字必须已是规范名（`../x` 这类会被 CLI 静默规范化的直接 400 拒绝）；需要 `--all`
+- **POST `/api/profile/rename`**：`{"from","to"}` → `profile::rename`（default 则改展示名；单位/软链联动、粘性默认跟随交接 CLI 逻辑）；需要 `--all`
+- **POST `/api/profile/delete`**：`{"name","confirm"}` → **confirm 必须等于 name**（双重确认，防误删），再走 `profile::delete --yes`（写墓碑+删目录、停用并删除引用它的 user unit、清粘性默认）；`default` 不可删；需要 `--all`
+- 全部走既有写门禁（`--allow-write` + CSRF 头 + 虚拟 MFA），写审计 `profile_create` / `profile_rename` / `profile_delete`
+- **概览页「配置档」表**：`--allow-write` 时顶部 `＋ 新建配置档`（prompt 名称/模式/来源）；每行 `改名`（default 行=改展示名）、非 default 行 `删除`（prompt 输入 profile 名确认，输入不匹配取消）
+- 测试：新增 `profile_crud_endpoints_and_gates`（克隆建档+剥通道段、重名/非法名/坏 mode 400、改名 404、delete confirm 不匹配 400 且目录保留、default 拒删、正常删除、审计三条、`--all`/只读/缺 CSRF 403）；浏览器实测 新建(克隆)→改名→删除→confirm 不匹配不删 全链路；358 单测全过
+
 ### Added — dashboard 配置档管理表
 
 - **POST `/api/profile/use`**（写门禁 + CSRF + MFA 照旧；另需 `--all`）：`{"name":"<profile|default>"}` 设/清粘性默认 `<base>/active_profile`（target 须是有效 profile，非法名 400/不存在 404），写审计 `profile_use`
