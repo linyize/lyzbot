@@ -109,7 +109,7 @@ curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8787/api/nodes
 |---|---|---|
 | B1 | hub 切到本节点看概览/用量/会话列表/cron/子代理/技能/工具/环境/故障志 | 数据是**本节点的**，都能看到 |
 | B2 | 本节点**不开** `--cluster-share-content` 时，hub 看 会话消息/记忆/日志 | 403（默认安全设置） |
-| B3 | 本节点开 `--cluster-share-content` 重启后 | 上述端点 200，hub 能看到 |
+| B3 | 本节点开 `--cluster-share-content` 重启后 | 本机直连（集群 token）应 200；**经 hub** 看还要 hub 也带 `--cluster-share-content`（否则 403 是 hub 本机门禁拦的，与本节点无关）；hub 用本机 dashboard_token 查则不受 hub 门禁限制 |
 | B4 | 本节点**不开** `--all` 时，hub 看本节点 profile 列表 | 只有 default（或仅当前 profile） |
 | B5 | 本节点开 `--all` 时 | hub 能看到本节点多个 profile（仅带通道的） |
 | B6 | hub 对本节点做写操作（暂停/恢复/cron 开关/改记忆/配置档管理） | 恒拒绝/403（跨节点只读） |

@@ -133,7 +133,7 @@ curl -N -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8787/api/events?nod
 |---|---|---|
 | C1 | 不带 token 访问任意 `/api/*` | 401 |
 | C2 | 客户端上开 MFA（totp init）后（本地 hub 同样逻辑）：登录 `/?t=` 后切到**另一个 profile**（无 TOTP 密钥的）看实时状态 | **0.7.6 修复点**：实时状态一直在线（不再「重连中」）；反复切 profile / 刷新**不会**出现 429 |
-| C3 | 远程节点看「会话消息 / 记忆 / 日志」 | 默认 **403**（提示需对端 `--cluster-share-content`）；客户端启动加该参数后 → 200 |
+| C3 | 远程节点看「会话消息 / 记忆 / 日志」 | 默认 **403**；要 200 需**两端都开**：客户端 `serve --cluster-share-content` **且** hub 自己也带 `--cluster-share-content`（hub 用集群 token 查 `?node=` 时 hub 本机入口也按自己的 `--cluster-share-content` 拦敏感端点）——或 hub 用本机 `dashboard_token` 查（own_ok 跳过 hub 门禁，客户端侧仍需 share） |
 | C4 | 远程节点写操作（暂停/恢复/改记忆/cron 开关/配置档管理） | 恒 **403/拒绝**（跨节点只读） |
 | C5 | 客户端节点开 `--all` 与否 | 开 → hub 能看到它的多 profile；不开 → 远端 profile 选择器只有 default |
 | C6 | 手动 POST（写操作）不带 `X-Requested-With: lyzbot-dashboard` | 被拒（CSRF 保护）；带则通过（`--allow-write` 时） |
