@@ -666,6 +666,13 @@ pub fn installed_agents() -> Vec<(String, PathBuf, bool, String)> {
                 }
             }
         }
+        // 默认 profile 的 QQ 通道 unit 叫 lyzbot.service（无短横线后缀）——旧逻辑只认 lyzbot-*.service，
+        // 自升级后的重启/服务列表会漏掉它（QQ 通道一直跑旧二进制）
+        let def = systemd_user_dir().join("lyzbot.service");
+        if def.exists() {
+            let (running, _pid, state) = probe_status("lyzbot.service");
+            v.push(("lyzbot.service".to_string(), def, running, state));
+        }
         v.sort_by(|a, b| a.0.cmp(&b.0));
         return v;
     }

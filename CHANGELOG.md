@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed — 自升级重启/服务列表漏掉默认 QQ unit `lyzbot.service`
+
+- **`service::installed_agents()`（Linux）**：旧逻辑只枚举 `lyzbot-*.service`，默认 profile 的 QQ 通道 unit 叫 `lyzbot.service`（无短横线后缀）被漏掉 → `lyzbot update --yes` 重启只重启 wecom/weixin，QQ 通道一直跑旧二进制；补上 `lyzbot.service`
+
 ### Fixed — 在对话里让 lyzbot 自己升级（`lyzbot update --yes`）不再打断本轮回复
 
 - **工具子进程注入 `LYZBOT_IN_AGENT_TURN=1`**（tools.rs spawn 所有外部工具脚本时）
