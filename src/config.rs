@@ -649,13 +649,20 @@ pub fn set_profile(name: &str) {
 }
 
 /// profile 解析优先级（纯函数，便于测试）：
-/// CLI `--profile`（set_profile 钉死，含显式 default）> `LYZBOT_PROFILE` 环境变量 > 粘性默认（active_profile）> default("")
-pub fn resolve_profile(cli: Option<&str>, env: Option<&str>, sticky: Option<&str>) -> String {
+/// CLI `--profile`/`-p`（set_profile 钉死，含显式 default）> `LYZBOT_PROFILE`/`LYZBOT_PROFILE_NAME` 环境变量
+/// > 从 `LYZBOT_HOME` 路径反推（指向 `<root>/profiles/<name>` 时，学 Hermes 的 HERMES_HOME 推断）
+/// > 粘性默认（active_profile）> default("")
+pub fn resolve_profile(cli: Option<&str>, env: Option<&str>, inferred: Option<&str>, sticky: Option<&str>) -> String {
     if let Some(c) = cli {
         return valid_profile_name(c).unwrap_or_default();
     }
     if let Some(e) = env {
         if let Some(p) = valid_profile_name(e) {
+            return p;
+        }
+    }
+    if let Some(i) = inferred {
+        if let Some(p) = valid_profile_name(i) {
             return p;
         }
     }
@@ -667,20 +674,55 @@ pub fn resolve_profile(cli: Option<&str>, env: Option<&str>, sticky: Option<&str
     String::new()
 }
 
-/// 当前 profile（OnceLock 未设时回退：LYZBOT_PROFILE → 粘性默认 <base>/active_profile → default）
+/// 从 `LYZBOT_HOME` 反推 profile 名：路径形状 `<root>/profiles/<name>` 且该目录有 config.toml 才算
+/// （学 Hermes：HERMES_HOME 指向某个 profile 目录即身份就是它）
+pub fn profile_name_from_home_env() -> Option<String> {
+    let v = std::env::var("LYZBOT_HOME").ok()?;
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(v);
+    let name = valid_profile_name(p.file_name()?.to_str()?)?;
+    if p.parent()?.file_name()?.to_str()? != "profiles" {
+        return None;
+    }
+    if p.join("config.toml").is_file() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// 当前 profile（OnceLock 未设时回退：LYZBOT_PROFILE / LYZBOT_PROFILE_NAME → 从 LYZBOT_HOME 反推
+/// → 粘性默认 <base>/active_profile → default）
 pub fn profile() -> String {
     if let Some(p) = PROFILE.get() {
         return p.clone();
     }
-    let env = std::env::var("LYZBOT_PROFILE").ok();
+    let env = std::env::var("LYZBOT_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LYZBOT_PROFILE_NAME").ok().filter(|s| !s.trim().is_empty()));
+    let inferred = profile_name_from_home_env();
     let sticky = sticky_profile(&home_dir_default());
-    resolve_profile(None, env.as_deref(), sticky.as_deref())
+    resolve_profile(None, env.as_deref(), inferred.as_deref(), sticky.as_deref())
 }
 
-/// 基础数据目录：$LYZBOT_HOME（非空）优先，否则 ~/.lyzbot
+/// 基础数据目录：$LYZBOT_HOME（非空）优先，否则 ~/.lyzbot。
+/// 若 $LYZBOT_HOME 形如 `<root>/profiles/<name>`（且该 profile 存在），根取 `<root>`
+/// ——与 profile 推断配套：data_dir() 仍回到同一目录（学 Hermes profile_layout_root）
 pub fn home_dir_default() -> PathBuf {
     match std::env::var("LYZBOT_HOME") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        Ok(v) if !v.trim().is_empty() => {
+            if profile_name_from_home_env().is_some() {
+                let p = PathBuf::from(v.trim());
+                if let Some(root) = p.parent().and_then(|x| x.parent()) {
+                    return root.to_path_buf();
+                }
+            }
+            PathBuf::from(v.trim())
+        }
         _ => home().join(".lyzbot"),
     }
 }
@@ -783,8 +825,34 @@ mod tests {
         assert_eq!(valid_profile_name(&"x".repeat(65)), None);
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn profile_inferred_from_home_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("lyzbot-infer-{}", std::process::id()));
+        let pdir = base.join("profiles").join("work2");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("config.toml"), "[model]\n").unwrap();
+        std::env::set_var("LYZBOT_HOME", &pdir);
+        assert_eq!(profile_name_from_home_env().as_deref(), Some("work2"));
+        // 根退到 <root>，data_dir 仍回到同一目录
+        assert_eq!(home_dir_default(), base);
+        assert_eq!(data_dir_for("work2"), pdir);
+        // 没有 config.toml 不算
+        std::fs::remove_file(pdir.join("config.toml")).unwrap();
+        assert_eq!(profile_name_from_home_env(), None);
+        assert_eq!(home_dir_default(), pdir);
+        // 不是 profiles/<name> 形状也不算
+        std::env::set_var("LYZBOT_HOME", "/tmp/custom-lyzbot-home");
+        assert_eq!(profile_name_from_home_env(), None);
+        std::env::remove_var("LYZBOT_HOME");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn data_dir_per_profile() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = home().join(".lyzbot");
         assert_eq!(data_dir_for(""), base);
         assert_eq!(data_dir_for("work"), base.join("profiles").join("work"));
@@ -968,18 +1036,21 @@ media_timeout_seconds = 30
 
     #[test]
     fn resolve_profile_precedence() {
-        // CLI 最高（显式 default 也钉死 ""，屏蔽 env/粘性）
-        assert_eq!(resolve_profile(Some("work"), Some("other"), Some("sticky")), "work");
-        assert_eq!(resolve_profile(Some("default"), Some("other"), Some("sticky")), "");
-        // env 次之；非法/空 env 落到粘性
-        assert_eq!(resolve_profile(None, Some("other"), Some("sticky")), "other");
-        assert_eq!(resolve_profile(None, Some("bad name"), Some("sticky")), "sticky");
-        assert_eq!(resolve_profile(None, Some(""), Some("sticky")), "sticky");
+        // CLI 最高（显式 default 也钉死 ""，屏蔽 env/推断/粘性）
+        assert_eq!(resolve_profile(Some("work"), Some("other"), Some("inf"), Some("sticky")), "work");
+        assert_eq!(resolve_profile(Some("default"), Some("other"), Some("inf"), Some("sticky")), "");
+        // env 次之；非法/空 env 落到推断
+        assert_eq!(resolve_profile(None, Some("other"), Some("inf"), Some("sticky")), "other");
+        assert_eq!(resolve_profile(None, Some("bad name"), Some("inf"), Some("sticky")), "inf");
+        assert_eq!(resolve_profile(None, Some(""), Some("inf"), Some("sticky")), "inf");
+        // 从 HOME 推断次之（学 Hermes）
+        assert_eq!(resolve_profile(None, None, Some("inf"), Some("sticky")), "inf");
+        assert_eq!(resolve_profile(None, None, Some("bad name"), Some("sticky")), "sticky");
         // 粘性再次之
-        assert_eq!(resolve_profile(None, None, Some("sticky")), "sticky");
+        assert_eq!(resolve_profile(None, None, None, Some("sticky")), "sticky");
         // 都没有 → default
-        assert_eq!(resolve_profile(None, None, None), "");
-        assert_eq!(resolve_profile(None, Some("default"), Some("sticky")), "sticky");
+        assert_eq!(resolve_profile(None, None, None, None), "");
+        assert_eq!(resolve_profile(None, Some("default"), None, Some("sticky")), "sticky");
     }
 
     #[test]

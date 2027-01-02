@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added — `profile` 对照 Hermes 补齐（第 5 批）：profile 推断/别名环境、交互式删除确认、Windows .bat wrapper
+
+- **从 `LYZBOT_HOME` 反推 profile**（学 Hermes 的 HERMES_HOME 推断）：`LYZBOT_HOME=<root>/profiles/<名>` 且有 config.toml → 身份即该 profile，根自动退到 `<root>`（`data_dir()` 不变）；解析链：`-p/--profile` > `LYZBOT_PROFILE`/`LYZBOT_PROFILE_NAME` > 反推 > 粘性默认 > default
+- **交互式删除确认**（学 Hermes）：`profile delete <名>` 不带 `--yes` 时若 stdin 是终端 → 打印将删摘要并要求输入 profile 名确认（输错取消）；非终端仍报错提示 `--yes`
+- **Windows `.bat` wrapper**：wrapper 写入按平台分派——Windows 写 `<别名>.bat`（`@echo off` + `"%EXE%" --profile <名> %*`），其余写 POSIX sh 脚本；wrapper 相关逻辑去掉 `cfg(unix)` 限制
+
+
 ### Added — `profile` 对照 Hermes 补齐（第 4 批）：删除墓碑 + 并发锁
 
 - **删除墓碑**（学 Hermes tombstone）：`delete` 在 rmtree 前写 `.deleted`；有墓碑的目录不算活 profile——`list` 不列出、只打「⚠️ 上次删除未完成…重跑 delete --yes 或 create 覆盖重建」恢复提示，`show` 同样提示；`delete --yes` 对墓碑躯壳可继续清理（失败时提示墓碑已写、可重跑）；`create`/`import` 遇到墓碑躯壳直接安全替换；无 config.toml 且无墓碑的杂目录 `create` 拒绝覆盖（fail closed，不动用户文件）

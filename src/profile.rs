@@ -802,7 +802,6 @@ pub fn import_profile(
         lines.push(format!("   ⚠️ 以下凭据导出时已脱敏，请填回 {}：{}", dest.join("config.toml").display(), empties.join("、")));
     }
     lines.push("   通道需重新配置（一个 bot 只能属于一个 profile）；再装服务：`lyzbot service install --channel <qq|wecom|weixin> --profile <名>`".to_string());
-    #[cfg(unix)]
     if let Some(lb) = local_bin {
         match write_profile_wrapper(base, lb, &n, &n) {
             Ok(p) => lines.push(format!("   已生成命令别名：{}（`{n} ...` = `lyzbot --profile {n} ...`）", p.display())),
@@ -842,14 +841,31 @@ pub fn local_bin_dir() -> PathBuf {
     crate::config::home().join(".local").join("bin")
 }
 
+/// wrapper 文件名：Windows 用 `<alias>.bat`（学 Hermes），其余 `<alias>`
+fn wrapper_file_name(alias: &str) -> String {
+    if cfg!(windows) {
+        format!("{alias}.bat")
+    } else {
+        alias.to_string()
+    }
+}
+
 /// 写 `~/.local/bin/<alias>` 包装脚本：`exec <exe> --profile <profile> "$@"`（alias == profile 即默认别名）
+/// Windows 写 `<alias>.bat`：`@echo off` + `"<exe>" --profile <profile> %*`
 pub fn write_wrapper(local_bin: &Path, alias: &str, profile: &str, exe: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(local_bin)?;
-    let p = local_bin.join(alias);
-    let body = format!(
-        "#!/bin/sh\n# lyzbot profile wrapper (managed by `lyzbot profile`): `{alias} <args>` = `lyzbot --profile {profile} <args>`\nexec \"{}\" --profile {profile} \"$@\"\n",
-        exe.display()
-    );
+    let p = local_bin.join(wrapper_file_name(alias));
+    let body = if cfg!(windows) {
+        format!(
+            "@echo off\r\nrem lyzbot profile wrapper (managed by `lyzbot profile`): `{alias} <args>` = `lyzbot --profile {profile} <args>`\r\n\"{}\" --profile {profile} %*\r\n",
+            exe.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\n# lyzbot profile wrapper (managed by `lyzbot profile`): `{alias} <args>` = `lyzbot --profile {profile} <args>`\nexec \"{}\" --profile {profile} \"$@\"\n",
+            exe.display()
+        )
+    };
     std::fs::write(&p, body)?;
     #[cfg(unix)]
     {
@@ -898,7 +914,7 @@ fn alias_collision(local_bin: &Path, alias: &str) -> Option<String> {
     if RESERVED.contains(&alias) {
         return Some(format!("「{alias}」与 lyzbot 子命令/保留名冲突"));
     }
-    let target = local_bin.join(alias);
+    let target = local_bin.join(wrapper_file_name(alias));
     if target.exists() && !is_any_our_wrapper(&target) {
         return Some(format!("{} 已存在且不是 lyzbot 生成的别名（拒绝覆盖）", target.display()));
     }
@@ -987,7 +1003,7 @@ pub fn alias_add(base: &Path, local_bin: &Path, alias: &str, profile: &str) -> R
 /// `profile alias remove <alias>`
 pub fn alias_remove(local_bin: &Path, alias: &str) -> Result<Vec<String>> {
     let a = normalize_name(alias);
-    let p = local_bin.join(&a);
+    let p = local_bin.join(wrapper_file_name(&a));
     if wrapper_target(&p).is_none() {
         bail!("{} 不是 lyzbot 生成的别名（拒绝删除）", p.display());
     }
@@ -1243,7 +1259,6 @@ pub fn create(base: &Path, name: &str, o: &CreateOpts, local_bin: Option<&Path>)
     }
     lines.push("   未复制：lyzbot.db（会话/记忆/cron）、登录态等运行时状态 —— 新 profile 从零开始".to_string());
 
-    #[cfg(unix)]
     if let Some(lb) = local_bin {
         if o.no_alias {
             lines.push("   未生成命令别名（--no-alias）".to_string());
@@ -1396,7 +1411,7 @@ pub fn show_lines(base: &Path, name: &str) -> Result<Vec<String>> {
     }
     lines.push(format!("技能: {} 个", skill_count(&dir)));
     lines.push(format!("运行: {}", if service_running(&n) { "▶ 有常驻服务在跑" } else { "无" }));
-    let wrapper = local_bin_dir().join(&n);
+    let wrapper = local_bin_dir().join(wrapper_file_name(&n));
     if n != "default" {
         lines.push(format!(
             "命令别名: {}（{}）",
@@ -1466,9 +1481,8 @@ pub fn rename(base: &Path, old: &str, new: &str, local_bin: Option<&Path>) -> Re
     for l in &svc_lines {
         lines.push(l.clone());
     }
-    #[cfg(unix)]
     if let Some(lb) = local_bin {
-        let oldw = lb.join(&old);
+        let oldw = lb.join(wrapper_file_name(&old));
         if is_our_wrapper(&oldw, &old) {
             std::fs::remove_file(&oldw).ok();
             match write_profile_wrapper(base, lb, &new, &new) {
@@ -1524,11 +1538,26 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
             format!("；将停用并删除常驻服务：{}", units.join("、"))
         };
         let retry = if was_tomb { "（上次删除未完成，重跑本命令继续清理）" } else { "" };
-        bail!(
-            "{retry}将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}{svc_note}。确认请加 --yes",
+        let summary = format!(
+            "{retry}将删除 {}（{:.1} MB，含会话数据库/记忆/cron/技能）和命令别名 ~/.local/bin/{n}{svc_note}",
             dir.display(),
             size_mb
         );
+        // 交互式确认（学 Hermes：非 --yes 时要求输入 profile 名；非终端直接报错提示 --yes）
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            use std::io::Write;
+            println!("{summary}");
+            print!("输入 profile 名「{n}」确认删除: ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).ok();
+            if line.trim() != n {
+                return Ok(vec!["已取消（输入不匹配）".to_string()]);
+            }
+        } else {
+            bail!("{summary}。确认请加 --yes");
+        }
     }
     // 常驻服务联动：先停并删掉引用它的 unit/plist（学 Hermes delete_profile 的 service cleanup）
     let svc_lines = remove_service_units(&n);
@@ -1543,9 +1572,8 @@ pub fn delete(base: &Path, name: &str, yes: bool, local_bin: Option<&Path>) -> R
     }
     let mut lines = vec![format!("✅ 已删除 {}（{:.1} MB）", dir.display(), size_mb)];
     lines.extend(svc_lines);
-    #[cfg(unix)]
     if let Some(lb) = local_bin {
-        let w = lb.join(&n);
+        let w = lb.join(wrapper_file_name(&n));
         if is_our_wrapper(&w, &n) {
             std::fs::remove_file(&w).ok();
             lines.push(format!("已删除命令别名 {}", w.display()));
